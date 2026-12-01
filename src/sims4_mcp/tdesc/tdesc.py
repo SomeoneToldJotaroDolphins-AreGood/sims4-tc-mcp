@@ -68,16 +68,108 @@ class TdescClass:
 # ---------------------------------------------------------------------------
 
 _EXPORT_MAP = {
-    "Server": "server_xml",
-    "Client": "client_binary",
-    "Both": "all",
-    "ServerOnly": "server_xml",
-    "ClientOnly": "client_binary",
+    "server": "server_xml",
+    "serveronly": "server_xml",
+    "server_xml": "server_xml",
+    "client": "client_binary",
+    "clientonly": "client_binary",
+    "client_binary": "client_binary",
+    "simdata": "client_binary",
+    "both": "all",
+    "all": "all",
 }
 
 
 def _qn(tag: str) -> str:
     return f"{{{TDESC_NS}}}{tag}"
+
+
+def _localname(el: etree._Element) -> str:
+    return etree.QName(el).localname
+
+
+def _normalize_export_mode(raw: str | None) -> str:
+    if not raw:
+        return "server_xml"
+    modes: set[str] = set()
+    for part in raw.split(","):
+        mapped = _EXPORT_MAP.get(part.strip().lower())
+        if mapped:
+            modes.add(mapped)
+    if "all" in modes or ("server_xml" in modes and "client_binary" in modes):
+        return "all"
+    if "client_binary" in modes:
+        return "client_binary"
+    return "server_xml"
+
+
+def _tuning_root_field_type(local: str, child: etree._Element) -> str:
+    if local == "TunableList":
+        return child.get("type") or "list"
+    if local == "TunableSet":
+        return child.get("type") or "set"
+    if local == "TunableTuple":
+        return child.get("class") or "tuple"
+    if local == "TunableVariant":
+        return "variant"
+    if local == "TunableMapping":
+        return "mapping"
+    if local == "TunableEnum":
+        return child.get("type") or child.get("class") or "enum"
+    if local in ("TunableReference", "TunablePackSafeReference"):
+        ref_type = child.get("type")
+        return f"reference({ref_type})" if ref_type else "reference"
+    return child.get("type") or child.get("class") or "string"
+
+
+def _parse_tuning_root(root: etree._Element) -> list[TdescClass]:
+    classes: list[TdescClass] = []
+    for el in root.iter():
+        if not isinstance(el.tag, str):
+            continue
+        kind = _localname(el)
+        if kind == "Instance":
+            class_name = el.get("class") or el.get("name") or ""
+            super_name = (el.get("parents") or el.get("super")
+                          or el.get("instance_type") or None)
+        elif kind == "Module":
+            class_name = el.get("class") or el.get("name") or ""
+            super_name = "Module"
+        else:
+            continue
+        if not class_name:
+            continue
+
+        tcls = TdescClass(class_name=class_name, super_class=super_name)
+        for child in el:
+            if not isinstance(child.tag, str):
+                continue
+            local = _localname(child)
+            if not local.startswith("Tunable"):
+                continue
+            fname = child.get("name")
+            if not fname:
+                continue
+            ftype = _tuning_root_field_type(local, child)
+            export = _normalize_export_mode(
+                child.get("export_modes") or child.get("export"))
+            if local == "TunableVariant":
+                enums = [v.get("name") for v in child
+                         if isinstance(v.tag, str) and v.get("name")]
+            else:
+                enums = [e.get("name") for e in child
+                         if isinstance(e.tag, str)
+                         and _localname(e) in ("Enum", "EnumValue")
+                         and e.get("name")]
+            tcls.fields.append(TdescField(
+                name=fname,
+                field_type=ftype,
+                export_mode=export,
+                default=child.get("default"),
+                enum_values=enums,
+            ))
+        classes.append(tcls)
+    return classes
 
 
 def parse_tdesc_xml(data: bytes | str) -> list[TdescClass]:
@@ -96,7 +188,7 @@ def parse_tdesc_xml(data: bytes | str) -> list[TdescClass]:
                      or f_el.get(_qn("dataType")) or "System.UInt32")
             export_raw = (f_el.get(_qn("export")) or f_el.get("export")
                           or "Server")
-            export = _EXPORT_MAP.get(export_raw, "server_xml")
+            export = _normalize_export_mode(export_raw)
             enums = [e.get(_qn("name")) or e.get("name") or ""
                      for e in f_el.iter(_qn("EnumValue"))]
             tcls.fields.append(TdescField(
@@ -105,7 +197,9 @@ def parse_tdesc_xml(data: bytes | str) -> list[TdescClass]:
                 enum_values=[e for e in enums if e]))
         if tcls.class_name:
             classes.append(tcls)
-    return classes
+    if classes:
+        return classes
+    return _parse_tuning_root(root)
 
 
 # ---------------------------------------------------------------------------
@@ -244,7 +338,7 @@ def xml_skeleton(class_name: str) -> str | None:
         'n="REPLACE_ME" s="REPLACE_ME">',
     ]
     for f in schema["fields"]:
-        if f["export"] == "server_xml":
+        if f["export"] in ("server_xml", "all"):
             lines.append(f'    <T n="{f["name"]}" value="0x0"/> '
                          f'<!-- {f["type"]} -->')
     lines += [f"</{class_name}>"]
