@@ -1,0 +1,325 @@
+# -*- coding: utf-8 -*-
+"""Live Sims 4 scene context serializer (runs on the main simulation thread)."""
+
+import math
+
+TRACK_FRIENDSHIP = 16650
+TRACK_ROMANCE = 16651
+BIT_HAS_MET = 15803
+
+
+def _safe_name(obj, fallback=""):
+    if obj is None:
+        return fallback
+    for attr in ("full_name", "__name__", "tuning_name"):
+        val = getattr(obj, attr, None)
+        if val:
+            return str(val)
+    return str(obj)
+
+
+def _format_sim_time():
+    try:
+        import services
+        now = services.time_service().sim_now
+        hour = int(now.hour())
+        minute = int(now.minute())
+        hhmm = "{:02d}:{:02d}".format(hour, minute)
+        if 5 <= hour < 12:
+            period = "Morning"
+        elif 12 <= hour < 17:
+            period = "Afternoon"
+        elif 17 <= hour < 21:
+            period = "Evening"
+        else:
+            period = "Night"
+        return hhmm, period
+    except Exception:
+        return "12:00", "Afternoon"
+
+
+def _get_lot_info():
+    hhmm, period = _format_sim_time()
+    info = {
+        "zone_id": 0,
+        "name": "Active Lot",
+        "venue": "Residential",
+        "sim_time_hhmm": hhmm,
+        "time_of_day": period,
+        "weather": "Clear",
+    }
+    try:
+        import services
+        zone = services.current_zone()
+        if zone is not None:
+            info["zone_id"] = int(getattr(zone, "id", 0) or 0)
+            lot = getattr(zone, "lot", None)
+            if lot is not None:
+                lname = getattr(lot, "get_lot_name", lambda: None)()
+                if lname:
+                    info["name"] = str(lname)
+        venue_srv = services.venue_service()
+        if venue_srv is not None and getattr(venue_srv, "active_venue", None) is not None:
+            info["venue"] = _safe_name(type(venue_srv.active_venue), "Residential")
+    except Exception:
+        pass
+    try:
+        import services
+        weather_srv = services.weather_service()
+        if weather_srv is not None:
+            wtype = getattr(weather_srv, "get_current_weather_type", lambda: None)()
+            if wtype is not None:
+                info["weather"] = str(wtype)
+    except Exception:
+        pass
+    return info
+
+
+def _sim_motives(sim_info):
+    motives = {}
+    try:
+        from sims4.tuning.instance_manager import Types
+        import services
+        tracker = getattr(sim_info, "commodity_tracker", None)
+        if tracker is None:
+            return motives
+        for stat in list(tracker):
+            sname = _safe_name(getattr(stat, "stat_type", stat)).lower()
+            for key in ("hunger", "energy", "bladder", "hygiene", "social", "fun"):
+                if "motive_" + key in sname:
+                    motives[key] = int(round(stat.get_value()))
+                    break
+    except Exception:
+        pass
+    return motives
+
+
+def _sim_buffs(sim_info):
+    buffs = []
+    try:
+        for buff in list(getattr(sim_info, "get_active_buff_types", lambda: ())()):
+            mood = getattr(buff, "mood_type", None)
+            buffs.append({
+                "id": int(getattr(buff, "guid64", 0) or 0),
+                "name": _safe_name(buff),
+                "mood": _safe_name(mood, "None") if mood is not None else "None",
+                "weight": int(getattr(buff, "mood_weight", 0) or 0),
+            })
+            if len(buffs) >= 8:
+                break
+    except Exception:
+        pass
+    return buffs
+
+
+def _sim_rel_summary(actor_info, target_id):
+    friendship = 0.0
+    romance = 0.0
+    bits = []
+    has_met = False
+    if actor_info is None or not target_id:
+        return friendship, romance, bits, has_met
+    try:
+        import services
+        from sims4.resources import Types
+        tracker = actor_info.relationship_tracker
+        stat_mgr = services.get_instance_manager(Types.STATISTIC)
+        f_track = stat_mgr.get(TRACK_FRIENDSHIP)
+        r_track = stat_mgr.get(TRACK_ROMANCE)
+        if f_track is not None:
+            friendship = float(tracker.get_relationship_score(target_id, f_track) or 0.0)
+        if r_track is not None:
+            romance = float(tracker.get_relationship_score(target_id, r_track) or 0.0)
+        for bit in list(tracker.get_all_bits(target_id) or ()):
+            bid = int(getattr(bit, "guid64", 0) or 0)
+            bname = _safe_name(bit)
+            bits.append(bname)
+            if bid == BIT_HAS_MET or "has_met" in bname.lower():
+                has_met = True
+    except Exception:
+        pass
+    return friendship, romance, bits[:10], has_met
+
+
+def _serialize_sim(sim_info, actor_info=None, autonomy_lock=None, adapters=None):
+    sim_id = int(getattr(sim_info, "sim_id", 0) or 0)
+    sim = sim_info.get_sim_instance() if hasattr(sim_info, "get_sim_instance") else None
+
+    mood_name = "Fine"
+    mood_intensity = 0
+    try:
+        mood = sim_info.get_mood()
+        if mood is not None:
+            mood_name = _safe_name(mood, "Fine")
+        mood_intensity = int(sim_info.get_mood_intensity() or 0)
+    except Exception:
+        pass
+
+    posture = "Standing"
+    carry_target = None
+    running = []
+    social_peers = []
+    if sim is not None:
+        try:
+            if getattr(sim, "posture", None) is not None:
+                posture = _safe_name(type(sim.posture), "Standing")
+            for si in list(sim.get_all_running_and_queued_interactions() or ()):
+                aff = getattr(si, "affordance", si)
+                running.append(_safe_name(aff))
+                sg = getattr(si, "social_group", None)
+                if sg is not None:
+                    for member in list(sg):
+                        mid = int(getattr(member, "sim_id", 0) or 0)
+                        if mid and mid != sim_id and mid not in social_peers:
+                            social_peers.append(mid)
+            ct = getattr(sim, "posture_state", None)
+            if ct is not None:
+                for hand_obj in getattr(ct, "carry_targets", ()) or ():
+                    if hand_obj is not None:
+                        carry_target = _safe_name(getattr(hand_obj, "definition", hand_obj))
+                        break
+        except Exception:
+            pass
+
+    outfit_cat = "EVERYDAY"
+    try:
+        cat, _idx = sim_info.get_current_outfit()
+        outfit_cat = str(getattr(cat, "name", cat))
+    except Exception:
+        pass
+
+    traits = []
+    try:
+        for t in list(sim_info.trait_tracker.personality_traits or ()):
+            traits.append(int(getattr(t, "guid64", 0) or 0))
+    except Exception:
+        pass
+
+    target_id_for_rel = int(getattr(actor_info, "sim_id", 0) or 0) if actor_info is not None and int(getattr(actor_info, "sim_id", 0) or 0) != sim_id else 0
+    friendship, romance, bits, has_met = _sim_rel_summary(sim_info, target_id_for_rel)
+
+    entry = {
+        "sim_id": sim_id,
+        "name": _safe_name(sim_info, "Sim {}".format(sim_id)),
+        "age": str(getattr(sim_info, "age", "YOUNGADULT")),
+        "gender": str(getattr(sim_info, "gender", "FEMALE")),
+        "mood": mood_name,
+        "mood_intensity": mood_intensity,
+        "posture": posture,
+        "carry_target": carry_target,
+        "outfit_category": outfit_cat,
+        "motives": _sim_motives(sim_info),
+        "active_buffs": _sim_buffs(sim_info),
+        "traits": traits,
+        "friendship": round(friendship, 1),
+        "romance": round(romance, 1),
+        "has_met": has_met,
+        "relbits": bits,
+        "running_interactions": running[:6],
+        "in_social_group_with": social_peers,
+        "autonomy_held": bool(autonomy_lock.is_locked(sim_id)) if autonomy_lock is not None else False,
+    }
+    if adapters is not None:
+        astate = adapters.sim_states(sim_info)
+        if astate:
+            entry["adapter_state"] = astate
+    return entry
+
+
+def _nearby_objects(actor_sim, radius=12.0, limit=25):
+    objs = []
+    if actor_sim is None:
+        return objs
+    try:
+        import services
+        origin = actor_sim.position
+        surface = actor_sim.routing_surface
+        for obj in list(services.object_manager().values()):
+            if getattr(obj, "is_sim", False):
+                continue
+            pos = getattr(obj, "position", None)
+            if pos is None:
+                continue
+            dx = pos.x - origin.x
+            dz = pos.z - origin.z
+            dist = math.sqrt(dx * dx + dz * dz)
+            if dist > float(radius):
+                continue
+            tags = []
+            try:
+                for t in list(obj.get_tags() or ()):
+                    tags.append(str(getattr(t, "name", t)).lower())
+            except Exception:
+                pass
+            objs.append({
+                "object_id": int(getattr(obj, "id", 0) or 0),
+                "definition_id": int(getattr(getattr(obj, "definition", None), "id", 0) or 0),
+                "name": _safe_name(getattr(obj, "definition", obj)),
+                "tags": tags[:8],
+                "distance": round(dist, 2),
+                "in_use": bool(getattr(obj, "in_use", False)),
+                "same_level": getattr(obj, "routing_surface", None) == surface,
+            })
+        objs.sort(key=lambda item: item["distance"])
+        return objs[:limit]
+    except Exception:
+        return objs
+
+
+def get_scene_context(params=None, adapters=None, autonomy_lock=None, ui_mode="notification"):
+    """Gather active lot, participating Sims, relationships, nearby objects, and adapters."""
+    params = params if isinstance(params, dict) else {}
+    actor_sim_id = params.get("actor_sim_id")
+    target_sim_id = params.get("target_sim_id")
+    radius = float(params.get("radius") or 12.0)
+
+    sims_out = []
+    actor_info = None
+    actor_sim = None
+    try:
+        import services
+        sim_mgr = services.sim_info_manager()
+        if actor_sim_id:
+            actor_info = sim_mgr.get(int(actor_sim_id))
+        if actor_info is None:
+            actor_info = services.active_sim_info()
+
+        seen_ids = set()
+        for candidate_id in (actor_sim_id, target_sim_id):
+            if candidate_id:
+                sinfo = sim_mgr.get(int(candidate_id))
+                if sinfo is not None and int(sinfo.sim_id) not in seen_ids:
+                    seen_ids.add(int(sinfo.sim_id))
+                    sims_out.append(_serialize_sim(sinfo, actor_info, autonomy_lock, adapters))
+
+        if actor_info is not None:
+            actor_sim = actor_info.get_sim_instance()
+            if int(actor_info.sim_id) not in seen_ids:
+                seen_ids.add(int(actor_info.sim_id))
+                sims_out.insert(0, _serialize_sim(actor_info, actor_info, autonomy_lock, adapters))
+
+        # Include other instanced Sims within radius
+        if actor_sim is not None:
+            origin = actor_sim.position
+            for sinfo in list(sim_mgr.instanced_sims_gen() or ()):
+                sid = int(getattr(sinfo, "sim_id", 0) or 0)
+                if sid in seen_ids:
+                    continue
+                pos = getattr(sinfo, "position", None)
+                if pos is None:
+                    continue
+                dist = math.sqrt((pos.x - origin.x) ** 2 + (pos.z - origin.z) ** 2)
+                if dist <= radius and len(sims_out) < 8:
+                    seen_ids.add(sid)
+                    sims_out.append(_serialize_sim(sinfo.sim_info, actor_info, autonomy_lock, adapters))
+    except Exception:
+        pass
+
+    return {
+        "lot": _get_lot_info(),
+        "sims": sims_out,
+        "nearby_objects": _nearby_objects(actor_sim, radius=radius),
+        "adapters": adapters.available_names() if adapters is not None else [],
+        "adapter_capabilities": adapters.describe_all() if adapters is not None else {},
+        "ui_mode": ui_mode,
+    }

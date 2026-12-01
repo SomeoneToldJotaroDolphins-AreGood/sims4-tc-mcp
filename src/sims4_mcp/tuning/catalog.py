@@ -1,0 +1,717 @@
+"""Semantic Action / Buff / Trait / RelTrack / CASP catalog index (SQLite FTS5).
+
+Builds ``catalog_index.db`` in the cache directory from:
+1. Extracted vanilla XML tunings (``SIMS4_EXTRACTED_TUNING_DIR``),
+2. JSONL output exported by ``ts4-extract --export-catalog`` (STBL, CASP,
+   and third-party ``Mods/*.package`` tunings),
+3. Or a curated starter seed catalog for offline / mock-bridge testing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sqlite3
+import subprocess
+from pathlib import Path
+from typing import Iterable
+
+from lxml import etree
+
+from .. import config, setup
+from ..crypto.fnv import fnv32
+
+_CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_TOKEN_SPLIT_RE = re.compile(r"[^A-Za-z0-9]+")
+_HEX_KEY_RE = re.compile(r"^0x([0-9a-fA-F]{1,16})$")
+
+VALID_KINDS = frozenset({
+    "interaction", "buff", "trait", "rel_track", "animation", "posture", "casp",
+})
+
+
+def _to_i64(val: int) -> int:
+    val &= 0xFFFFFFFFFFFFFFFF
+    return val - 0x10000000000000000 if val >= 0x8000000000000000 else val
+
+
+def _to_u64(val: int) -> int:
+    return val & 0xFFFFFFFFFFFFFFFF
+
+
+def _db_path() -> Path:
+    return config.cache_dir() / "catalog_index.db"
+
+
+def _connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(_db_path())
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS stbl_strings (
+            key INTEGER PRIMARY KEY,
+            text TEXT NOT NULL,
+            source TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS catalog_items (
+            kind TEXT NOT NULL,
+            item_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            display_name TEXT NOT NULL,
+            class_name TEXT NOT NULL,
+            target_type TEXT NOT NULL,
+            tags_json TEXT NOT NULL,
+            meta_json TEXT NOT NULL,
+            source TEXT NOT NULL,
+            PRIMARY KEY (kind, item_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_catalog_kind ON catalog_items(kind);
+        CREATE INDEX IF NOT EXISTS idx_catalog_source ON catalog_items(source);
+        CREATE VIRTUAL TABLE IF NOT EXISTS catalog_fts USING fts5(
+            kind UNINDEXED,
+            item_id UNINDEXED,
+            name,
+            display_name,
+            tokens,
+            tags,
+            source
+        );
+        CREATE TABLE IF NOT EXISTS catalog_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+    """)
+    return conn
+
+
+def tokenize_identifier(text: str) -> str:
+    """Split camelCase and snake_case identifiers into lowercase search tokens."""
+    if not text:
+        return ""
+    spaced = _CAMEL_RE.sub(" ", text)
+    parts = [p.lower() for p in _TOKEN_SPLIT_RE.split(spaced) if p]
+    return " ".join(dict.fromkeys(parts))
+
+
+def _resolve_tuning_instance(el: etree._Element) -> int | None:
+    for attr in ("{http://www.nra3d.com/Sims}id", "i:id", "id"):
+        v = el.get(attr)
+        if v and _HEX_KEY_RE.match(v):
+            return int(v, 16)
+    s = el.get("s")
+    if s:
+        if s.isdigit():
+            return int(s)
+        if _HEX_KEY_RE.match(s):
+            return int(s, 16)
+        return fnv32(s, high_bit=True)
+    n = el.get("n")
+    if n:
+        return fnv32(n, high_bit=True)
+    return None
+
+
+def _classify_kind(class_name: str, tuning_type: str, name: str) -> str | None:
+    cls = class_name.lower()
+    ttype = tuning_type.lower()
+    lname = name.lower()
+    if ttype in ("interaction",) or "interaction" in cls:
+        return "interaction"
+    if ttype == "buff" or cls == "buff" or cls.endswith("buff"):
+        return "buff"
+    if ttype == "trait" or cls == "trait" or cls.endswith("trait"):
+        return "trait"
+    if ttype in ("relbit", "statistic") or "relationship" in cls or "ltr_" in lname or "relbit" in cls:
+        if "relationship" in cls or "ltr_" in lname or "friendship" in lname or "romance" in lname or ttype == "relbit":
+            return "rel_track"
+    if ttype == "animation" or "animation" in cls:
+        return "animation"
+    if ttype == "posture" or "posture" in cls:
+        return "posture"
+    return None
+
+
+def _parse_stbl_key(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    text = raw.strip()
+    m = _HEX_KEY_RE.match(text)
+    if m:
+        return int(m.group(1), 16) & 0xFFFFFFFF
+    if text.isdigit():
+        val = int(text)
+        if val > 0:
+            return val & 0xFFFFFFFF
+    return None
+
+
+def _infer_target_type(root: etree._Element, class_name: str, name: str) -> str:
+    lname = name.lower()
+    lcls = class_name.lower()
+    if "social" in lcls or "sim_" in lname or "mixer_social" in lname:
+        return "sim"
+    for el in root.iter():
+        if not isinstance(el.tag, str):
+            continue
+        attr_n = (el.get("n") or "").lower()
+        txt = (el.text or "").strip().lower()
+        if attr_n in ("participant_type", "target_participant_type", "subject"):
+            if "targetsim" in txt or "listenersim" in txt:
+                return "sim"
+            if "object" in txt:
+                return "object"
+        if attr_n in ("object_tests", "required_objects", "carry_target"):
+            return "object"
+    if "drink" in lname or "eat" in lname or "sit" in lname or "cook" in lname:
+        return "object"
+    if "self" in lname:
+        return "self"
+    return "sim" if "interaction" in lcls else "self"
+
+
+def extract_catalog_record_from_xml(path: Path, source: str = "vanilla") -> dict | None:
+    """Parse one tuning XML file into a compact catalog record if relevant."""
+    try:
+        tree = etree.parse(str(path))
+    except (etree.XMLSyntaxError, OSError):
+        return None
+    root = tree.getroot()
+    if not isinstance(root.tag, str):
+        return None
+
+    local = etree.QName(root).localname
+    class_name = (root.get("c") or local) if local == "I" else local
+    tuning_type = (root.get("i") or "").lower()
+    name = root.get("n") or ""
+    if not name:
+        return None
+
+    kind = _classify_kind(class_name, tuning_type, name)
+    if kind is None:
+        return None
+
+    instance = _resolve_tuning_instance(root)
+    if instance is None:
+        return None
+
+    display_name_key = None
+    tooltip_key = None
+    mood = None
+    tags: list[str] = []
+
+    for el in root.iter():
+        if not isinstance(el.tag, str):
+            continue
+        n = (el.get("n") or "").lower()
+        txt = (el.text or "").strip()
+        if n in ("display_name", "buff_name", "trait_name", "interaction_name") and display_name_key is None:
+            display_name_key = _parse_stbl_key(txt)
+        elif n in ("display_name_tooltip", "buff_description", "trait_description") and tooltip_key is None:
+            tooltip_key = _parse_stbl_key(txt)
+        elif n == "mood_type" and txt:
+            mood = txt
+        elif n in ("category", "pie_menu_category", "trait_type", "buff_type") and txt:
+            tags.append(txt)
+        elif etree.QName(el).localname == "E" and txt and len(tags) < 20:
+            tags.append(txt)
+
+    return {
+        "record": "tuning",
+        "kind": kind,
+        "instance": instance,
+        "name": name,
+        "class_name": class_name,
+        "tuning_type": tuning_type,
+        "display_name_key": display_name_key,
+        "tooltip_key": tooltip_key,
+        "tags": list(dict.fromkeys(tags))[:20],
+        "target_type": _infer_target_type(root, class_name, name) if kind == "interaction" else "self",
+        "mood": mood,
+        "source": source,
+    }
+
+
+def _upsert_item(conn: sqlite3.Connection, *, kind: str, item_id: int,
+                 name: str, display_name: str, class_name: str,
+                 target_type: str, tags: list[str], meta: dict,
+                 source: str) -> None:
+    i64 = _to_i64(item_id)
+    tags_str = " ".join(tokenize_identifier(t) for t in tags)
+    tokens = " ".join(filter(None, [
+        tokenize_identifier(name),
+        tokenize_identifier(display_name),
+        tokenize_identifier(class_name),
+        tags_str,
+        tokenize_identifier(meta.get("mood") or ""),
+    ]))
+    conn.execute(
+        "INSERT OR REPLACE INTO catalog_items"
+        "(kind, item_id, name, display_name, class_name, target_type, tags_json, meta_json, source)"
+        " VALUES (?,?,?,?,?,?,?,?,?)",
+        (kind, i64, name, display_name, class_name, target_type,
+         json.dumps(tags, ensure_ascii=False),
+         json.dumps(meta, ensure_ascii=False), source),
+    )
+    conn.execute(
+        "DELETE FROM catalog_fts WHERE kind = ? AND item_id = ?",
+        (kind, str(i64)),
+    )
+    conn.execute(
+        "INSERT INTO catalog_fts(kind, item_id, name, display_name, tokens, tags, source)"
+        " VALUES (?,?,?,?,?,?,?)",
+        (kind, str(i64), name, display_name, tokens, " ".join(str(t) for t in tags), source),
+    )
+
+
+def _resolve_stbl_text(conn: sqlite3.Connection, key: int | None, fallback: str = "") -> str:
+    if key is None:
+        return fallback
+    row = conn.execute(
+        "SELECT text FROM stbl_strings WHERE key = ?",
+        (_to_i64(key & 0xFFFFFFFF),),
+    ).fetchone()
+    return row[0] if row else fallback
+
+
+def upsert_records(records: Iterable[dict], stbl: dict[int, str] | None = None) -> int:
+    """Insert or update catalog records and optional STBL strings."""
+    conn = _connect()
+    added = 0
+    try:
+        if stbl:
+            for k, txt in stbl.items():
+                conn.execute(
+                    "INSERT OR REPLACE INTO stbl_strings(key, text, source) VALUES (?,?,?)",
+                    (_to_i64(k & 0xFFFFFFFF), txt, "manual"),
+                )
+        for rec in records:
+            rtype = rec.get("record")
+            if rtype == "stbl":
+                conn.execute(
+                    "INSERT OR REPLACE INTO stbl_strings(key, text, source) VALUES (?,?,?)",
+                    (_to_i64(int(rec["key"]) & 0xFFFFFFFF), str(rec["text"]), str(rec.get("source", "unknown"))),
+                )
+                continue
+            if rtype == "casp":
+                raw_tags = rec.get("tags") or []
+                tag_labels = [f"cat_{t[0]}_val_{t[1]}" if isinstance(t, (list, tuple)) else str(t) for t in raw_tags]
+                if rec.get("tag_labels"):
+                    tag_labels = list(dict.fromkeys(tag_labels + list(rec["tag_labels"])))
+                disp = rec.get("display_name") or _resolve_stbl_text(conn, rec.get("part_title_key"), rec["name"])
+                meta = {
+                    "body_type": int(rec.get("body_type", 0)),
+                    "age_gender": int(rec.get("age_gender", 0)),
+                    "part_flags": int(rec.get("part_flags", 0)),
+                    "raw_tags": raw_tags,
+                }
+                _upsert_item(
+                    conn,
+                    kind="casp",
+                    item_id=int(rec["instance"]),
+                    name=str(rec["name"]),
+                    display_name=disp,
+                    class_name="CASPart",
+                    target_type="cas",
+                    tags=tag_labels,
+                    meta=meta,
+                    source=str(rec.get("source", "unknown")),
+                )
+                added += 1
+                continue
+
+            # Tuning record
+            kind = rec.get("kind") or _classify_kind(
+                str(rec.get("class_name", "")),
+                str(rec.get("tuning_type", "")),
+                str(rec.get("name", "")),
+            )
+            if not kind:
+                continue
+            disp = rec.get("display_name") or _resolve_stbl_text(
+                conn, rec.get("display_name_key"),
+                tokenize_identifier(str(rec["name"])).title(),
+            )
+            meta = {}
+            if rec.get("mood"):
+                meta["mood"] = rec["mood"]
+            if rec.get("tuning_type"):
+                meta["tuning_type"] = rec["tuning_type"]
+            if rec.get("tooltip_key"):
+                tt = _resolve_stbl_text(conn, rec.get("tooltip_key"))
+                if tt:
+                    meta["tooltip"] = tt
+            _upsert_item(
+                conn,
+                kind=kind,
+                item_id=int(rec["instance"]),
+                name=str(rec["name"]),
+                display_name=disp,
+                class_name=str(rec.get("class_name", kind.title())),
+                target_type=str(rec.get("target_type", "self")),
+                tags=[str(t) for t in (rec.get("tags") or [])],
+                meta=meta,
+                source=str(rec.get("source", "vanilla")),
+            )
+            added += 1
+        conn.commit()
+        return added
+    finally:
+        conn.close()
+
+
+def _ingest_jsonl(jsonl_path: Path) -> dict[str, int]:
+    stbl_batch: list[dict] = []
+    other_batch: list[dict] = []
+    with jsonl_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            if rec.get("record") == "stbl":
+                stbl_batch.append(rec)
+            else:
+                other_batch.append(rec)
+    # Insert STBL strings before items so display names resolve in one pass.
+    upsert_records(stbl_batch)
+    items_added = upsert_records(other_batch)
+    return {"stbl_loaded": len(stbl_batch), "items_loaded": items_added}
+
+
+def build_catalog_index(
+    tuning_dir: Path | str | None = None,
+    mods_dir: Path | str | None = None,
+    catalog_jsonl: Path | str | None = None,
+    run_extractor: bool = False,
+    force: bool = False,
+) -> dict:
+    """Build or refresh ``catalog_index.db`` from vanilla XML, JSONL, and Mods/."""
+    conn = _connect()
+    try:
+        if force:
+            for tbl in ("stbl_strings", "catalog_items", "catalog_fts", "catalog_meta"):
+                conn.execute(f"DELETE FROM {tbl}")
+            conn.commit()
+    finally:
+        conn.close()
+
+    stats = {
+        "status": "ok",
+        "extractor_ran": False,
+        "stbl_loaded": 0,
+        "jsonl_items_loaded": 0,
+        "xml_items_loaded": 0,
+        "total_items": 0,
+    }
+
+    resolved_mods = Path(mods_dir) if mods_dir else config.mods_dir()
+    resolved_tuning = Path(tuning_dir) if tuning_dir else config.extracted_tuning_dir()
+
+    if run_extractor:
+        cmd = setup.extractor_command()
+        if cmd is None:
+            return {
+                "status": "extractor_not_found",
+                "hint": "Install ts4-extract or set TS4_EXTRACT_DIR",
+            }
+        out_jsonl = config.cache_dir() / "mods_catalog.jsonl"
+        full_cmd = list(cmd)
+        if resolved_mods and resolved_mods.is_dir():
+            full_cmd += ["--mods-dir", str(resolved_mods)]
+        full_cmd += ["--export-catalog", str(out_jsonl), "--json"]
+        proc = subprocess.run(full_cmd, capture_output=True, text=True, check=False)
+        if proc.returncode not in (0, 1):
+            return {
+                "status": "extractor_failed",
+                "returncode": proc.returncode,
+                "stderr": proc.stderr[-500:],
+            }
+        stats["extractor_ran"] = True
+        catalog_jsonl = out_jsonl
+
+    if catalog_jsonl is not None:
+        jp = Path(catalog_jsonl)
+        if jp.is_file():
+            res = _ingest_jsonl(jp)
+            stats["stbl_loaded"] += res["stbl_loaded"]
+            stats["jsonl_items_loaded"] += res["items_loaded"]
+
+    if resolved_tuning and resolved_tuning.is_dir():
+        batch: list[dict] = []
+        for path in resolved_tuning.rglob("*.xml"):
+            rec = extract_catalog_record_from_xml(path, source="vanilla")
+            if rec is not None:
+                batch.append(rec)
+                if len(batch) >= 500:
+                    stats["xml_items_loaded"] += upsert_records(batch)
+                    batch.clear()
+        if batch:
+            stats["xml_items_loaded"] += upsert_records(batch)
+
+    stats["total_items"] = catalog_status()["items"]
+    return stats
+
+
+def catalog_status() -> dict:
+    if not _db_path().exists():
+        return {"indexed": False, "items": 0, "stbl_strings": 0, "by_kind": {}}
+    conn = _connect()
+    try:
+        items = conn.execute("SELECT COUNT(*) FROM catalog_items").fetchone()[0]
+        stbl_n = conn.execute("SELECT COUNT(*) FROM stbl_strings").fetchone()[0]
+        rows = conn.execute("SELECT kind, COUNT(*) FROM catalog_items GROUP BY kind").fetchall()
+        return {
+            "indexed": items > 0,
+            "items": items,
+            "stbl_strings": stbl_n,
+            "by_kind": {r[0]: r[1] for r in rows},
+            "db": str(_db_path()),
+        }
+    finally:
+        conn.close()
+
+
+def _format_row(row: tuple) -> dict:
+    kind, item_id, name, display_name, class_name, target_type, tags_json, meta_json, source = row
+    u64 = _to_u64(item_id)
+    return {
+        "id": u64,
+        "hex_id": f"0x{u64:016X}",
+        "kind": kind,
+        "name": name,
+        "display_name": display_name,
+        "class": class_name,
+        "target_type": target_type,
+        "tags": json.loads(tags_json),
+        "meta": json.loads(meta_json),
+        "source": source,
+    }
+
+
+def search_catalog(
+    query: str,
+    kind: str | None = None,
+    target_type: str | None = None,
+    source: str | None = None,
+    body_type: int | None = None,
+    age_gender: int | None = None,
+    limit: int = 8,
+) -> dict:
+    """Search the semantic catalog with BM25 FTS5 ranking + structured filters."""
+    if kind and kind not in VALID_KINDS:
+        return {"count": 0, "results": [], "error": f"invalid kind {kind!r}"}
+
+    conn = _connect()
+    try:
+        tokens = tokenize_identifier(query).split()
+        rows: list[tuple] = []
+
+        def _run_fts(fts_expr: str) -> list[tuple]:
+            sql = (
+                "SELECT c.kind, c.item_id, c.name, c.display_name, c.class_name, "
+                "c.target_type, c.tags_json, c.meta_json, c.source "
+                "FROM catalog_items c "
+                "JOIN catalog_fts f ON c.kind = f.kind AND CAST(c.item_id AS TEXT) = f.item_id "
+                "WHERE catalog_fts MATCH ?"
+            )
+            params: list = [fts_expr]
+            if kind:
+                sql += " AND c.kind = ?"
+                params.append(kind)
+            if target_type:
+                sql += " AND c.target_type = ?"
+                params.append(target_type)
+            if source:
+                sql += " AND c.source LIKE ?"
+                params.append(f"%{source}%")
+            sql += " ORDER BY bm25(catalog_fts) LIMIT ?"
+            params.append(max(limit * 4, limit))
+            return conn.execute(sql, params).fetchall()
+
+        if tokens:
+            and_expr = " ".join(f"{t}*" for t in tokens)
+            try:
+                rows = _run_fts(and_expr)
+            except sqlite3.OperationalError:
+                rows = []
+            if not rows and len(tokens) > 1:
+                or_expr = " OR ".join(f"{t}*" for t in tokens)
+                try:
+                    rows = _run_fts(or_expr)
+                except sqlite3.OperationalError:
+                    rows = []
+
+        if not rows:
+            like_sql = (
+                "SELECT kind, item_id, name, display_name, class_name, "
+                "target_type, tags_json, meta_json, source FROM catalog_items WHERE 1=1"
+            )
+            like_params: list = []
+            if query.strip():
+                like_sql += " AND (name LIKE ? OR display_name LIKE ? OR tags_json LIKE ?)"
+                q_pat = f"%{query.strip()}%"
+                like_params.extend([q_pat, q_pat, q_pat])
+            if kind:
+                like_sql += " AND kind = ?"
+                like_params.append(kind)
+            if target_type:
+                like_sql += " AND target_type = ?"
+                like_params.append(target_type)
+            if source:
+                like_sql += " AND source LIKE ?"
+                like_params.append(f"%{source}%")
+            like_sql += " LIMIT ?"
+            like_params.append(max(limit * 4, limit))
+            rows = conn.execute(like_sql, like_params).fetchall()
+
+        formatted = [_format_row(r) for r in rows]
+        if body_type is not None:
+            formatted = [r for r in formatted if r["meta"].get("body_type") == body_type]
+        if age_gender is not None:
+            formatted = [
+                r for r in formatted
+                if (int(r["meta"].get("age_gender", 0)) & age_gender) != 0
+            ]
+        formatted = formatted[:limit]
+        return {"count": len(formatted), "results": formatted}
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Starter seed catalog (standard Sims 4 baseline for offline/mock testing)
+# ---------------------------------------------------------------------------
+
+_STARTER_RECORDS: list[dict] = [
+    # Interactions
+    {"record": "tuning", "kind": "interaction", "instance": 13998, "name": "sim_Chat",
+     "display_name": "Chat", "class_name": "SuperInteraction", "target_type": "sim",
+     "tags": ["Interaction_Friendly", "Social", "Talk", "Converse"], "source": "vanilla:seed"},
+    {"record": "tuning", "kind": "interaction", "instance": 25824, "name": "mixer_social_Smile",
+     "display_name": "Smile Warmly", "class_name": "SocialMixerInteraction", "target_type": "sim",
+     "tags": ["Interaction_Friendly", "Smile", "Greeting", "Gesture"], "source": "vanilla:seed"},
+    {"record": "tuning", "kind": "interaction", "instance": 13328, "name": "drink_Water",
+     "display_name": "Drink Water", "class_name": "SuperInteraction", "target_type": "object",
+     "tags": ["Drink", "Water", "Glass", "Hydrate"], "source": "vanilla:seed"},
+    {"record": "tuning", "kind": "interaction", "instance": 13319, "name": "drink_Coffee",
+     "display_name": "Drink Coffee", "class_name": "SuperInteraction", "target_type": "object",
+     "tags": ["Drink", "Coffee", "Mug", "Cafe"], "source": "vanilla:seed"},
+    {"record": "tuning", "kind": "interaction", "instance": 25667, "name": "mixer_social_Flirt",
+     "display_name": "Flirt", "class_name": "SocialMixerInteraction", "target_type": "sim",
+     "tags": ["Interaction_Romantic", "Flirt", "Romance"], "source": "vanilla:seed"},
+    {"record": "tuning", "kind": "interaction", "instance": 25690, "name": "mixer_social_Hug",
+     "display_name": "Hug", "class_name": "SocialMixerInteraction", "target_type": "sim",
+     "tags": ["Interaction_Friendly", "Interaction_Affection", "Hug", "Embrace"], "source": "vanilla:seed"},
+    {"record": "tuning", "kind": "interaction", "instance": 25711, "name": "mixer_social_ExpressLove",
+     "display_name": "Confess Love", "class_name": "SocialMixerInteraction", "target_type": "sim",
+     "tags": ["Interaction_Romantic", "Love", "Confess", "Milestone"], "source": "vanilla:seed"},
+    {"record": "tuning", "kind": "interaction", "instance": 31564, "name": "sit_On_Sofa",
+     "display_name": "Sit", "class_name": "SuperInteraction", "target_type": "object",
+     "tags": ["Sit", "Sofa", "Chair", "Posture"], "source": "vanilla:seed"},
+    {"record": "tuning", "kind": "interaction", "instance": 25801, "name": "mixer_social_WaveHello",
+     "display_name": "Wave Hello", "class_name": "SocialMixerInteraction", "target_type": "sim",
+     "tags": ["Wave", "Greeting", "Friendly", "Gesture"], "source": "vanilla:seed"},
+    {"record": "tuning", "kind": "interaction", "instance": 25835, "name": "mixer_social_NodAgree",
+     "display_name": "Nod Thoughtfully", "class_name": "SocialMixerInteraction", "target_type": "sim",
+     "tags": ["Nod", "Agree", "Listen", "Gesture"], "source": "vanilla:seed"},
+    # Buffs
+    {"record": "tuning", "kind": "buff", "instance": 12490, "name": "buff_Mood_Happy",
+     "display_name": "Pleasant Conversation", "class_name": "Buff", "target_type": "self",
+     "tags": ["Mood_Happy", "Social", "Positive"], "mood": "Mood_Happy", "source": "vanilla:seed"},
+    {"record": "tuning", "kind": "buff", "instance": 12488, "name": "buff_Mood_Flirty",
+     "display_name": "Romantic Spark", "class_name": "Buff", "target_type": "self",
+     "tags": ["Mood_Flirty", "Romance", "Attraction"], "mood": "Mood_Flirty", "source": "vanilla:seed"},
+    {"record": "tuning", "kind": "buff", "instance": 12486, "name": "buff_Mood_Confident",
+     "display_name": "Self Assured", "class_name": "Buff", "target_type": "self",
+     "tags": ["Mood_Confident", "Poised"], "mood": "Mood_Confident", "source": "vanilla:seed"},
+    {"record": "tuning", "kind": "buff", "instance": 12487, "name": "buff_Mood_Embarrassed",
+     "display_name": "Awkward Moment", "class_name": "Buff", "target_type": "self",
+     "tags": ["Mood_Embarrassed", "Awkward"], "mood": "Mood_Embarrassed", "source": "vanilla:seed"},
+    {"record": "tuning", "kind": "buff", "instance": 12494, "name": "buff_Mood_Sad",
+     "display_name": "Heavy Heart", "class_name": "Buff", "target_type": "self",
+     "tags": ["Mood_Sad", "Melancholy"], "mood": "Mood_Sad", "source": "vanilla:seed"},
+    # Relationship tracks
+    {"record": "tuning", "kind": "rel_track", "instance": 16650, "name": "LTR_Friendship_Main",
+     "display_name": "Friendship", "class_name": "RelationshipTrack", "target_type": "sim",
+     "tags": ["Friendship", "Relationship"], "source": "vanilla:seed"},
+    {"record": "tuning", "kind": "rel_track", "instance": 16651, "name": "LTR_Romance_Main",
+     "display_name": "Romance", "class_name": "RelationshipTrack", "target_type": "sim",
+     "tags": ["Romance", "Love", "Relationship"], "source": "vanilla:seed"},
+    # Traits
+    {"record": "tuning", "kind": "trait", "instance": 9322, "name": "trait_Cheerful",
+     "display_name": "Cheerful", "class_name": "Trait", "target_type": "self",
+     "tags": ["Personality", "Warm", "Happy", "Friendly"], "source": "vanilla:seed"},
+    {"record": "tuning", "kind": "trait", "instance": 27454, "name": "trait_Romantic",
+     "display_name": "Romantic", "class_name": "Trait", "target_type": "self",
+     "tags": ["Personality", "Flirty", "Passionate", "Affectionate"], "source": "vanilla:seed"},
+    {"record": "tuning", "kind": "trait", "instance": 29571, "name": "trait_Outgoing",
+     "display_name": "Outgoing", "class_name": "Trait", "target_type": "self",
+     "tags": ["Personality", "Social", "Charismatic"], "source": "vanilla:seed"},
+    {"record": "tuning", "kind": "trait", "instance": 27913, "name": "trait_Bookworm",
+     "display_name": "Bookworm", "class_name": "Trait", "target_type": "self",
+     "tags": ["Personality", "Smart", "Quiet", "Scholarly"], "source": "vanilla:seed"},
+    {"record": "tuning", "kind": "trait", "instance": 27915, "name": "trait_Good",
+     "display_name": "Good", "class_name": "Trait", "target_type": "self",
+     "tags": ["Personality", "Kind", "Gentle", "Compassionate"], "source": "vanilla:seed"},
+    # CASP parts (body_type: 2=Hair, 6=Top, 7=Bottom, 8=FullBody, 10=Shoes, 15=Eyes)
+    {"record": "casp", "instance": 0x0000000000010001, "name": "yfHair_LongWavy_DarkBrown",
+     "display_name": "Long Wavy Dark Brown Hair", "body_type": 2, "age_gender": 0x2088,
+     "tag_labels": ["hair", "long", "wavy", "brown", "brunette", "female"], "source": "vanilla:seed"},
+    {"record": "casp", "instance": 0x0000000000010002, "name": "ymHair_ShortTextured_Black",
+     "display_name": "Short Textured Black Hair", "body_type": 2, "age_gender": 0x1088,
+     "tag_labels": ["hair", "short", "black", "male"], "source": "vanilla:seed"},
+    {"record": "casp", "instance": 0x0000000000010003, "name": "yfTop_CozyCardigan_Cream",
+     "display_name": "Cozy Cream Cardigan", "body_type": 6, "age_gender": 0x2088,
+     "tag_labels": ["top", "cardigan", "sweater", "cream", "casual", "female"], "source": "vanilla:seed"},
+    {"record": "casp", "instance": 0x0000000000010004, "name": "yfBottom_DenimJeans_Blue",
+     "display_name": "Blue Denim Jeans", "body_type": 7, "age_gender": 0x2088,
+     "tag_labels": ["bottom", "jeans", "denim", "blue", "casual", "female"], "source": "vanilla:seed"},
+    {"record": "casp", "instance": 0x0000000000010005, "name": "yfShoes_AnkleBoots_Leather",
+     "display_name": "Leather Ankle Boots", "body_type": 10, "age_gender": 0x2088,
+     "tag_labels": ["shoes", "boots", "leather", "female"], "source": "vanilla:seed"},
+    {"record": "casp", "instance": 0x0000000000010006, "name": "yuEyes_HazelGreen",
+     "display_name": "Hazel Green Eyes", "body_type": 15, "age_gender": 0x3088,
+     "tag_labels": ["eyes", "hazel", "green"], "source": "vanilla:seed"},
+]
+
+
+def seed_builtin_fallback_catalog() -> int:
+    """Populate starter catalog records if the catalog is currently empty."""
+    if catalog_status()["items"] > 0:
+        return 0
+    return upsert_records(_STARTER_RECORDS)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="sims4-st-index",
+        description="Build or query the Sims 4-ST semantic tuning & CAS catalog.",
+    )
+    parser.add_argument("--tuning-dir", type=Path, default=None)
+    parser.add_argument("--mods-dir", type=Path, default=None)
+    parser.add_argument("--catalog-jsonl", type=Path, default=None)
+    parser.add_argument("--run-extractor", action="store_true")
+    parser.add_argument("--seed-fallback", action="store_true")
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--search", type=str, default=None)
+    parser.add_argument("--kind", type=str, default=None)
+    args = parser.parse_args(argv)
+
+    if args.search is not None:
+        print(json.dumps(search_catalog(args.search, kind=args.kind), indent=2))
+        return 0
+
+    res = build_catalog_index(
+        tuning_dir=args.tuning_dir,
+        mods_dir=args.mods_dir,
+        catalog_jsonl=args.catalog_jsonl,
+        run_extractor=args.run_extractor,
+        force=args.force,
+    )
+    if args.seed_fallback:
+        res["seed_added"] = seed_builtin_fallback_catalog()
+        res["total_items"] = catalog_status()["items"]
+    print(json.dumps(res, indent=2))
+    return 0 if res.get("status") == "ok" else 1

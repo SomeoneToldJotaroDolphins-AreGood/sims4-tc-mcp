@@ -31,6 +31,10 @@ Issues = "https://github.com/SomeoneToldJotaroDolphins-AreGood/sims4-tc-mcp/issu
 [project.scripts]
 sims4-tc-mcp = "sims4_mcp.server:main"
 sims4-tc-mcp-setup = "sims4_mcp.setup:main"
+sims4-st-daemon = "sims4_mcp.roleplay.daemon:main"
+sims4-st-mock = "sims4_mcp.live_bridge.mock_bridge:main"
+sims4-st-index = "sims4_mcp.tuning.catalog:main"
+sims4-st-build = "sims4_mcp.bridge_builder:main"
 
 [dependency-groups]
 dev = [

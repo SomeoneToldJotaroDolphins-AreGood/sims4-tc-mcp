@@ -206,3 +206,63 @@ def test_extractor_command_missing(monkeypatch, tmp_path):
     monkeypatch.setattr(setup, "EXTRACTOR_DEFAULT_CHECKOUT",
                         tmp_path / "missing")
     assert setup.extractor_command() is None
+
+
+def test_update_installation_runs_git_uv_and_restarts_service(sandbox, monkeypatch, tmp_path):
+    main_repo = tmp_path / "Sims4Modding"
+    ext_repo = tmp_path / "ts4-extract"
+    main_repo.mkdir()
+    ext_repo.mkdir()
+    (ext_repo / ".git").mkdir()
+    (ext_repo / "pyproject.toml").write_text("[project]\n")
+
+    monkeypatch.setattr(setup, "repo_root", lambda: main_repo)
+    monkeypatch.setenv("TS4_EXTRACT_DIR", str(ext_repo))
+    monkeypatch.setattr(setup, "_service_active", lambda: True)
+    monkeypatch.setattr(setup.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    calls = []
+
+    class _Proc:
+        def __init__(self, rc=0, stdout="Already up to date."):
+            self.returncode = rc
+            self.stdout = stdout
+            self.stderr = ""
+
+    def fake_run(cmd, capture_output=True, text=True, check=False):
+        calls.append(cmd)
+        return _Proc()
+
+    monkeypatch.setattr(setup.subprocess, "run", fake_run)
+    res = setup.update_installation(restart_service=True, update_extractor=True)
+    assert res["ok"] is True
+    assert res["restarted_service"] is True
+    names = [s["name"] for s in res["steps"]]
+    assert names == [
+        "git pull (sims4-tc-mcp)",
+        "uv sync (sims4-tc-mcp)",
+        "git pull (ts4-extract)",
+        "uv sync (ts4-extract)",
+        "restart sims4-tc-mcp.service",
+    ]
+    assert ["--user", "restart", "sims4-tc-mcp.service"] == calls[-1][1:]
+
+
+def test_update_cli_flag_and_tui_menu(sandbox, monkeypatch, capsys):
+    monkeypatch.setattr(
+        setup,
+        "update_installation",
+        lambda restart_service=True, update_extractor=True: {
+            "ok": True,
+            "restarted_service": False,
+            "steps": [{"name": "git pull (sims4-tc-mcp)", "ok": True, "output": "ok"}],
+        },
+    )
+    rc = setup.main(["--update"])
+    assert rc == 0
+    assert "[OK] git pull (sims4-tc-mcp)" in capsys.readouterr().out
+
+    from rich.console import Console
+    c = Console(record=True)
+    setup._menu(c)
+    assert "Update server & TUI" in c.export_text()

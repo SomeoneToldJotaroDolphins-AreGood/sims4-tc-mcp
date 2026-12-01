@@ -152,6 +152,69 @@ class _GateVisitor(ast.NodeVisitor):
         # check_source().
         self.generic_visit(node)
 
+    def visit_Import(self, node):
+        for alias in node.names:
+            top = alias.name.split(".")[0]
+            if top in _STDLIB_POST_37:
+                min_py = _STDLIB_POST_37[top]
+                self._add(node, f"import {top}",
+                          f"Module {top!r} requires Python {min_py}",
+                          min_python=min_py)
+        self.generic_visit(node)
+
+    def visit_ImportFrom(self, node):
+        mod = (node.module or "").split(".")[0]
+        if mod in _STDLIB_POST_37:
+            min_py = _STDLIB_POST_37[mod]
+            self._add(node, f"from {mod} import ...",
+                      f"Module {mod!r} requires Python {min_py}",
+                      min_python=min_py)
+        elif node.module == "typing":
+            for alias in node.names:
+                if alias.name in _TYPING_POST_37:
+                    min_py = _TYPING_POST_37[alias.name]
+                    self._add(node, f"typing.{alias.name}",
+                              f"typing.{alias.name} requires Python {min_py}",
+                              min_python=min_py)
+        elif node.module == "functools":
+            for alias in node.names:
+                if alias.name in ("cached_property", "singledispatchmethod"):
+                    self._add(node, f"functools.{alias.name}",
+                              f"functools.{alias.name} requires Python 3.8",
+                              min_python="3.8")
+        self.generic_visit(node)
+
+    def visit_Attribute(self, node):
+        if node.attr in ("removeprefix", "removesuffix"):
+            self._add(node, f"str.{node.attr}",
+                      f"str.{node.attr} requires Python 3.9",
+                      min_python="3.9")
+        elif (node.attr == "to_thread"
+              and isinstance(node.value, ast.Name)
+              and node.value.id == "asyncio"):
+            self._add(node, "asyncio.to_thread",
+                      "asyncio.to_thread requires Python 3.9",
+                      min_python="3.9")
+        self.generic_visit(node)
+
+
+_STDLIB_POST_37 = {
+    "zoneinfo": "3.9",
+    "graphlib": "3.9",
+    "tomllib": "3.11",
+}
+
+_TYPING_POST_37 = {
+    "Literal": "3.8",
+    "TypedDict": "3.8",
+    "Final": "3.8",
+    "Protocol": "3.8",
+    "Annotated": "3.9",
+    "ParamSpec": "3.10",
+    "TypeAlias": "3.10",
+    "Self": "3.11",
+}
+
 
 _BUILTIN_GENERICS = {
     "list", "dict", "set", "frozenset", "tuple", "type",

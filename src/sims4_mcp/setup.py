@@ -137,6 +137,19 @@ EXTRACTOR_NAME = "ts4-extract"
 EXTRACTOR_DEFAULT_CHECKOUT = Path.home() / "Projects" / "ts4-extract"
 
 
+def extractor_checkout_dir() -> Path | None:
+    """Return the local ``ts4-extract`` git checkout if present."""
+    candidates = []
+    env = os.environ.get("TS4_EXTRACT_DIR", "").strip()
+    if env:
+        candidates.append(Path(env).expanduser())
+    candidates.append(EXTRACTOR_DEFAULT_CHECKOUT)
+    for candidate in candidates:
+        if (candidate / ".git").exists() and (candidate / "pyproject.toml").is_file():
+            return candidate
+    return None
+
+
 def extractor_command() -> list[str] | None:
     """How to invoke the companion extractor, if it is available.
 
@@ -594,7 +607,7 @@ def _menu(console) -> None:
         ("2", "Install background service", "6", "Add desktop icon"),
         ("3", "Re-detect game folders", "7", "Stop background service"),
         ("4", "Change port", "8", "Extract tuning + TDESC  (ts4-extract)"),
-        ("q", "Quit", "", ""),
+        ("9", "Update server & TUI", "q", "Quit"),
     ]
     table = Table.grid(padding=(0, 1))
     table.add_column(justify="right", style="bold cyan", width=1)
@@ -606,6 +619,62 @@ def _menu(console) -> None:
     console.print(table)
 
 
+def _run_update_step(name: str, cmd: list[str]) -> dict:
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        out = (proc.stdout or proc.stderr or "").strip()
+        return {
+            "name": name,
+            "cmd": cmd,
+            "ok": proc.returncode == 0,
+            "returncode": proc.returncode,
+            "output": out[-300:] if out else "",
+        }
+    except OSError as exc:
+        return {
+            "name": name,
+            "cmd": cmd,
+            "ok": False,
+            "returncode": 1,
+            "output": str(exc),
+        }
+
+
+def update_installation(restart_service: bool = True,
+                        update_extractor: bool = True) -> dict:
+    """Pull latest changes via git, run ``uv sync``, and restart the systemd service."""
+    repo = repo_root()
+    uv = uv_binary()
+    git = shutil.which("git") or "git"
+    steps: list[dict] = []
+
+    steps.append(_run_update_step("git pull (sims4-tc-mcp)",
+                                  [git, "-C", str(repo), "pull", "--ff-only"]))
+    steps.append(_run_update_step("uv sync (sims4-tc-mcp)",
+                                  [uv, "sync", "--directory", str(repo)]))
+
+    if update_extractor:
+        ext_dir = extractor_checkout_dir()
+        if ext_dir is not None:
+            steps.append(_run_update_step("git pull (ts4-extract)",
+                                          [git, "-C", str(ext_dir), "pull", "--ff-only"]))
+            steps.append(_run_update_step("uv sync (ts4-extract)",
+                                          [uv, "sync", "--directory", str(ext_dir)]))
+
+    restarted = False
+    if restart_service and shutil.which("systemctl") and (_service_active() or SERVICE_FILE.is_file()):
+        res = _run_update_step(f"restart {APP_NAME}.service",
+                               ["systemctl", "--user", "restart", f"{APP_NAME}.service"])
+        steps.append(res)
+        restarted = bool(res["ok"])
+
+    return {
+        "ok": all(s["ok"] for s in steps),
+        "restarted_service": restarted,
+        "steps": steps,
+    }
+
+
 def tui(host: str = "0.0.0.0",
         overrides: dict[str, str | None] | None = None) -> int:
     """Interactive menu for non-technical users."""
@@ -614,7 +683,7 @@ def tui(host: str = "0.0.0.0",
 
     console = Console()
     config = _load_or_build(host, overrides)
-    choices = ["1", "2", "3", "4", "5", "6", "7", "8", "q"]
+    choices = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "q"]
 
     while True:
         if console.is_terminal:
@@ -679,6 +748,21 @@ def tui(host: str = "0.0.0.0",
             else:
                 console.print("[yellow]extractor did not finish cleanly "
                               f"(exit {code}).[/yellow]")
+        elif choice == "9":
+            console.print("[cyan]Updating server & TUI…[/cyan]")
+            summary = update_installation(restart_service=True, update_extractor=True)
+            for step in summary["steps"]:
+                mark = "[green]✓[/green]" if step["ok"] else "[red]✗[/red]"
+                console.print(f"  {mark} {step['name']}")
+                if step.get("output"):
+                    console.print(f"    [dim]{step['output']}[/dim]")
+            if summary["ok"]:
+                console.print("[green]Update complete.[/green]")
+                if console.is_terminal:
+                    Prompt.ask("Press Enter to reload TUI", default="", show_default=False)
+                    os.execv(sys.executable, [sys.executable, *sys.argv])
+            else:
+                console.print("[yellow]Update finished with errors.[/yellow]")
         Prompt.ask("Press Enter", default="", show_default=False)
 
 
@@ -740,6 +824,8 @@ def _parser() -> argparse.ArgumentParser:
                              "corpora before starting")
     parser.add_argument("--status", action="store_true",
                         help="show detection + running state, then exit")
+    parser.add_argument("--update", action="store_true",
+                        help="git pull, uv sync, and restart background service")
     parser.add_argument("--print-client-config", action="store_true",
                         help="print the OpenCode entry and exit")
     parser.add_argument("--port", type=int, default=None)
@@ -765,6 +851,14 @@ def main(argv: list[str] | None = None) -> int:
     }
     if args.status:
         return status()
+    if args.update:
+        summary = update_installation(restart_service=True, update_extractor=True)
+        for step in summary["steps"]:
+            mark = "OK" if step["ok"] else "ERR"
+            print(f"[{mark}] {step['name']}", flush=True)
+            if step.get("output"):
+                print(f"     {step['output']}", flush=True)
+        return 0 if summary["ok"] else 1
     if args.extract:
         code = extract_game_data()
         if code != 0:

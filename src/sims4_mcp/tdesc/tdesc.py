@@ -267,6 +267,9 @@ def _db_path() -> Path:
 
 def _connect() -> sqlite3.Connection:
     conn = sqlite3.connect(_db_path())
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA temp_store=MEMORY")
     conn.execute(
         "CREATE TABLE IF NOT EXISTS tdesc "
         "(class TEXT PRIMARY KEY, super TEXT, json TEXT)")
@@ -293,7 +296,7 @@ def build_index(force: bool = False) -> int:
             for path in Path(root).rglob("*.tdesc"):
                 try:
                     classes = parse_tdesc_xml(path.read_bytes())
-                except (etree.XMLSyntaxError, OSError):
+                except Exception:  # noqa: BLE001 - skip malformed individual tdesc
                     continue
                 for c in classes:
                     conn.execute(

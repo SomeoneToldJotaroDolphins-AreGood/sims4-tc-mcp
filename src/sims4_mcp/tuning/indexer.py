@@ -40,6 +40,8 @@ def _db_path() -> Path:
 def _connect() -> sqlite3.Connection:
     conn = sqlite3.connect(_db_path())
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA temp_store=MEMORY")
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS tuning (
             instance INTEGER PRIMARY KEY,
@@ -59,13 +61,17 @@ def _connect() -> sqlite3.Connection:
 
 
 def _resolve_instance(el: etree._Element) -> int | None:
-    """The tuning's own instance: i:id attr, or FNV of s= / n=."""
+    """The tuning's own instance: i:id attr, decimal/hex s=, or FNV of s= / n=."""
     for attr in (f"{{{SIMS_NS}}}id", "i:id", "id"):
         v = el.get(attr)
         if v and _HEX_RE.match(v):
             return int(v, 16)
     s = el.get("s")
     if s:
+        if s.isdigit():
+            return int(s)
+        if _HEX_RE.match(s):
+            return int(s, 16)
         return fnv32(s, high_bit=True)
     n = el.get("n")
     if n:
@@ -86,6 +92,13 @@ def _extract_refs(el: etree._Element, source: int) -> list[tuple[int, int, str]]
                 if target and target != source:
                     fname = node.get("n") or etree.QName(node).localname
                     refs.append((source, target, fname))
+        if etree.QName(node).localname == "T" and node.text:
+            txt = node.text.strip()
+            if 3 <= len(txt) <= 19 and txt.isdigit():
+                target = int(txt)
+                if target and target != source and target <= 0x7FFFFFFFFFFFFFFF:
+                    fname = node.get("n") or "T"
+                    refs.append((source, target, fname))
     return refs
 
 
@@ -101,12 +114,13 @@ def index_file(conn: sqlite3.Connection, path: Path) -> int:
     for el in root.iter():
         if not isinstance(el.tag, str):
             continue
-        if etree.QName(el.tag).localname in _VALUE_TAGS:
+        local = etree.QName(el.tag).localname
+        if local in _VALUE_TAGS:
             continue
         instance = _resolve_instance(el)
         if instance is None:
             continue
-        cls = etree.QName(el).localname
+        cls = (el.get("c") or local) if local == "I" else local
         name = el.get("n") or ""
         skey = el.get("s") or ""
         type_id = fnv32(cls, high_bit=False)
@@ -193,11 +207,18 @@ def index_status() -> dict:
 # Queries
 # ---------------------------------------------------------------------------
 
+def _fts_query(query: str) -> str:
+    tokens = [t for t in re.findall(r"[A-Za-z0-9_]+", query) if t]
+    if not tokens:
+        return query
+    return " ".join(tokens)
+
+
 def search(query: str, class_filter: str | None = None,
            limit: int = 20) -> list[dict]:
     conn = _connect()
     try:
-        q = f'"{query}"' if " " in query else query
+        q = _fts_query(query)
         sql = ("SELECT t.instance, t.name, t.class, t.path FROM tuning t "
                "JOIN tuning_fts f ON t.instance = f.instance "
                "WHERE tuning_fts MATCH ?")

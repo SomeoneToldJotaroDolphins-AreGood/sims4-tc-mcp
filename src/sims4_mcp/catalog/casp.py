@@ -63,6 +63,7 @@ class CaspPart:
     body_type: int
     simoleon_price: int
     keys: list[TGI] = field(default_factory=list)
+    tags: list[tuple[int, int]] = field(default_factory=list)
     part_flags_offset: int = 0
     age_gender_offset: int = 0
 
@@ -80,6 +81,7 @@ class CaspPart:
             "simoleon_price": self.simoleon_price,
             "part_flags": f"0x{self.part_flags:02X}",
             "flags": self.flags(),
+            "tags": [{"category": c, "value": v} for c, v in self.tags],
             "keys": [str(k) for k in self.keys],
         }
 
@@ -142,11 +144,17 @@ def parse_casp(data: bytes) -> CaspPart:
     part_flags = struct.unpack("<B", r.read(1))[0]
 
     # remaining fields are parsed only far enough to be informative
+    tags: list[tuple[int, int]] = []
     try:
         r.read(8)   # excludePartFlags
         r.read(4)   # excludeModifierRegionFlags
         tag_count = struct.unpack("<I", r.read(4))[0]
-        r.read(4 * tag_count)
+        if tag_count <= 2048:
+            for _ in range(tag_count):
+                cat, val = struct.unpack("<HH", r.read(4))
+                tags.append((cat, val))
+        else:
+            r.read(4 * tag_count)
         simoleon_price = struct.unpack("<I", r.read(4))[0]
         r.read(4)  # partTitleKey
         r.read(4)  # partDescKey
@@ -178,7 +186,7 @@ def parse_casp(data: bytes) -> CaspPart:
     return CaspPart(
         version=version, name=name, display_index=display_index,
         part_flags=part_flags, age_gender=age_gender, body_type=body_type,
-        simoleon_price=simoleon_price, keys=keys,
+        simoleon_price=simoleon_price, keys=keys, tags=tags,
         part_flags_offset=flags_offset,
         age_gender_offset=age_gender_offset)
 

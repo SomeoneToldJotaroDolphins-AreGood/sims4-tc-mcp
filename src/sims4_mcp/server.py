@@ -21,6 +21,9 @@ import base64
 import hashlib
 import hmac
 import json
+import threading
+import time
+import uuid
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -28,22 +31,30 @@ from mcp.server.mcpserver import MCPServer
 from pydantic import BaseModel, Field
 
 from . import config
+from .bridge_builder import build_all as _build_st_artifacts
 from .catalog.patcher import batch_create_catalog_overrides as _batch_overrides
 from .catalog.patcher import inspect_catalog_resource
 from .crypto.fnv import format_hash
 from .dbpf.package import PackageError, parse_package, read_package
+from .dbpf.retail import (
+    decompress_payload as _retail_decompress,
+    parse_retail_stbl_v5 as _parse_retail_stbl,
+    read_retail_index as _read_retail_index,
+)
 from .live_bridge.bridge import bridge_command as _bridge_command
 from .live_bridge.diagnostics import analyze_last_exception as _analyze
+from .live_bridge.session_client import get_bridge_client
 from .models import TGI, TYPE_CASP, TYPE_COBJ, TYPE_OBJD, TYPE_SIMDATA, TYPE_STBL
 from .project import compile_tuning as _compile_tuning
 from .project import build_project, write_project_package
 from .pyengine import astindex, injector, packager
 from .pyengine.gatekeeper import check_source
+from .roleplay.cards import build_cas_blueprint, find_character_card
 from .simdata.simdata import parse_simdata
 from .stbl.dictionary import create_dictionary
 from .stbl.stbl import parse_stbl
-from .tdesc import tdesc
-from .tuning import indexer
+from .tdesc import tdesc as _tdesc_mod
+from .tuning import catalog, indexer
 from .tuning.indexer import build_index as _build_tuning_index
 
 mcp = MCPServer(
@@ -225,14 +236,14 @@ def create_stbl_dictionary(strings: list[dict], base_name: str,
 @mcp.tool()
 def query_tdesc_schema(class_name: str) -> dict:
     """Return the tunable schema + starter XML for a tuning class."""
-    schema = tdesc.query_class(class_name)
+    schema = _tdesc_mod.query_class(class_name)
     if schema is None:
         return {"found": False, "class": class_name,
                 "hint": "Set SIMS4_TDESC_DIR and run the index, or use a "
                         "bundled class: Trait, Buff, SuperInteraction, "
                         "LootActions, TestSetInstance"}
     return {"found": True, "schema": schema,
-            "xml_skeleton": tdesc.xml_skeleton(class_name)}
+            "xml_skeleton": _tdesc_mod.xml_skeleton(class_name)}
 
 
 # ---------------------------------------------------------------------------
@@ -408,18 +419,352 @@ def bridge_send_command(host: str, port: int, command: str,
                            allow_exec=allow_exec).as_dict()
 
 
+_INDEX_JOBS: dict[str, dict] = {}
+_INDEX_LOCK = threading.Lock()
+
+
+def _run_index_job(job_id: str, fn) -> None:
+    with _INDEX_LOCK:
+        _INDEX_JOBS[job_id]["status"] = "running"
+        _INDEX_JOBS[job_id]["started_at"] = time.time()
+    try:
+        res = fn()
+        with _INDEX_LOCK:
+            _INDEX_JOBS[job_id]["status"] = "done"
+            _INDEX_JOBS[job_id]["finished_at"] = time.time()
+            _INDEX_JOBS[job_id]["result"] = res
+    except Exception as exc:  # noqa: BLE001
+        with _INDEX_LOCK:
+            _INDEX_JOBS[job_id]["status"] = "error"
+            _INDEX_JOBS[job_id]["finished_at"] = time.time()
+            _INDEX_JOBS[job_id]["error"] = f"{type(exc).__name__}: {exc}"
+
+
+def _start_index_job(kind: str, fn) -> dict:
+    job_id = uuid.uuid4().hex[:10]
+    with _INDEX_LOCK:
+        _INDEX_JOBS[job_id] = {
+            "job_id": job_id,
+            "kind": kind,
+            "status": "queued",
+            "created_at": time.time(),
+        }
+    t = threading.Thread(target=_run_index_job, args=(job_id, fn), daemon=True)
+    t.start()
+    return {"status": "started", "job_id": job_id, "kind": kind}
+
+
 @mcp.tool()
 def rebuild_indexes(tuning: bool = True, python_api: bool = True,
-                    tdesc: bool = True, force: bool = False) -> dict:
-    """(Re)build the vanilla tuning, game Python and TDESC indexes."""
-    result: dict = {}
-    if tuning:
-        result["tuning"] = _build_tuning_index(force=force)
-    if python_api:
-        result["python_api"] = astindex.build_index(force=force)
-    if tdesc:
-        result["tdesc"] = {"classes": tdesc.build_index(force=force)}
-    return result
+                    tdesc: bool = True, force: bool = False,
+                    catalog_index: bool = False,
+                    background: bool = False) -> dict:
+    """(Re)build the vanilla tuning, game Python, TDESC, and semantic catalog indexes."""
+    def _work() -> dict:
+        result: dict = {}
+        if tuning:
+            result["tuning"] = _build_tuning_index(force=force)
+        if python_api:
+            result["python_api"] = astindex.build_index(force=force)
+        if tdesc:
+            result["tdesc"] = {"classes": _tdesc_mod.build_index(force=force)}
+        if catalog_index:
+            result["catalog"] = catalog.build_catalog_index(force=force)
+        return result
+
+    if background:
+        return _start_index_job("rebuild_indexes", _work)
+    return _work()
+
+
+@mcp.tool()
+def get_index_job_status(job_id: Optional[str] = None) -> dict:
+    """Inspect status of background index-building jobs."""
+    with _INDEX_LOCK:
+        if job_id:
+            job = _INDEX_JOBS.get(job_id)
+            return dict(job) if job else {"found": False, "job_id": job_id}
+        jobs = [dict(v) for v in _INDEX_JOBS.values()]
+    return {"jobs": jobs[-10:], "count": len(jobs)}
+
+
+# ---------------------------------------------------------------------------
+# Sims 4-ST Live Roleplay, Game-PC Exploration & Artifact Tools
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def search_game_catalog(
+    query: str,
+    kind: Optional[Literal[
+        "interaction", "buff", "trait", "rel_track", "animation", "posture", "casp"
+    ]] = None,
+    target_type: Optional[str] = None,
+    source: Optional[str] = None,
+    body_type: Optional[int] = None,
+    age_gender: Optional[int] = None,
+    limit: int = 8,
+) -> dict:
+    """Token-efficient FTS5 search across vanilla + Mods/ tunings and CASP parts."""
+    return catalog.search_catalog(
+        query=query,
+        kind=kind,
+        target_type=target_type,
+        source=source,
+        body_type=body_type,
+        age_gender=age_gender,
+        limit=limit,
+    )
+
+
+@mcp.tool()
+def rebuild_catalog_index(
+    tuning_dir: Optional[str] = None,
+    mods_dir: Optional[str] = None,
+    catalog_jsonl: Optional[str] = None,
+    run_extractor: bool = False,
+    seed_fallback: bool = False,
+    force: bool = False,
+    background: bool = False,
+) -> dict:
+    """Build or refresh the Sims 4-ST semantic Action/Buff/Trait/CAS catalog index."""
+    def _work() -> dict:
+        res = catalog.build_catalog_index(
+            tuning_dir=tuning_dir,
+            mods_dir=mods_dir,
+            catalog_jsonl=catalog_jsonl,
+            run_extractor=run_extractor,
+            force=force,
+        )
+        if seed_fallback:
+            res["seed_added"] = catalog.seed_builtin_fallback_catalog()
+            res["total_items"] = catalog.catalog_status()["items"]
+        return res
+
+    if background:
+        return _start_index_job("rebuild_catalog_index", _work)
+    return _work()
+
+
+@mcp.tool()
+def list_installed_mods(
+    subdir: Optional[str] = None,
+    pattern: str = "*",
+    limit: int = 200,
+) -> dict:
+    """List installed .package and .ts4script files in SIMS4_MODS_DIR and detect known script mods."""
+    root = config.mods_dir()
+    if root is None or not root.is_dir():
+        return {"ok": False, "error": "SIMS4_MODS_DIR is not configured or missing"}
+    target = (root / subdir).resolve() if subdir else root.resolve()
+    if not target.is_relative_to(root.resolve()) or not target.is_dir():
+        return {"ok": False, "error": f"invalid subdir {subdir!r}"}
+
+    packages: list[dict] = []
+    scripts: list[dict] = []
+    detected: set[str] = set()
+    known_markers = {
+        "wickedwhims": "wickedwhims",
+        "mc_cmd_center": "mccc",
+        "mc_control": "mccc",
+        "basemental": "basemental",
+        "xml_injector": "xml_injector",
+        "sims4communitylib": "s4cl",
+        "lot51_core": "lot51_core",
+        "sims4st": "sims4_st",
+    }
+
+    for p in sorted(target.rglob(pattern)):
+        if not p.is_file():
+            continue
+        suf = p.suffix.lower()
+        if suf not in (".package", ".ts4script"):
+            continue
+        rel = p.relative_to(root).as_posix()
+        lower = rel.lower().replace("-", "_")
+        for marker, mod_name in known_markers.items():
+            if marker in lower:
+                detected.add(mod_name)
+        item = {"path": rel, "size": p.stat().st_size}
+        if suf == ".package" and len(packages) < limit:
+            packages.append(item)
+        elif suf == ".ts4script" and len(scripts) < limit:
+            scripts.append(item)
+
+    return {
+        "ok": True,
+        "mods_dir": str(root),
+        "detected_script_mods": sorted(detected),
+        "package_count": len(packages),
+        "script_count": len(scripts),
+        "packages": packages,
+        "scripts": scripts,
+    }
+
+
+@mcp.tool()
+def inspect_retail_package(
+    package_path: str,
+    limit: int = 100,
+    type_filter: Optional[str] = None,
+) -> dict:
+    """Inspect a retail Sims 4 DBPF 2.1 (v7.3 / RefPack / STBL v5) .package file."""
+    p = Path(package_path)
+    if not p.is_file():
+        return {"ok": False, "error": f"file not found: {package_path}"}
+    entries = _read_retail_index(p)
+    tf = int(type_filter, 16) if type_filter and type_filter.lower().startswith("0x") else (
+        int(type_filter) if type_filter else None
+    )
+    items: list[dict] = []
+    with p.open("rb") as fh:
+        for e in entries:
+            if tf is not None and e.tgi.type != tf:
+                continue
+            row: dict = {
+                "tgi": str(e.tgi),
+                "type": e.tgi.type_name,
+                "size": e.size,
+                "size_decompressed": e.size_decompressed,
+                "compression": f"0x{e.compression:04X}",
+            }
+            if len(items) < 20:
+                try:
+                    fh.seek(e.position)
+                    raw = _retail_decompress(fh.read(e.size), e.compression, e.size_decompressed)
+                    if e.tgi.type == TYPE_STBL:
+                        stbl = _parse_retail_stbl(raw)
+                        row["stbl_count"] = len(stbl)
+                        row["stbl_sample"] = list(stbl.values())[:3]
+                    elif raw.lstrip().startswith(b"<"):
+                        from lxml import etree
+                        root = etree.fromstring(raw)
+                        row["tuning_class"] = root.get("c") or etree.QName(root).localname
+                        row["tuning_name"] = root.get("n")
+                except Exception:  # noqa: BLE001
+                    pass
+            items.append(row)
+            if len(items) >= limit:
+                break
+    return {
+        "ok": True,
+        "package": str(p),
+        "total_entries": len(entries),
+        "returned": len(items),
+        "entries": items,
+    }
+
+
+@mcp.tool()
+def build_sims4_st_artifacts(
+    output_dir: Optional[str] = None,
+    host: str = "127.0.0.1",
+    port: int = 45792,
+    token: str = "",
+    reply_ui_mode: Literal["notification", "modal"] = "notification",
+) -> dict:
+    """Validate & build Sims4ST_Bridge.ts4script, Sims4ST_PieMenu.package, and sims4_st_bridge.json."""
+    dest = output_dir
+    if not dest:
+        mods = config.mods_dir()
+        if mods is None:
+            return {"ok": False, "error": "pass output_dir or configure SIMS4_MODS_DIR"}
+        dest = str(mods / "Sims4ST")
+    return _build_st_artifacts(
+        dest, host=host, port=port, token=token, reply_ui_mode=reply_ui_mode
+    )
+
+
+@mcp.tool()
+def get_scene_context(
+    actor_sim_id: Optional[int] = None,
+    target_sim_id: Optional[int] = None,
+    radius: float = 12.0,
+) -> dict:
+    """Fetch live lot, Sim states, moods, relationships, nearby objects, and adapters."""
+    return get_bridge_client().call_sync(
+        "get_scene_context",
+        {"actor_sim_id": actor_sim_id, "target_sim_id": target_sim_id, "radius": radius},
+    )
+
+
+@mcp.tool()
+def execute_sim_actions(actions: list[dict]) -> dict:
+    """Dispatch resolved Tuning IDs / animations to Persona Sim and/or Character Sim(s)."""
+    return get_bridge_client().call_sync("execute_sim_actions", {"actions": actions})
+
+
+@mcp.tool()
+def mutate_game_state(
+    sim_id: int,
+    target_sim_id: Optional[int] = None,
+    relationship_deltas: Optional[dict] = None,
+    add_buffs: Optional[list[int]] = None,
+    remove_buffs: Optional[list[int]] = None,
+    add_traits: Optional[list[int]] = None,
+    remove_traits: Optional[list[int]] = None,
+    add_rel_bits: Optional[list[int]] = None,
+    remove_rel_bits: Optional[list[int]] = None,
+    add_sentiments: Optional[list[dict]] = None,
+    apply_loot_ids: Optional[list[int]] = None,
+    buff_duration_minutes: Optional[float] = None,
+    outfit_category: Optional[str] = None,
+    hold_autonomy: Optional[bool] = None,
+) -> dict:
+    """Update relationship tracks/bits/sentiments, loot, buffs, traits, outfits, or autonomy hold."""
+    return get_bridge_client().call_sync(
+        "mutate_game_state",
+        {
+            "sim_id": sim_id,
+            "target_sim_id": target_sim_id,
+            "relationship_deltas": relationship_deltas or {},
+            "add_buffs": add_buffs or [],
+            "remove_buffs": remove_buffs or [],
+            "add_traits": add_traits or [],
+            "remove_traits": remove_traits or [],
+            "add_rel_bits": add_rel_bits or [],
+            "remove_rel_bits": remove_rel_bits or [],
+            "add_sentiments": add_sentiments or [],
+            "apply_loot_ids": apply_loot_ids or [],
+            "buff_duration_minutes": buff_duration_minutes,
+            "outfit_category": outfit_category,
+            "hold_autonomy": hold_autonomy,
+        },
+    )
+
+
+@mcp.tool()
+def generate_sim_from_card(
+    card_id: str,
+    mode: Literal["spawn", "edit_existing"] = "spawn",
+    target_sim_id: Optional[int] = None,
+    spawn_on_lot: bool = True,
+) -> dict:
+    """Resolve a Character Card into catalog CASP/Trait IDs and spawn or edit a Sim."""
+    try:
+        card = find_character_card(card_id)
+    except FileNotFoundError as exc:
+        return {"ok": False, "error": str(exc)}
+    blueprint = build_cas_blueprint(
+        card, mode=mode, target_sim_id=target_sim_id, spawn_on_lot=spawn_on_lot
+    )
+    res = get_bridge_client().call_sync("generate_sim_from_card", blueprint)
+    if not res.get("ok"):
+        res["blueprint"] = blueprint
+    return res
+
+
+@mcp.tool()
+def invoke_mod_adapter(
+    adapter: str,
+    action: str,
+    params_json: str = "{}",
+) -> dict:
+    """Invoke a loaded script-mod adapter (e.g. wickedwhims) cleanly."""
+    params = json.loads(params_json) if params_json else {}
+    return get_bridge_client().call_sync(
+        "invoke_mod_adapter",
+        {"adapter": adapter, "action": action, "params": params},
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -434,12 +779,16 @@ def config_resource() -> str:
 
 @mcp.resource("sims4://indexes")
 def indexes_resource() -> str:
-    """Status of the tuning and game-Python indexes."""
+    """Status of the tuning, semantic catalog, and game-Python indexes."""
+    with _INDEX_LOCK:
+        jobs = [dict(v) for v in _INDEX_JOBS.values()][-5:]
     return _dumps({
         "tuning": indexer.index_status(),
+        "catalog": catalog.catalog_status(),
         "python_api_dir": str(config.decompiled_scripts_dir()
                               or "unconfigured"),
         "tdesc_dir": str(config.tdesc_dir() or "unconfigured"),
+        "index_jobs": jobs,
     })
 
 
