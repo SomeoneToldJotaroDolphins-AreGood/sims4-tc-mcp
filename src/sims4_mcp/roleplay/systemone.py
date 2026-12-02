@@ -1,4 +1,4 @@
-"""TypeSafe AI System One ("Jev") client for calibrated decisions, routing, and choice selection."""
+"""Decision / System One client (NanoGPT native /api/v1/decisions & TypeSafe /v1/systemone)."""
 
 from __future__ import annotations
 
@@ -14,11 +14,20 @@ from pydantic import BaseModel, Field
 from .config import ProviderConfig, TierModelConfig
 
 JEV_MODELS: tuple[tuple[str, str], ...] = (
-    ("jev-latest", "TypeSafe Jev (latest System One decision model)"),
-    ("jev-preview", "TypeSafe Jev (preview System One decision model)"),
-    ("jev-1.14.0", "TypeSafe Jev 1.14.0 (pinned)"),
-    ("jev-1.13.0", "TypeSafe Jev 1.13.0 (pinned)"),
+    ("typesafe/jev-latest", "TypeSafe Jev Latest (NanoGPT Decisions)"),
+    ("typesafe/jev-1.14", "TypeSafe Jev 1.14 (NanoGPT Decisions)"),
+    ("typesafe/jev-1.13", "TypeSafe Jev 1.13 (NanoGPT Decisions)"),
+    ("perplexity/pplx-decider-v1.2", "Perplexity PPLX Decider v1.2 ($0.02/1M)"),
+    ("inception/mercury-decide", "Inception Mercury Decide ($0.02/1M)"),
+    ("liquid/d1", "Liquid AI D1 ($0.04/1M)"),
+    ("baselabs/groundhog-1", "Base Labs Groundhog-1 ($0.035/1M)"),
+    ("baselabs/bison-1", "Base Labs Bison-1 ($0.10/1M)"),
+    ("vllm-sr/decision-medium", "vLLM SR d3 Flash ($0.06/1M)"),
 )
+
+
+def is_decision_protocol(provider: ProviderConfig | None) -> bool:
+    return provider is not None and provider.protocol in ("decisions", "systemone")
 
 
 class SystemOneAnswer(BaseModel):
@@ -58,10 +67,13 @@ def _parse_answer(qtype: str, item: Any) -> SystemOneAnswer:
         return item
     if not isinstance(item, dict):
         return SystemOneAnswer(type=qtype)
+    resolved_type = str(item.get("type") or qtype)
+    if resolved_type == "refusal":
+        return SystemOneAnswer(type="refusal")
     probs_raw = item.get("probabilities") or {}
     probs = {str(k): float(v) for k, v in probs_raw.items()} if isinstance(probs_raw, dict) else {}
     return SystemOneAnswer(
-        type=str(item.get("type") or qtype),
+        type=resolved_type,
         choice=str(item["choice"]) if item.get("choice") is not None else None,
         noul=float(item["noul"]) if item.get("noul") is not None else None,
         score=float(item["score"]) if item.get("score") is not None else None,
@@ -71,7 +83,7 @@ def _parse_answer(qtype: str, item: Any) -> SystemOneAnswer:
 
 
 class SystemOneClient:
-    """Async client for TypeSafe AI ``POST /v1/systemone`` (Jev) endpoints."""
+    """Async client for NanoGPT Decisions (``/decisions``) & TypeSafe ``/systemone``."""
 
     def __init__(
         self,
@@ -88,7 +100,12 @@ class SystemOneClient:
         questions: dict[str, dict[str, Any]],
     ) -> SystemOneResponse:
         base = provider.base_url.rstrip("/")
-        url = base if base.endswith(("/systemone", "/decisions")) else f"{base}/systemone"
+        if base.endswith(("/decisions", "/systemone")):
+            url = base
+        elif provider.protocol == "decisions":
+            url = f"{base}/decisions"
+        else:
+            url = f"{base}/systemone"
 
         headers: dict[str, str] = {
             "Content-Type": "application/json",
@@ -104,9 +121,13 @@ class SystemOneClient:
                 )
             headers["Authorization"] = f"Bearer {api_key}"
 
+        prepared_state = state
+        if tier.model.startswith("vllm-sr/") and isinstance(state, (dict, list)):
+            prepared_state = json.dumps(state, ensure_ascii=False)
+
         payload: dict[str, Any] = {
             "model": tier.model,
-            "state": state,
+            "state": prepared_state,
             "questions": questions,
         }
         raw = await asyncio.to_thread(self._transport, url, headers, payload, tier.timeout_s)

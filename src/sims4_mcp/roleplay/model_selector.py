@@ -53,15 +53,15 @@ class ModelOption:
     provider: str = "nanogpt"
 
 
-def _jev_model_options() -> list[ModelOption]:
+def _fallback_decision_options() -> list[ModelOption]:
     return [
         ModelOption(
             id=model_id,
             name=desc,
-            owned_by="typesafe",
+            owned_by="nanogpt",
             tool_calling=True,
             available=True,
-            provider="typesafe",
+            provider="nanogpt_decisions",
         )
         for model_id, desc in JEV_MODELS
     ]
@@ -113,7 +113,8 @@ def _fmt_single_price(val: float | None) -> str:
 def format_price(prompt_p: float | None, completion_p: float | None, unit: str = "1M") -> str:
     if prompt_p is None and completion_p is None:
         return "-"
-    suffix = f"/{unit}" if unit and unit != "1M" else ""
+    norm_unit = unit.strip() if unit else ""
+    suffix = "" if norm_unit in ("", "1M", "per_million_tokens") else f"/{norm_unit}"
     return f"{_fmt_single_price(prompt_p)} / {_fmt_single_price(completion_p)}{suffix}"
 
 
@@ -123,11 +124,19 @@ def _default_transport(url: str, headers: dict[str, str], timeout_s: float) -> A
         return json.loads(resp.read().decode("utf-8"))
 
 
-def _parse_model_entry(entry: dict[str, Any]) -> ModelOption | None:
+def _parse_model_entry(
+    entry: dict[str, Any],
+    *,
+    provider: str = "nanogpt",
+    is_decision: bool = False,
+) -> ModelOption | None:
     model_id = str(entry.get("id") or "").strip()
     if not model_id:
         return None
     if entry.get("available") is False:
+        return None
+    dec_meta = entry.get("decision_input")
+    if isinstance(dec_meta, dict) and dec_meta.get("available") is False:
         return None
 
     pricing = entry.get("pricing")
@@ -146,21 +155,23 @@ def _parse_model_entry(entry: dict[str, Any]) -> ModelOption | None:
         completion_price=_safe_float(pricing.get("completion")),
         currency=str(pricing.get("currency") or "USD"),
         unit=str(pricing.get("unit") or "1M"),
-        tool_calling=bool(caps.get("tool_calling")),
+        tool_calling=True if is_decision else bool(caps.get("tool_calling")),
         reasoning=bool(caps.get("reasoning")),
         vision=bool(caps.get("vision")),
         available=True,
+        provider=provider,
     )
 
 
-def fetch_nanogpt_models(
-    api_key: str = "",
-    base_url: str = NANOGPT_DEFAULT_BASE_URL,
-    timeout_s: float = 20.0,
-    transport: Callable[[str, dict[str, str], float], Any] | None = None,
+def _fetch_catalog_urls(
+    urls: tuple[str, ...],
+    *,
+    api_key: str,
+    timeout_s: float,
+    transport: Callable[[str, dict[str, str], float], Any] | None,
+    provider: str,
+    is_decision: bool,
 ) -> list[ModelOption]:
-    """Fetch available models from NanoGPT's OpenAI-compatible models endpoint."""
-    base = (base_url or NANOGPT_DEFAULT_BASE_URL).rstrip("/")
     headers = {
         "Accept": "application/json",
         "User-Agent": "sims4-tc-mcp/1.0",
@@ -171,7 +182,6 @@ def fetch_nanogpt_models(
         headers["x-api-key"] = cleaned_key
 
     fetch_fn = transport or _default_transport
-    urls = (f"{base}/models?detailed=true", f"{base}/models")
     payload: Any = None
     last_exc: Exception | None = None
     for idx, url in enumerate(urls):
@@ -194,11 +204,49 @@ def fetch_nanogpt_models(
     options: list[ModelOption] = []
     for item in raw_items:
         if isinstance(item, dict):
-            parsed = _parse_model_entry(item)
+            parsed = _parse_model_entry(item, provider=provider, is_decision=is_decision)
             if parsed is not None:
                 options.append(parsed)
     options.sort(key=lambda m: m.id.lower())
     return options
+
+
+def fetch_nanogpt_models(
+    api_key: str = "",
+    base_url: str = NANOGPT_DEFAULT_BASE_URL,
+    timeout_s: float = 20.0,
+    transport: Callable[[str, dict[str, str], float], Any] | None = None,
+) -> list[ModelOption]:
+    """Fetch available chat/tool models from NanoGPT's OpenAI-compatible models endpoint."""
+    base = (base_url or NANOGPT_DEFAULT_BASE_URL).rstrip("/")
+    return _fetch_catalog_urls(
+        (f"{base}/models?detailed=true", f"{base}/models"),
+        api_key=api_key,
+        timeout_s=timeout_s,
+        transport=transport,
+        provider="nanogpt",
+        is_decision=False,
+    )
+
+
+def fetch_nanogpt_decision_models(
+    api_key: str = "",
+    base_url: str = NANOGPT_DEFAULT_BASE_URL,
+    timeout_s: float = 20.0,
+    transport: Callable[[str, dict[str, str], float], Any] | None = None,
+) -> list[ModelOption]:
+    """Fetch available Decision models from NanoGPT's ``/api/v1/decision-models`` catalog."""
+    base = (base_url or NANOGPT_DEFAULT_BASE_URL).rstrip("/")
+    if base.endswith("/decisions"):
+        base = base[: -len("/decisions")]
+    return _fetch_catalog_urls(
+        (f"{base}/decision-models", f"{base}/models?detailed=true&output_modalities=decisions"),
+        api_key=api_key,
+        timeout_s=timeout_s,
+        transport=transport,
+        provider="nanogpt_decisions",
+        is_decision=True,
+    )
 
 
 def filter_models(
@@ -244,22 +292,24 @@ def _pick_model_from_catalog(
     label: str,
     *,
     page_size: int = 15,
-    allow_jev: bool = False,
+    decision_models: list[ModelOption] | None = None,
+    start_in_decisions: bool = False,
 ) -> ModelOption | None:
     from rich.prompt import Prompt
     from rich.table import Table
 
     query = ""
     tool_only = False
-    jev_only = False
+    decisions_pool = decision_models if decision_models is not None else []
+    decisions_only = bool(start_in_decisions and decisions_pool)
     page = 0
 
     while True:
-        active_pool = _jev_model_options() if jev_only else models
+        active_pool = decisions_pool if decisions_only else models
         filtered = filter_models(
             active_pool,
             query,
-            tool_calling_only=(tool_only and not jev_only),
+            tool_calling_only=(tool_only and not decisions_only),
         )
         total = len(filtered)
         total_pages = max(1, (total + page_size - 1) // page_size)
@@ -268,15 +318,15 @@ def _pick_model_from_catalog(
         end = min(total, start + page_size)
 
         flags: list[str] = []
-        if jev_only:
-            flags.append("typesafe-jev")
-        if tool_only and not jev_only:
+        if decisions_only:
+            flags.append("nanogpt-decisions")
+        if tool_only and not decisions_only:
             flags.append("tools-only")
         if query:
             flags.append(f"filter={query!r}")
         flag_note = f" [{', '.join(flags)}]" if flags else ""
 
-        source_label = "TypeSafe Jev" if jev_only else "NanoGPT"
+        source_label = "NanoGPT Decisions" if decisions_only else "NanoGPT"
         table = Table(
             title=f"{source_label} Models for {label} — showing {start + 1 if total else 0}-{end} of {total} (page {page + 1}/{total_pages}){flag_note}",
             expand=False,
@@ -293,18 +343,16 @@ def _pick_model_from_catalog(
                 model.id,
                 "yes" if model.tool_calling else "-",
                 format_context(model.context_length),
-                "$0.042 / $0" if model.provider == "typesafe" else format_price(
-                    model.prompt_price, model.completion_price, model.unit
-                ),
+                format_price(model.prompt_price, model.completion_price, model.unit),
             )
         if not filtered:
             table.add_row("-", "No matching models", "-", "-", "-")
 
         console.print()
         console.print(table)
-        jev_hint = " · !jev TypeSafe SystemOne" if allow_jev else ""
+        dec_hint = " · !decisions/!jev toggle" if decisions_pool and not start_in_decisions else ""
         console.print(
-            f"[dim]Commands: # to select · search text to filter · !tools toggle{jev_hint} · !clear reset · n/p page · b back[/dim]"
+            f"[dim]Commands: # to select · search text to filter · !tools toggle{dec_hint} · !clear reset · n/p page · b back[/dim]"
         )
         raw = Prompt.ask("Model / Filter", default="", show_default=False, console=console).strip()
 
@@ -323,8 +371,8 @@ def _pick_model_from_catalog(
             if page > 0:
                 page -= 1
             continue
-        if allow_jev and low == "!jev":
-            jev_only = not jev_only
+        if decisions_pool and not start_in_decisions and low in ("!jev", "!decisions"):
+            decisions_only = not decisions_only
             page = 0
             continue
         if low == "!tools":
@@ -334,7 +382,8 @@ def _pick_model_from_catalog(
         if low in ("!clear", "!all"):
             query = ""
             tool_only = False
-            jev_only = False
+            if not start_in_decisions:
+                decisions_only = False
             page = 0
             continue
         if raw.isdigit():
@@ -370,8 +419,9 @@ def run_nanogpt_model_selector_tui(
     home: Path | str | None = None,
     *,
     fetcher: Callable[..., list[ModelOption]] | None = None,
+    decision_fetcher: Callable[..., list[ModelOption]] | None = None,
 ) -> int:
-    """Interactive NanoGPT + TypeSafe Jev fetcher & per-tier model selector."""
+    """Interactive NanoGPT chat + Decision model fetcher & per-tier selector."""
     from rich.prompt import Prompt
 
     rp_home = init_workspace(home)
@@ -383,13 +433,19 @@ def run_nanogpt_model_selector_tui(
             base_url=NANOGPT_DEFAULT_BASE_URL,
             api_key_env="NANOGPT_API_KEY",
         )
+    prov = cfg.providers["nanogpt"]
+    if "nanogpt_decisions" not in cfg.providers:
+        cfg.providers["nanogpt_decisions"] = ProviderConfig(
+            base_url=f"{prov.base_url.rstrip('/')}/decisions",
+            api_key_env=prov.api_key_env or "NANOGPT_API_KEY",
+            protocol="decisions",
+        )
     if "typesafe" not in cfg.providers:
         cfg.providers["typesafe"] = ProviderConfig(
             base_url="https://api.typesafe.ai/v1",
             api_key_env="TYPESAFE_API_KEY",
             protocol="systemone",
         )
-    prov = cfg.providers["nanogpt"]
 
     if "nanogpt_balanced" not in cfg.profiles:
         defaults = default_config()
@@ -425,14 +481,22 @@ def run_nanogpt_model_selector_tui(
         console.print("[yellow]No available NanoGPT models returned.[/yellow]")
         return 1
 
-    console.print(f"[green]Loaded {len(models)} NanoGPT models.[/green]")
+    dec_fetch_fn = decision_fetcher or fetch_nanogpt_decision_models
+    try:
+        decision_models = dec_fetch_fn(api_key=api_key, base_url=prov.base_url) or _fallback_decision_options()
+    except Exception:
+        decision_models = _fallback_decision_options()
+
+    console.print(
+        f"[green]Loaded {len(models)} NanoGPT models (+ {len(decision_models)} decision models).[/green]"
+    )
 
     valid_choices = [str(i) for i in range(1, len(TIER_USE_CASES) + 1)] + ["j", "a", "s", "q"]
     while True:
         console.print()
         _render_assignments_table(console, profile)
         console.print(
-            "[dim][1-6] select tier model · [j] use TypeSafe Jev for Router+Actions · [a] apply one NanoGPT model to all · [s] save · [q] cancel[/dim]"
+            "[dim][1-6] select tier model · [j] pick NanoGPT Decision model (Jev/PPLX/Mercury) for Router+Actions · [a] apply one to all · [s] save · [q] cancel[/dim]"
         )
         action = Prompt.ask("Action", choices=valid_choices, default="s", console=console)
 
@@ -440,22 +504,22 @@ def run_nanogpt_model_selector_tui(
             return 0
 
         if action == "j":
-            jev_choices = [m[0] for m in JEV_MODELS]
-            jev_model = Prompt.ask(
-                "TypeSafe Jev model",
-                choices=jev_choices,
-                default=jev_choices[0],
-                console=console,
+            chosen_dec = _pick_model_from_catalog(
+                console,
+                decision_models,
+                "Router + Action Recognizer (NanoGPT Decisions)",
+                decision_models=decision_models,
+                start_in_decisions=True,
             )
-            for tier_key in ("router", "action_recognizer"):
-                tier_cfg = getattr(profile, tier_key)
-                tier_cfg.provider = "typesafe"
-                tier_cfg.model = jev_model
-                tier_cfg.temperature = 0.0
-            _ensure_typesafe_key(console, cfg, rp_home)
-            console.print(
-                f"[green]Assigned {jev_model} (TypeSafe System One) to Router & Action Recognizer.[/green]"
-            )
+            if chosen_dec is not None:
+                for tier_key in ("router", "action_recognizer"):
+                    tier_cfg = getattr(profile, tier_key)
+                    tier_cfg.provider = chosen_dec.provider
+                    tier_cfg.model = chosen_dec.id
+                    tier_cfg.temperature = 0.0
+                console.print(
+                    f"[green]Assigned {chosen_dec.id} ({chosen_dec.provider}) to Router & Action Recognizer.[/green]"
+                )
             continue
 
         if action == "s":
@@ -493,9 +557,14 @@ def run_nanogpt_model_selector_tui(
         is_decision_tier = tier_key in ("router", "action_recognizer")
         if is_decision_tier:
             console.print(
-                "[dim]Tip: type !jev to pick TypeSafe Jev (System One), or !tools for tool-calling LLMs.[/dim]"
+                "[dim]Tip: type !jev or !decisions to browse NanoGPT Decision models (Jev, Mercury, PPLX), or !tools for tool-calling LLMs.[/dim]"
             )
-        chosen = _pick_model_from_catalog(console, models, label, allow_jev=is_decision_tier)
+        chosen = _pick_model_from_catalog(
+            console,
+            models,
+            label,
+            decision_models=decision_models if is_decision_tier else None,
+        )
         if chosen is not None:
             tier_cfg = getattr(profile, tier_key)
             tier_cfg.provider = chosen.provider

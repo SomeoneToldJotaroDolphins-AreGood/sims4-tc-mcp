@@ -16,7 +16,7 @@ DEFAULT_HOME = Path.home() / ".config" / "sims4-st"
 class ProviderConfig(BaseModel):
     base_url: str
     api_key_env: str = ""
-    protocol: Literal["openai", "systemone"] = "openai"
+    protocol: Literal["openai", "decisions", "systemone"] = "openai"
     default_headers: dict[str, str] = Field(default_factory=dict)
 
 
@@ -90,6 +90,11 @@ def default_config() -> RoleplayConfig:
             "nanogpt": ProviderConfig(
                 base_url="https://nano-gpt.com/api/v1",
                 api_key_env="NANOGPT_API_KEY",
+            ),
+            "nanogpt_decisions": ProviderConfig(
+                base_url="https://nano-gpt.com/api/v1/decisions",
+                api_key_env="NANOGPT_API_KEY",
+                protocol="decisions",
             ),
             "typesafe": ProviderConfig(
                 base_url="https://api.typesafe.ai/v1",
@@ -184,15 +189,15 @@ def default_config() -> RoleplayConfig:
             ),
             "nanogpt_jev": RoutingProfileConfig(
                 router=TierModelConfig(
-                    provider="typesafe",
-                    model="jev-latest",
+                    provider="nanogpt_decisions",
+                    model="typesafe/jev-latest",
                     temperature=0.0,
                     max_tokens=1,
                     timeout_s=15.0,
                 ),
                 action_recognizer=TierModelConfig(
-                    provider="typesafe",
-                    model="jev-latest",
+                    provider="nanogpt_decisions",
+                    model="typesafe/jev-latest",
                     temperature=0.0,
                     max_tokens=1,
                     timeout_s=15.0,

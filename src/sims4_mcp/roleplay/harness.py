@@ -24,7 +24,7 @@ from .cards import (
 )
 from .config import ProviderConfig, RoleplayConfig, TierModelConfig, resolve_home
 from .llm_client import LLMClient, OpenAICompatClient
-from .systemone import SystemOneClient
+from .systemone import SystemOneClient, is_decision_protocol
 from .memory import (
     SessionStore,
     TurnRecord,
@@ -460,7 +460,7 @@ class RoleplayHarness:
         seen_inter: set[int] = set()
 
         def _add_interactions(query: str, limit: int) -> None:
-            if not query.strip() or len(interactions) >= 40:
+            if not query.strip() or len(interactions) >= 25:
                 return
             hits = catalog.search_catalog(query, kind="interaction", limit=limit).get("results") or []
             for hit in hits:
@@ -468,7 +468,7 @@ class RoleplayHarness:
                 if hid not in seen_inter:
                     seen_inter.add(hid)
                     interactions.append(hit)
-                    if len(interactions) >= 40:
+                    if len(interactions) >= 25:
                         break
 
         for cue in decision.action_cues:
@@ -837,7 +837,7 @@ class RoleplayHarness:
         action_tier = profile.action_recognizer
         action_provider = self._resolve_provider(action_tier.provider)
 
-        if action_provider.protocol == "systemone":
+        if is_decision_protocol(action_provider):
             action_coro = self._run_jev_action_selector(
                 player_text=player_text,
                 scene=scene,

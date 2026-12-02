@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from .config import ProviderConfig, RoleplayConfig, TierModelConfig
 from .llm_client import LLMClient
+from .systemone import is_decision_protocol
 
 if TYPE_CHECKING:
     from .systemone import SystemOneClient
@@ -256,7 +257,7 @@ async def classify_turn(
     if provider is None:
         return heuristic_classify(player_text, scene_context)
 
-    if provider.protocol == "systemone":
+    if is_decision_protocol(provider):
         try:
             client = systemone
             if client is None:

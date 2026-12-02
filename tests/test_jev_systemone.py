@@ -1,4 +1,4 @@
-"""Tests for TypeSafe AI System One ("Jev") router & parallel choice action selection."""
+"""Tests for NanoGPT native Decisions API & TypeSafe System One router + parallel actions."""
 
 from __future__ import annotations
 
@@ -12,14 +12,15 @@ from sims4_mcp.roleplay.llm_client import LLMResponse
 from sims4_mcp.roleplay.systemone import SystemOneClient
 
 
-def test_systemone_client_request_and_response_parsing(monkeypatch):
+def test_nanogpt_decisions_and_systemone_request_parsing(monkeypatch):
+    monkeypatch.setenv("NANOGPT_API_KEY", "ng-live-test")
     monkeypatch.setenv("TYPESAFE_API_KEY", "jv-live-test")
     seen: list[dict] = []
 
     def fake_transport(url, headers, body, timeout_s):
         seen.append({"url": url, "headers": headers, "body": body, "timeout_s": timeout_s})
         return {
-            "model": "jev-1.14.0",
+            "model": body["model"],
             "answers": {
                 "recommended_tier": {
                     "type": "choice",
@@ -29,38 +30,56 @@ def test_systemone_client_request_and_response_parsing(monkeypatch):
                 },
                 "needs_action": {"type": "noul", "noul": 0.94},
                 "emotional_intensity": {"type": "score", "score": 2.75},
+                "declined_check": {"type": "refusal"},
             },
-            "usage": {"input_tokens": 180, "output_tokens": 9},
+            "usage": {"input_tokens": 180, "output_tokens": 0},
         }
 
     client = SystemOneClient(transport=fake_transport)
     resp = asyncio.run(
         client.decide(
             provider=ProviderConfig(
-                base_url="https://api.typesafe.ai/v1/",
-                api_key_env="TYPESAFE_API_KEY",
-                protocol="systemone",
+                base_url="https://nano-gpt.com/api/v1",
+                api_key_env="NANOGPT_API_KEY",
+                protocol="decisions",
             ),
-            tier=TierModelConfig(provider="typesafe", model="jev-latest", timeout_s=12.0),
+            tier=TierModelConfig(provider="nanogpt_decisions", model="typesafe/jev-latest", timeout_s=12.0),
             state={"player_input": "*kisses her cheek*"},
             questions={"needs_action": {"type": "noul", "instructions": "Action?"}},
         )
     )
 
-    assert len(seen) == 1
-    assert seen[0]["url"] == "https://api.typesafe.ai/v1/systemone"
-    assert seen[0]["headers"]["Authorization"] == "Bearer jv-live-test"
-    assert seen[0]["body"]["model"] == "jev-latest"
-    assert resp.model == "jev-1.14.0"
+    assert seen[0]["url"] == "https://nano-gpt.com/api/v1/decisions"
+    assert seen[0]["headers"]["Authorization"] == "Bearer ng-live-test"
+    assert seen[0]["body"]["model"] == "typesafe/jev-latest"
     assert resp.answers["recommended_tier"].choice == "premium"
     assert resp.answers["needs_action"].noul == 0.94
     assert resp.answers["emotional_intensity"].score == 2.75
-    assert resp.usage == {"prompt_tokens": 180, "completion_tokens": 9}
+    assert resp.answers["declined_check"].type == "refusal"
+    assert resp.answers["declined_check"].choice is None
+    assert resp.usage == {"prompt_tokens": 180, "completion_tokens": 0}
+
+    # vllm-sr/* string-state compatibility + direct TypeSafe System One compatibility
+    asyncio.run(
+        client.decide(
+            provider=ProviderConfig(
+                base_url="https://api.typesafe.ai/v1/",
+                api_key_env="TYPESAFE_API_KEY",
+                protocol="systemone",
+            ),
+            tier=TierModelConfig(provider="typesafe", model="vllm-sr/decision-medium", timeout_s=12.0),
+            state={"player_input": "hello"},
+            questions={"needs_action": {"type": "noul"}},
+        )
+    )
+    assert seen[1]["url"] == "https://api.typesafe.ai/v1/systemone"
+    assert seen[1]["headers"]["Authorization"] == "Bearer jv-live-test"
+    assert isinstance(seen[1]["body"]["state"], str)
 
 
 def test_jev_router_and_parallel_choice_action_selection(tmp_path, monkeypatch):
-    monkeypatch.setenv("TYPESAFE_API_KEY", "jv-test-key")
     monkeypatch.setenv("NANOGPT_API_KEY", "ng-test-key")
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
 
     home = init_workspace(tmp_path / "st_jev_parallel")
     cfg = load_config(home)
@@ -82,14 +101,24 @@ def test_jev_router_and_parallel_choice_action_selection(tmp_path, monkeypatch):
     coord = BarrierCoordination()
 
     async def sys_decide(*, provider, tier, state, questions):
-        coord.sys_calls.append({"url": provider.base_url, "model": tier.model, "questions": questions})
+        coord.sys_calls.append({
+            "url": provider.base_url,
+            "api_key_env": provider.api_key_env,
+            "protocol": provider.protocol,
+            "model": tier.model,
+            "questions": questions,
+        })
+        assert provider.api_key_env == "NANOGPT_API_KEY"
+        assert provider.protocol == "decisions"
+        assert provider.base_url == "https://nano-gpt.com/api/v1/decisions"
+
         # Distinguish Router call vs parallel Action Selection call
         if "recommended_tier" in questions:
             from sims4_mcp.roleplay.systemone import SystemOneAnswer, SystemOneResponse
 
             return SystemOneResponse(
-                model="jev-latest",
-                provider="typesafe",
+                model="typesafe/jev-latest",
+                provider="nanogpt_decisions",
                 answers={
                     "interaction_type": SystemOneAnswer(type="choice", choice="physical_scene"),
                     "recommended_tier": SystemOneAnswer(type="choice", choice="standard"),
@@ -100,6 +129,10 @@ def test_jev_router_and_parallel_choice_action_selection(tmp_path, monkeypatch):
                 usage={"prompt_tokens": 100, "completion_tokens": 0},
             )
 
+        # Choice count must never exceed 26 (25 candidates + "none") so vllm-sr & all decision models work.
+        assert len(questions["persona_action"]["criteria"]) <= 26
+        assert len(questions["character_action"]["criteria"]) <= 26
+
         # Action Selector call runs in parallel with Dialogue Writer
         coord.in_flight += 1
         coord.max_in_flight = max(coord.max_in_flight, coord.in_flight)
@@ -108,15 +141,14 @@ def test_jev_router_and_parallel_choice_action_selection(tmp_path, monkeypatch):
         finally:
             coord.in_flight -= 1
 
-        # Pick valid catalog choices presented to Jev
         assert "id_13328" in questions["persona_action"]["criteria"]
         assert "id_25824" in questions["character_action"]["criteria"]
         assert "id_12488" in questions["character_buff"]["criteria"]
         from sims4_mcp.roleplay.systemone import SystemOneAnswer, SystemOneResponse
 
         return SystemOneResponse(
-            model="jev-latest",
-            provider="typesafe",
+            model="typesafe/jev-latest",
+            provider="nanogpt_decisions",
             answers={
                 "persona_action": SystemOneAnswer(type="choice", choice="id_13328"),
                 "character_action": SystemOneAnswer(type="choice", choice="id_25824"),
@@ -163,8 +195,8 @@ def test_jev_router_and_parallel_choice_action_selection(tmp_path, monkeypatch):
     assert res.router_decision.needs_action is True
     assert res.router_decision.emotional_intensity == 2.4
     assert res.model_used == "dialogue-prose-model"
-    assert res.action_model_used == "jev-latest"
-    assert res.action_provider_used == "typesafe"
+    assert res.action_model_used == "typesafe/jev-latest"
+    assert res.action_provider_used == "nanogpt_decisions"
     assert res.action_error == ""
     assert any(a.get("target_object") == "Water Glass" for a in res.actions_dispatched)
     assert world.sims[2001].friendship == 38  # 35 + 3 (up_small)
@@ -189,8 +221,8 @@ def test_jev_action_gate_skips_action_call_on_pure_banter(tmp_path):
     async def sys_decide(*, provider, tier, state, questions):
         sys_calls.append({"questions": questions})
         return SystemOneResponse(
-            model="jev-latest",
-            provider="typesafe",
+            model="typesafe/jev-latest",
+            provider="nanogpt_decisions",
             answers={
                 "interaction_type": SystemOneAnswer(type="choice", choice="casual_banter"),
                 "recommended_tier": SystemOneAnswer(type="choice", choice="cheap"),
@@ -215,7 +247,7 @@ def test_jev_action_gate_skips_action_call_on_pure_banter(tmp_path):
     harness = RoleplayHarness(cfg, bridge, home=home, llm=CheapDialogueLLM(), systemone=sys_client)
     res = asyncio.run(harness.process_turn("How is your afternoon going?", suppress_game_reply=True))
 
-    # Only the router System One call runs; action selection is cleanly gated out.
+    # Only the router Decisions call runs; action selection is cleanly gated out.
     assert len(sys_calls) == 1
     assert res.router_decision.interaction_type == "casual_banter"
     assert res.router_decision.needs_action is False
@@ -240,8 +272,8 @@ def test_jev_action_selector_error_isolated_from_dialogue(tmp_path):
     async def sys_decide(*, provider, tier, state, questions):
         if "recommended_tier" in questions:
             return SystemOneResponse(
-                model="jev-latest",
-                provider="typesafe",
+                model="typesafe/jev-latest",
+                provider="nanogpt_decisions",
                 answers={
                     "interaction_type": SystemOneAnswer(type="choice", choice="physical_scene"),
                     "recommended_tier": SystemOneAnswer(type="choice", choice="standard"),
@@ -249,7 +281,7 @@ def test_jev_action_selector_error_isolated_from_dialogue(tmp_path):
                     "needs_state_mutation": SystemOneAnswer(type="noul", noul=0.10),
                 },
             )
-        raise RuntimeError("SystemOne HTTP 503: upstream busy")
+        raise RuntimeError("Decisions HTTP 503: upstream busy")
 
     class DialogueLLM:
         async def chat(self, provider, tier, messages, tools=None, response_format=None):
@@ -263,6 +295,6 @@ def test_jev_action_selector_error_isolated_from_dialogue(tmp_path):
 
     assert res.reply_text == "Dialogue stays rock-solid."
     assert res.model_used == "dialogue-prose-model"
-    assert res.action_model_used == "jev-latest"
-    assert "RuntimeError: SystemOne HTTP 503" in res.action_error
+    assert res.action_model_used == "typesafe/jev-latest"
+    assert "RuntimeError: Decisions HTTP 503" in res.action_error
     assert res.actions_dispatched == []

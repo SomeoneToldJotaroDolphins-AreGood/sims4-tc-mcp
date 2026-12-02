@@ -8,6 +8,7 @@ from sims4_mcp import setup
 from sims4_mcp.roleplay.config import default_config, load_config, save_config
 from sims4_mcp.roleplay.model_selector import (
     ModelOption,
+    fetch_nanogpt_decision_models,
     fetch_nanogpt_models,
     filter_models,
     run_nanogpt_model_selector_tui,
@@ -198,7 +199,45 @@ def test_setup_cli_models_flag(monkeypatch):
     assert called == ["ran"]
 
 
-def test_run_model_selector_jev_shortcut_persists_typesafe_and_key(tmp_path, monkeypatch):
+def test_fetch_nanogpt_decision_models():
+    calls: list[str] = []
+
+    def fake_transport(url: str, _headers: dict[str, str], _timeout: float):
+        calls.append(url)
+        return {
+            "object": "list",
+            "data": [
+                {
+                    "id": "typesafe/jev-latest",
+                    "name": "Jev Latest",
+                    "context_length": 32768,
+                    "pricing": {"prompt": 0.042, "completion": 0, "unit": "per_million_tokens"},
+                    "capabilities": {"tool_calling": False},
+                    "decision_input": {"available": True},
+                },
+                {
+                    "id": "perplexity/pplx-decider-v1.2",
+                    "name": "PPLX Decider v1.2",
+                    "context_length": 262144,
+                    "pricing": {"prompt": 0.02, "completion": 0, "unit": "per_million_tokens"},
+                    "capabilities": {"tool_calling": False, "vision": True},
+                    "decision_input": {"available": True},
+                },
+            ],
+        }
+
+    models = fetch_nanogpt_decision_models(
+        api_key="ng-key",
+        base_url="https://nano-gpt.com/api/v1/decisions",
+        transport=fake_transport,
+    )
+    assert calls == ["https://nano-gpt.com/api/v1/decision-models"]
+    assert [m.id for m in models] == ["perplexity/pplx-decider-v1.2", "typesafe/jev-latest"]
+    assert all(m.provider == "nanogpt_decisions" for m in models)
+    assert all(m.tool_calling is True for m in models)
+
+
+def test_run_model_selector_nanogpt_decisions_shortcut(tmp_path, monkeypatch):
     rp_home = tmp_path / "st_jev_selector"
     monkeypatch.setenv("NANOGPT_API_KEY", "ng-existing")
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
@@ -213,30 +252,47 @@ def test_run_model_selector_jev_shortcut_persists_typesafe_and_key(tmp_path, mon
             tool_calling=True,
         ),
     ]
+    dec_catalog = [
+        ModelOption(
+            id="perplexity/pplx-decider-v1.2",
+            name="PPLX Decider v1.2",
+            context_length=262144,
+            prompt_price=0.02,
+            completion_price=0.0,
+            tool_calling=True,
+            provider="nanogpt_decisions",
+        ),
+        ModelOption(
+            id="typesafe/jev-latest",
+            name="Jev Latest",
+            context_length=32768,
+            prompt_price=0.042,
+            completion_price=0.0,
+            tool_calling=True,
+            provider="nanogpt_decisions",
+        ),
+    ]
 
     # Prompt flow:
-    # 1. Action -> "j" (Use TypeSafe Jev for Router + Actions)
-    # 2. TypeSafe Jev model -> "jev-latest"
-    # 3. TYPESAFE_API_KEY -> "jv-secret-123"
-    # 4. Action -> "s" (save)
-    # 5. Make active? -> "yes"
-    answers = iter(["j", "jev-latest", "jv-secret-123", "s", "yes"])
+    # 1. Action -> "j" (Pick NanoGPT Decision model for Router + Actions)
+    # 2. Filter/Select -> "2" (typesafe/jev-latest)
+    # 3. Action -> "s" (save; NO TYPESAFE_API_KEY prompt needed!)
+    # 4. Make active? -> "yes"
+    answers = iter(["j", "2", "s", "yes"])
     monkeypatch.setattr("rich.prompt.Prompt.ask", lambda *a, **kw: next(answers))
 
     rc = run_nanogpt_model_selector_tui(
         Console(record=True),
         home=rp_home,
         fetcher=lambda **_kw: catalog,
+        decision_fetcher=lambda **_kw: dec_catalog,
     )
     assert rc == 0
 
-    env_file = rp_home / ".env"
-    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
-    assert "TYPESAFE_API_KEY=jv-secret-123" in env_file.read_text(encoding="utf-8")
-
     reloaded = load_config(rp_home)
-    assert reloaded.providers["typesafe"].protocol == "systemone"
-    assert reloaded.profiles["nanogpt_balanced"].router.provider == "typesafe"
-    assert reloaded.profiles["nanogpt_balanced"].router.model == "jev-latest"
-    assert reloaded.profiles["nanogpt_balanced"].action_recognizer.provider == "typesafe"
-    assert reloaded.profiles["nanogpt_balanced"].action_recognizer.model == "jev-latest"
+    assert reloaded.providers["nanogpt_decisions"].protocol == "decisions"
+    assert reloaded.providers["nanogpt_decisions"].api_key_env == "NANOGPT_API_KEY"
+    assert reloaded.profiles["nanogpt_balanced"].router.provider == "nanogpt_decisions"
+    assert reloaded.profiles["nanogpt_balanced"].router.model == "typesafe/jev-latest"
+    assert reloaded.profiles["nanogpt_balanced"].action_recognizer.provider == "nanogpt_decisions"
+    assert reloaded.profiles["nanogpt_balanced"].action_recognizer.model == "typesafe/jev-latest"
