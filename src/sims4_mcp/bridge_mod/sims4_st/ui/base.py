@@ -6,10 +6,10 @@ class RoleplayUI(object):
     """Contract between BridgeRuntime and the in-game UI renderer."""
 
     def __init__(self, ui_mode="notification"):
-        self.ui_mode = ui_mode if ui_mode in ("notification", "modal") else "notification"
+        self.ui_mode = ui_mode if ui_mode in ("hud", "notification", "modal") else "notification"
 
     def set_ui_mode(self, ui_mode):
-        if ui_mode in ("notification", "modal"):
+        if ui_mode in ("hud", "notification", "modal"):
             self.ui_mode = ui_mode
         return self.ui_mode
 

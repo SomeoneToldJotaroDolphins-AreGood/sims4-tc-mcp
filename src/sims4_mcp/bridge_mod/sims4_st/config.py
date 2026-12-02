@@ -3,6 +3,8 @@
 
 import json
 import os
+import sys
+import time
 import traceback
 
 DEFAULT_CONFIG = {
@@ -16,6 +18,8 @@ DEFAULT_CONFIG = {
     "log_file": "sims4_st_bridge.log",
 }
 
+_MAX_LOG_BYTES = 262144
+
 
 class BridgeConfig(object):
     """Runtime configuration loaded from sims4_st_bridge.json."""
@@ -28,7 +32,7 @@ class BridgeConfig(object):
         self.port = int(merged.get("port") or 45792)
         self.token = str(merged.get("token") or "")
         mode = str(merged.get("reply_ui_mode") or "notification")
-        self.reply_ui_mode = mode if mode in ("notification", "modal") else "notification"
+        self.reply_ui_mode = mode if mode in ("hud", "notification", "modal") else "notification"
         self.reply_delay_ms = int(merged.get("reply_delay_ms") or 1500)
         self.scene_lock_seconds = int(merged.get("scene_lock_seconds") or 90)
         self.allow_temp_props = bool(merged.get("allow_temp_props", True))
@@ -46,6 +50,7 @@ def _candidate_dirs():
             dirs.append(parent)
             cur = parent
     docs = os.path.join(os.path.expanduser("~"), "Documents", "Electronic Arts", "The Sims 4")
+    dirs.append(os.path.join(docs, "Mods", "Sims4ST"))
     dirs.append(os.path.join(docs, "Mods"))
     dirs.append(docs)
     return dirs
@@ -70,6 +75,41 @@ def load_bridge_config(config_path=None):
     return BridgeConfig()
 
 
+def _resolve_log_path():
+    if "sims4" not in sys.modules:
+        return None
+    fallback_dir = None
+    for directory in _candidate_dirs():
+        if not os.path.isdir(directory):
+            continue
+        if fallback_dir is None:
+            fallback_dir = directory
+        if (
+            os.path.isfile(os.path.join(directory, "sims4_st_bridge.json"))
+            or os.path.isfile(os.path.join(directory, "Sims4ST_Bridge.ts4script"))
+        ):
+            return os.path.join(directory, "sims4_st_bridge.log")
+    if fallback_dir is not None:
+        return os.path.join(fallback_dir, "sims4_st_bridge.log")
+    return None
+
+
+def _append_log_file(level, text):
+    path = _resolve_log_path()
+    if not path:
+        return
+    try:
+        if os.path.isfile(path) and os.path.getsize(path) > _MAX_LOG_BYTES:
+            mode = "w"
+        else:
+            mode = "a"
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(path, mode) as fh:
+            fh.write("[{}] [{}] {}\n".format(ts, level, text))
+    except Exception:
+        pass
+
+
 def _ts4_logger():
     try:
         import sims4.log
@@ -79,6 +119,7 @@ def _ts4_logger():
 
 
 def log_info(msg):
+    _append_log_file("INFO", msg)
     logger = _ts4_logger()
     if logger is not None:
         try:
@@ -89,6 +130,7 @@ def log_info(msg):
 
 
 def log_warn(msg):
+    _append_log_file("WARN", msg)
     logger = _ts4_logger()
     if logger is not None:
         try:
@@ -99,8 +141,9 @@ def log_warn(msg):
 
 
 def log_exception(prefix, exc=None):
-    logger = _ts4_logger()
     tb = traceback.format_exc() if exc is None else "{}: {}".format(type(exc).__name__, exc)
+    _append_log_file("ERROR", "{}: {}".format(prefix, tb))
+    logger = _ts4_logger()
     if logger is not None:
         try:
             logger.error("{}: {}", prefix, tb)

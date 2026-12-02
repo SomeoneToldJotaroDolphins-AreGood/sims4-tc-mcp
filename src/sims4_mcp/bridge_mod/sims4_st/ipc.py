@@ -117,10 +117,13 @@ class BridgeIPCClient(object):
                 }
                 self._send_line(sock, hello)
                 sock.settimeout(5.0)
-                fh = sock.makefile("rb")
-                ack_line = fh.readline()
-                if not ack_line:
-                    raise ConnectionError("Daemon closed connection during handshake")
+                buf = b""
+                while b"\n" not in buf:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        raise ConnectionError("Daemon closed connection during handshake")
+                    buf += chunk
+                ack_line, buf = buf.split(b"\n", 1)
                 ack = json.loads(ack_line.decode("utf-8"))
                 if not ack.get("ok"):
                     raise ConnectionError("Handshake rejected: {}".format(ack))
@@ -128,11 +131,18 @@ class BridgeIPCClient(object):
                 self.ui_mode = str(ack.get("ui_mode") or self.ui_mode)
                 self._connected = True
                 backoff = 1.0
+                log_info("IPC connected to {}:{} (ui_mode={})".format(self.host, self.port, self.ui_mode))
                 if self._on_connected is not None:
                     self._inbound_queue.put({"type": "_internal_connected", "ack": ack})
 
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    line = line.strip()
+                    if not line:
+                        continue
+                    self._inbound_queue.put(json.loads(line.decode("utf-8")))
+
                 sock.settimeout(0.1)
-                buf = b""
                 while self._running:
                     self._flush_outbound(sock)
                     try:
@@ -165,7 +175,7 @@ class BridgeIPCClient(object):
             while self._running and slept < backoff:
                 time.sleep(0.25)
                 slept += 0.25
-            backoff = min(10.0, backoff * 2.0)
+            backoff = min(3.0, backoff * 1.5)
 
     def pump_main_thread(self, max_budget_s=0.004):
         """Drain queued RPCs on the main game thread within a time budget."""

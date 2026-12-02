@@ -95,6 +95,7 @@ def test_retail_dbpf_and_stbl_roundtrip_and_build_all(tmp_path):
     with zipfile.ZipFile(script_zip) as zf:
         names = set(zf.namelist())
         assert "sims4_st/__init__.py" in names
+        assert "sims4_st_loader.py" in names
         assert "sims4_st/ipc.py" in names
         assert "sims4_st/commands.py" in names
         assert "sims4_st/ui/pie_menu.py" not in names
@@ -158,7 +159,9 @@ def test_ui_helpers_autonomy_lock_and_adapters(monkeypatch):
 
     ui = NativeRoleplayUI(ui_mode="modal")
     assert ui.ui_mode == "modal"
+    assert ui.set_ui_mode("hud") == "hud"
     assert ui.set_ui_mode("notification") == "notification"
+    assert BridgeConfig({"reply_ui_mode": "hud"}).reply_ui_mode == "hud"
 
     lock = SceneAutonomyLock(default_seconds=1)
     lock.lock_sim(1001, seconds=10)
