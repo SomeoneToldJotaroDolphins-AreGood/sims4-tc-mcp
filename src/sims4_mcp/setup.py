@@ -352,7 +352,17 @@ def repo_root() -> Path:
 
 
 def uv_binary() -> str:
-    return shutil.which("uv") or "uv"
+    found = shutil.which("uv")
+    if found:
+        return found
+    for candidate in (
+        Path.home() / ".local" / "bin" / "uv",
+        Path.home() / ".cargo" / "bin" / "uv",
+        Path(sys.executable).resolve().parent / "uv",
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return "uv"
 
 
 # ---------------------------------------------------------------------------

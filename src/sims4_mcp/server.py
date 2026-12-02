@@ -637,8 +637,9 @@ def list_installed_mods(
     root = config.mods_dir()
     if root is None or not root.is_dir():
         return {"ok": False, "error": "SIMS4_MODS_DIR is not configured or missing"}
-    target = (root / subdir).resolve() if subdir else root.resolve()
-    if not target.is_relative_to(root.resolve()) or not target.is_dir():
+    resolved_root = root.resolve()
+    target = (resolved_root / subdir).resolve() if subdir else resolved_root
+    if not target.is_relative_to(resolved_root) or not target.is_dir():
         return {"ok": False, "error": f"invalid subdir {subdir!r}"}
 
     packages: list[dict] = []
@@ -661,7 +662,7 @@ def list_installed_mods(
         suf = p.suffix.lower()
         if suf not in (".package", ".ts4script"):
             continue
-        rel = p.relative_to(root).as_posix()
+        rel = p.relative_to(resolved_root).as_posix()
         lower = rel.lower().replace("-", "_")
         for marker, mod_name in known_markers.items():
             if marker in lower:

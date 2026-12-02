@@ -351,3 +351,13 @@ def test_run_roleplay_daemon_tui_key_save_and_dry_fallback(tmp_path, monkeypatch
     assert rc2 == 0
     assert not (rp_home_2 / ".env").exists()
     assert invoked[-1] == ["--home", str(rp_home_2.resolve()), "--profile", "dry_run", "--dry-run"]
+
+
+def test_uv_binary_falls_back_to_local_bin(sandbox, monkeypatch):
+    local_bin = sandbox / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    uv_exe = local_bin / "uv"
+    uv_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    uv_exe.chmod(0o755)
+    monkeypatch.setattr(setup.shutil, "which", lambda _name: None)
+    assert setup.uv_binary() == str(uv_exe)

@@ -225,6 +225,28 @@ def test_phase2_mcp_tools(tmp_path, monkeypatch):
     assert insp_filtered["entries"][0]["type"] == "STBL"
 
 
+def test_list_installed_mods_handles_symlinked_mods_dir(tmp_path, monkeypatch):
+    real_steam = tmp_path / "local_share_steam" / "Mods"
+    (real_steam / "Sims4ST").mkdir(parents=True)
+    (real_steam / "Sims4ST" / "Sims4ST_Bridge.ts4script").write_bytes(b"zip")
+    write_retail_package(
+        [RetailResource(type=TYPE_STBL, group=0x80000000, instance=1,
+                        data=build_retail_stbl_v5({0x1: "Hi"}))],
+        real_steam / "Sims4ST" / "Sims4ST_PieMenu.package",
+    )
+    symlink_root = tmp_path / "steam_symlink"
+    symlink_root.symlink_to(tmp_path / "local_share_steam")
+    monkeypatch.setenv("SIMS4_MODS_DIR", str(symlink_root / "Mods"))
+
+    mods = server.list_installed_mods()
+    assert mods["ok"] is True
+    assert mods["script_count"] == 1
+    assert mods["package_count"] == 1
+    assert "sims4_st" in mods["detected_script_mods"]
+    assert mods["scripts"][0]["path"] == "Sims4ST/Sims4ST_Bridge.ts4script"
+    assert mods["packages"][0]["path"] == "Sims4ST/Sims4ST_PieMenu.package"
+
+
 def test_ts4_api_contracts_mocked(tmp_path, monkeypatch):
     """Verify TS4 bridge_mod & cards calls match decompiled TS4 game APIs."""
     import enum
