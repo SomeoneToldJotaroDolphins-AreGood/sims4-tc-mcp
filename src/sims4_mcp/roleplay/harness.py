@@ -250,7 +250,8 @@ class RoleplayHarness:
 
     async def _run_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "search_game_catalog":
-            return catalog.search_catalog(
+            return await asyncio.to_thread(
+                catalog.search_catalog,
                 query=str(args.get("query", "")),
                 kind=args.get("kind"),
                 target_type=args.get("target_type"),
@@ -567,7 +568,8 @@ class RoleplayHarness:
         actions_dispatched: list[dict[str, Any]] = []
         mutations_applied: list[dict[str, Any]] = []
         try:
-            interactions, buffs = self._gather_jev_action_candidates(
+            interactions, buffs = await asyncio.to_thread(
+                self._gather_jev_action_candidates,
                 player_text=player_text,
                 scene=scene,
                 decision=decision,
@@ -752,6 +754,7 @@ class RoleplayHarness:
         scene = await self.bridge.call_async(
             "get_scene_context",
             {"actor_sim_id": p_sim_id, "target_sim_id": c_sim_id, "radius": 16.0},
+            timeout=6.0,
         )
         if scene.get("ok") is False or (not scene.get("ok") and "sims" not in scene):
             scene = {"ok": True, "lot": {"name": "Offline Lot"}, "sims": [], "nearby_objects": [], "adapters": []}
@@ -793,7 +796,7 @@ class RoleplayHarness:
         )
 
         # Pre-resolve candidate tuning IDs
-        pre_resolved = self._pre_resolve_catalog(decision)
+        pre_resolved = await asyncio.to_thread(self._pre_resolve_catalog, decision)
         preset = load_director_preset(self.config.director_preset, self.home)
         director_block = format_director_block(preset, self.config.ui.reply_ui_mode)
 

@@ -315,6 +315,8 @@ class BridgeRPCClient:
             if not line:
                 return {"ok": False, "error": "empty_control_reply"}
             return json.loads(line.decode("utf-8"))
+        except TimeoutError:
+            return {"ok": False, "error": "bridge_timeout", "method": method}
         except OSError:
             return {
                 "ok": False,
@@ -345,8 +347,10 @@ def send_control_request(
         if not line:
             return {"ok": False, "error": "empty_control_reply"}
         return json.loads(line.decode("utf-8"))
-    except OSError:
-        return {"ok": False, "error": "daemon_not_running"}
+    except TimeoutError:
+        return {"ok": False, "error": "control_timeout"}
+    except OSError as exc:
+        return {"ok": False, "error": "daemon_not_running", "detail": str(exc)}
 
 
 _ACTIVE_CLIENT = BridgeRPCClient()

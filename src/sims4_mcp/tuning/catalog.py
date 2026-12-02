@@ -44,8 +44,16 @@ def _db_path() -> Path:
     return config.cache_dir() / "catalog_index.db"
 
 
-def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(_db_path())
+def _connect(readonly: bool = False) -> sqlite3.Connection:
+    db_file = _db_path()
+    conn = sqlite3.connect(db_file, timeout=10.0)
+    conn.execute("PRAGMA busy_timeout=5000")
+    if readonly and db_file.exists() and db_file.stat().st_size > 0:
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='catalog_items'"
+        ).fetchone()
+        if has_table is not None:
+            return conn
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA temp_store=MEMORY")
@@ -471,7 +479,7 @@ def build_catalog_index(
 def catalog_status() -> dict:
     if not _db_path().exists():
         return {"indexed": False, "items": 0, "stbl_strings": 0, "by_kind": {}}
-    conn = _connect()
+    conn = _connect(readonly=True)
     try:
         items = conn.execute("SELECT COUNT(*) FROM catalog_items").fetchone()[0]
         stbl_n = conn.execute("SELECT COUNT(*) FROM stbl_strings").fetchone()[0]
@@ -511,6 +519,39 @@ _QUERY_STOP_WORDS = frozenset({
 })
 
 
+def _build_fts_sql(
+    fts_expr: str,
+    *,
+    kind: str | None = None,
+    target_type: str | None = None,
+    source: str | None = None,
+    fetch_cap: int = 32,
+) -> tuple[str, list]:
+    """Build the FTS5 SQL query joining via ``catalog_items`` primary key ``(kind, item_id)``."""
+    sql = (
+        "SELECT c.kind, c.item_id, c.name, c.display_name, c.class_name, "
+        "c.target_type, c.tags_json, c.meta_json, c.source "
+        "FROM catalog_fts f "
+        "JOIN catalog_items c ON c.kind = f.kind AND c.item_id = CAST(f.item_id AS INTEGER) "
+        "WHERE catalog_fts MATCH ?"
+    )
+    params: list = [fts_expr]
+    if kind:
+        sql += " AND f.kind = ? AND c.kind = ?"
+        params.extend([kind, kind])
+        if kind == "interaction":
+            sql += " AND c.class_name NOT LIKE '%SituationGoal%'"
+    if target_type:
+        sql += " AND c.target_type = ?"
+        params.append(target_type)
+    if source:
+        sql += " AND c.source LIKE ?"
+        params.append(f"%{source}%")
+    sql += " ORDER BY bm25(catalog_fts) LIMIT ?"
+    params.append(fetch_cap)
+    return sql, params
+
+
 def search_catalog(
     query: str,
     kind: str | None = None,
@@ -524,7 +565,7 @@ def search_catalog(
     if kind and kind not in VALID_KINDS:
         return {"count": 0, "results": [], "error": f"invalid kind {kind!r}"}
 
-    conn = _connect()
+    conn = _connect(readonly=True)
     try:
         raw_tokens = tokenize_identifier(query).split()
         filtered_tokens = [t for t in raw_tokens if t not in _QUERY_STOP_WORDS]
@@ -533,27 +574,13 @@ def search_catalog(
         fetch_cap = max(limit * 4, limit)
 
         def _run_fts(fts_expr: str) -> list[tuple]:
-            sql = (
-                "SELECT c.kind, c.item_id, c.name, c.display_name, c.class_name, "
-                "c.target_type, c.tags_json, c.meta_json, c.source "
-                "FROM catalog_items c "
-                "JOIN catalog_fts f ON c.kind = f.kind AND CAST(c.item_id AS TEXT) = f.item_id "
-                "WHERE catalog_fts MATCH ?"
+            sql, params = _build_fts_sql(
+                fts_expr,
+                kind=kind,
+                target_type=target_type,
+                source=source,
+                fetch_cap=fetch_cap,
             )
-            params: list = [fts_expr]
-            if kind:
-                sql += " AND c.kind = ?"
-                params.append(kind)
-                if kind == "interaction":
-                    sql += " AND c.class_name NOT LIKE '%SituationGoal%'"
-            if target_type:
-                sql += " AND c.target_type = ?"
-                params.append(target_type)
-            if source:
-                sql += " AND c.source LIKE ?"
-                params.append(f"%{source}%")
-            sql += " ORDER BY bm25(catalog_fts) LIMIT ?"
-            params.append(fetch_cap)
             return conn.execute(sql, params).fetchall()
 
         if tokens:

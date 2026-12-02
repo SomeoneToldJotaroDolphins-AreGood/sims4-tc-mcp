@@ -197,6 +197,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             self._on_close = on_close
             self._signals = _Signals()
             self._polling = False
+            self._chat_in_flight = False
             self._collapsed = False
             self._frameless = False
             self._active_sim_id: int | None = None
@@ -381,7 +382,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
                 )
 
         def refresh_scene(self) -> None:
-            if self._polling:
+            if self._polling or self._chat_in_flight:
                 return
             self._polling = True
 
@@ -405,14 +406,19 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
 
         def _on_scene(self, data: dict[str, Any]) -> None:
             if not data.get("ok"):
-                self.status_label.setText("● Daemon offline")
+                if data.get("error") == "control_timeout":
+                    self.status_label.setText("● Daemon busy…")
+                else:
+                    self.status_label.setText("● Daemon offline")
                 return
             connected = bool(data.get("connected"))
             scene = data.get("scene") or {}
             lot = scene.get("lot") or {}
             lot_name = lot.get("name") or "Active Lot"
             hhmm = lot.get("sim_time_hhmm") or ""
-            if connected:
+            if connected and scene.get("error") == "bridge_timeout":
+                self.status_label.setText("● Live · Paused / Loading")
+            elif connected:
                 self.status_label.setText(f"● Live · {lot_name} {hhmm}".strip())
             else:
                 self.status_label.setText("● Waiting for Sims 4")
@@ -452,6 +458,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             text = self.input_box.text().strip()
             if not text:
                 return
+            self._chat_in_flight = True
             self.input_box.clear()
             self.input_box.setEnabled(False)
             self.send_btn.setEnabled(False)
@@ -474,12 +481,14 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             self._spawn_worker(_work)
 
         def _on_chat(self, res: dict[str, Any], _raw_text: str) -> None:
+            self._chat_in_flight = False
             self.input_box.setEnabled(True)
             self.send_btn.setEnabled(True)
             self.send_btn.setText("Send")
             self.input_box.setFocus()
             if not res.get("ok"):
                 self._append_system(f"Error: {res.get('error', 'unknown')}")
+                self.refresh_scene()
                 return
             if res.get("action_error"):
                 self._append_system(f"Action recognizer note: {res['action_error']}")
@@ -493,6 +502,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
                 is_user=False,
                 badge=badge,
             )
+            self.refresh_scene()
 
         def _on_card_changed(self) -> None:
             cid = self.card_combo.currentData()
@@ -547,7 +557,7 @@ def run_daemon_and_hud(
     dry_run: bool = False,
 ) -> int:
     """Start ``RoleplayDaemon`` in ``hud`` mode on a background thread and show the HUD."""
-    from .daemon import RoleplayDaemon
+    from .daemon import RoleplayDaemon, append_daemon_log
 
     rp_home = resolve_home(home)
     load_env_file(rp_home)
@@ -576,9 +586,14 @@ def run_daemon_and_hud(
             await daemon.stop()
 
     def _thread_main() -> None:
+        import traceback
+
         try:
             asyncio.run(_runner())
         except BaseException as exc:  # noqa: BLE001
+            tb = traceback.format_exc()
+            append_daemon_log(rp_home, f"daemon thread crashed: {type(exc).__name__}: {exc}\n{tb}")
+            print(f"[sims4-st-daemon] {type(exc).__name__}: {exc}\n{tb}", file=sys.stderr, flush=True)
             err_holder.append(exc)
             ready_evt.set()
 

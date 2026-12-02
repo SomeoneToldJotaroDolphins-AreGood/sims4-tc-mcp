@@ -216,6 +216,7 @@ def test_phase2_mcp_tools(tmp_path, monkeypatch):
     assert diag["mods_dir"] == str(mods_dir)
     assert "sims4st_files" in diag
     assert "daemon_status" in diag
+    assert "daemon_log_tail" in diag
 
     # Background index job test
     job = server.rebuild_indexes(tuning=False, python_api=False, tdesc=True, background=True)

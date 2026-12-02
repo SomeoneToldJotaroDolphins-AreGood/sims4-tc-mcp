@@ -915,6 +915,14 @@ def diagnose_bridge() -> dict:
         timeout=2.0,
     )
 
+    from .roleplay.config import resolve_home
+
+    daemon_log_tail: list[str] | None = None
+    daemon_log_path = resolve_home() / "daemon.log"
+    if daemon_log_path.is_file():
+        d_lines = daemon_log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        daemon_log_tail = d_lines[-50:]
+
     return {
         "ok": True,
         "user_dir": str(user_dir) if user_dir is not None else None,
@@ -926,6 +934,7 @@ def diagnose_bridge() -> dict:
         "bridge_log_tail": log_tail,
         "options_ini": options_info,
         "daemon_status": daemon_status,
+        "daemon_log_tail": daemon_log_tail,
     }
 
 

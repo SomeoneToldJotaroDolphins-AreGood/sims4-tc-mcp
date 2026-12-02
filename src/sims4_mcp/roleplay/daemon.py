@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import time
+import traceback
 from pathlib import Path
 
 from ..live_bridge.session_client import (
@@ -19,6 +21,19 @@ from .harness import RoleplayHarness
 from .llm_client import DryRunLLMClient, LLMClient, OpenAICompatClient
 from .memory import SessionStore
 from .worldbook import list_worldbooks
+
+
+def append_daemon_log(home: Path | str | None, message: str) -> None:
+    """Append a timestamped diagnostic line to ``<home>/daemon.log`` safely."""
+    try:
+        rp_home = resolve_home(home)
+        rp_home.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        with (rp_home / "daemon.log").open("a", encoding="utf-8") as fh:
+            for line in message.rstrip().splitlines() or [""]:
+                fh.write(f"[{stamp}] {line}\n")
+    except OSError:
+        pass
 
 
 class RoleplayDaemon:
@@ -69,11 +84,20 @@ class RoleplayDaemon:
             llm=self.llm,
         )
 
+    def _log(self, message: str) -> None:
+        append_daemon_log(self.home, message)
+
     async def start(self) -> None:
         set_active_hub(self.hub)
         await self.hub.start()
+        self._log(
+            f"daemon started host={self.hub.host} port={self.hub.actual_port} "
+            f"control_port={self.hub.actual_control_port} "
+            f"profile={self.config.active_profile} ui_mode={self.config.ui.reply_ui_mode}"
+        )
 
     async def stop(self) -> None:
+        self._log("daemon stopping")
         set_active_hub(None)
         await self.hub.stop()
 
@@ -104,6 +128,7 @@ class RoleplayDaemon:
                 scene = await self.hub.rpc(
                     "get_scene_context",
                     {"radius": float(params.get("radius") or 16.0)},
+                    timeout=4.0,
                 )
             else:
                 scene = {"ok": False, "sims": [], "lot": {}}
@@ -113,6 +138,11 @@ class RoleplayDaemon:
             text = str(params.get("text") or "").strip()
             if not text:
                 return {"ok": False, "error": "empty_text"}
+            t0 = time.monotonic()
+            self._log(
+                f"daemon.chat start len={len(text)} profile={self.config.active_profile} "
+                f"card={params.get('card_id') or self.config.active_character}"
+            )
             try:
                 result = await self.harness.process_turn(
                     text,
@@ -122,8 +152,15 @@ class RoleplayDaemon:
                     persona_id=params.get("persona_id"),
                     suppress_game_reply=(self.config.ui.reply_ui_mode == "hud"),
                 )
+                elapsed_ms = (time.monotonic() - t0) * 1000.0
+                self._log(
+                    f"daemon.chat ok elapsed_ms={elapsed_ms:.0f} "
+                    f"model={result.model_used} action_model={result.action_model_used} "
+                    f"action_error={result.action_error or 'none'}"
+                )
                 return {"ok": True, **result.model_dump()}
             except Exception as exc:  # noqa: BLE001
+                self._log(f"daemon.chat error: {type(exc).__name__}: {exc}\n{traceback.format_exc()}")
                 return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
         if method == "daemon.spawn_card":
@@ -248,6 +285,7 @@ class RoleplayDaemon:
                     "profiles": list(self.config.profiles.keys()),
                 })
         except Exception as exc:  # noqa: BLE001
+            self._log(f"handle_event({event}) error: {type(exc).__name__}: {exc}\n{traceback.format_exc()}")
             await self.hub.rpc("show_error", {"error": f"{type(exc).__name__}: {exc}"})
 
 

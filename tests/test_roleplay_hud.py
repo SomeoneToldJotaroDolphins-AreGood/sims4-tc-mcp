@@ -332,3 +332,102 @@ def test_configure_qt_platform_suppresses_portal_spam_without_clobbering(monkeyp
     monkeypatch.setenv("QT_LOGGING_RULES", "custom.rule=true")
     _configure_qt_platform()
     assert os.environ["QT_LOGGING_RULES"] == "custom.rule=true"
+
+
+def test_send_control_request_distinguishes_timeout_from_offline():
+    import socket
+    from sims4_mcp.live_bridge.session_client import send_control_request
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    accepted: list[socket.socket] = []
+
+    def _stall() -> None:
+        conn, _ = srv.accept()
+        accepted.append(conn)
+        time.sleep(0.5)
+
+    t = threading.Thread(target=_stall, daemon=True)
+    t.start()
+    try:
+        res = send_control_request("daemon.status", {}, host="127.0.0.1", port=port, timeout=0.1)
+        assert res["ok"] is False
+        assert res["error"] == "control_timeout"
+    finally:
+        for c in accepted:
+            c.close()
+        srv.close()
+        t.join(timeout=1.0)
+
+
+def test_hud_status_states_and_daemon_log(tmp_path, monkeypatch):
+    import pytest
+    pytest.importorskip("PySide6")
+    from sims4_mcp import server
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+
+    class _StatusTestClient:
+        def __init__(self) -> None:
+            self.scene_calls = 0
+
+        def history(self, *, limit: int = 12) -> dict:
+            return {"ok": True, "turns": []}
+
+        def scene(self, *, radius: float = 16.0) -> dict:
+            self.scene_calls += 1
+            return {"ok": True, "connected": False, "scene": {"sims": [], "lot": {}}}
+
+    client = _StatusTestClient()
+    app, win = _build_hud_app_and_window(client)  # type: ignore[arg-type]
+    try:
+        win._on_scene({"ok": False, "error": "control_timeout"})
+        assert "busy" in win.status_label.text().lower()
+
+        win._on_scene({"ok": False, "error": "daemon_not_running"})
+        assert "offline" in win.status_label.text().lower()
+
+        win._on_scene({
+            "ok": True,
+            "connected": True,
+            "scene": {"ok": False, "error": "bridge_timeout", "lot": {}, "sims": []},
+        })
+        assert "paused" in win.status_label.text().lower()
+
+        before = client.scene_calls
+        win._chat_in_flight = True
+        win.refresh_scene()
+        assert client.scene_calls == before
+    finally:
+        win.close()
+        app.processEvents()
+
+    # Daemon chat writes daemon.log and diagnose_bridge surfaces daemon_log_tail
+    rp_home = tmp_path / "rp_home"
+    init_workspace(rp_home)
+    monkeypatch.setenv("SIMS4_ST_HOME", str(rp_home))
+    monkeypatch.setenv("SIMS4_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("SIMS4_MODS_DIR", str(tmp_path / "mods"))
+
+    async def _run() -> None:
+        daemon = RoleplayDaemon(home=rp_home, port=0, control_port=0, ui_mode="hud", dry_run=True)
+        await daemon.start()
+        try:
+            chat_res = await daemon.handle_control("daemon.chat", {"text": "Hello Jane!"})
+            assert chat_res["ok"] is True
+        finally:
+            await daemon.stop()
+
+    asyncio.run(_run())
+    log_file = rp_home / "daemon.log"
+    assert log_file.is_file()
+    log_text = log_file.read_text(encoding="utf-8")
+    assert "daemon started" in log_text
+    assert "daemon.chat ok" in log_text
+
+    diag = server.diagnose_bridge()
+    assert diag["ok"] is True
+    assert diag["daemon_log_tail"]
+    assert any("daemon.chat ok" in line for line in diag["daemon_log_tail"])

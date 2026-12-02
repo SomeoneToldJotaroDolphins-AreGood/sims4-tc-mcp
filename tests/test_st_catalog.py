@@ -196,3 +196,23 @@ def test_catalog_excludes_situation_goals_and_ranks_exact_bed_sit(tmp_path):
     bed_hits = catalog.search_catalog("I sit at my bed", kind="interaction", limit=5)
     assert bed_hits["count"] >= 1
     assert bed_hits["results"][0]["id"] == 288609
+
+
+def test_catalog_fts_uses_primary_key_index_and_multiword_or(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIMS4_CACHE_DIR", str(tmp_path / "cache"))
+    assert catalog.seed_builtin_fallback_catalog() > 0
+
+    conn = catalog._connect(readonly=True)
+    try:
+        sql, params = catalog._build_fts_sql('"smile" OR "chat" OR "hug" OR "sit"', kind="interaction", fetch_cap=20)
+        plan = conn.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall()
+    finally:
+        conn.close()
+
+    plan_text = " | ".join(str(row) for row in plan)
+    assert "sqlite_autoindex_catalog_items_1" in plan_text
+    assert "idx_catalog_kind" not in plan_text
+
+    hits = catalog.search_catalog("smile chat hug flirt wave nod sit drink", kind="interaction", limit=10)
+    assert hits["count"] >= 5
+    assert catalog.catalog_status()["indexed"] is True
