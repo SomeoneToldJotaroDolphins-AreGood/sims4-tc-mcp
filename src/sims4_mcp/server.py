@@ -159,12 +159,26 @@ def hash_fnv(text: str, bits: Literal[24, 32, 64] = 64,
 # ---------------------------------------------------------------------------
 
 @mcp.tool()
-def inspect_package(package_path: str) -> dict:
-    """List every TGI entry in a .package with type, sizes and metadata."""
+def inspect_package(package_path: str,
+                    resource_type: Optional[str] = None,
+                    limit: int = 200) -> dict:
+    """List TGI entries in a .package with optional type filter & limit."""
     pkg = read_package(package_path)
-    entries = [_entry_summary(e) for e in pkg.entries]
+    entries = []
+    rt_filter = resource_type.strip().lower() if resource_type else None
+    matched = 0
+    for e in pkg.entries:
+        if rt_filter:
+            tname = e.tgi.type_name.lower()
+            thex = f"0x{e.tgi.type:08x}"
+            if rt_filter not in tname and rt_filter != thex and rt_filter.lstrip("0x") != thex[2:]:
+                continue
+        matched += 1
+        if limit <= 0 or len(entries) < limit:
+            entries.append(_entry_summary(e))
     return {"package": package_path, "index_version": pkg.index_version,
-            "entry_count": len(pkg.entries), "entries": entries}
+            "entry_count": len(pkg.entries), "matched_count": matched,
+            "entries": entries}
 
 
 # ---------------------------------------------------------------------------

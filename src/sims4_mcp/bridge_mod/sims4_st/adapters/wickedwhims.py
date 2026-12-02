@@ -66,10 +66,15 @@ class WickedWhimsAdapter(ModAdapter):
                 sim = sim_info.get_sim_instance() if sim_info is not None else None
                 stopped = 0
                 if sim is not None:
+                    try:
+                        from interactions.interaction_finisher import FinishingType
+                        cancel_type = FinishingType.USER_CANCEL
+                    except Exception:
+                        cancel_type = 0
                     for si in list(sim.get_all_running_and_queued_interactions()):
                         name = str(type(si).__name__).lower()
                         if "wicked" in name or "sex" in name or "turbolib" in str(type(si).__module__).lower():
-                            si.cancel(0, cancel_reason_msg="Sims 4-ST adapter stop")
+                            si.cancel(cancel_type, cancel_reason_msg="Sims 4-ST adapter stop")
                             stopped += 1
                 return {"adapter": self.name, "action": action, "status": "executed", "stopped": stopped}
             except Exception as exc:

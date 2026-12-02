@@ -216,3 +216,426 @@ def test_phase2_mcp_tools(tmp_path, monkeypatch):
         time.sleep(0.05)
     assert st["status"] == "done", st
     assert "tdesc" in st["result"]
+
+    # Filtered inspect_retail_package (type_filter + limit) & inspect_package filter
+    pkg_all = server.build_sims4_st_artifacts(output_dir=str(tmp_path / "dist_inspect"))["package"]["package_path"]
+    insp_filtered = server.inspect_retail_package(pkg_all, type_filter=f"0x{TYPE_STBL:08X}", limit=1)
+    assert insp_filtered["total_entries"] == 8
+    assert insp_filtered["returned"] == 1
+    assert insp_filtered["entries"][0]["type"] == "STBL"
+
+
+def test_ts4_api_contracts_mocked(tmp_path, monkeypatch):
+    """Verify TS4 bridge_mod & cards calls match decompiled TS4 game APIs."""
+    import enum
+    import types
+    import weakref
+
+    from sims4_mcp.bridge_mod.sims4_st import context as ctx_mod
+    from sims4_mcp.bridge_mod.sims4_st import executor as exec_mod
+    from sims4_mcp.bridge_mod.sims4_st import state_mutator as mut_mod
+    from sims4_mcp.roleplay.cards import _BODY_TYPE_SLOTS
+
+    # 1. BodyType slot IDs in cards.py match TS4 BodyType enum values
+    assert _BODY_TYPE_SLOTS["full_body"] == 5
+    assert _BODY_TYPE_SLOTS["shoes"] == 8
+    assert _BODY_TYPE_SLOTS["eyes"] == 35
+
+    # 2. Fake TS4 modules matching real decompiled signatures
+    class Age(enum.IntEnum):
+        YOUNGADULT = 16
+
+    class Gender(enum.IntEnum):
+        FEMALE = 8192
+
+    class WeatherType(enum.IntEnum):
+        Sunny = 1
+        Warm = 2
+
+    class BodyType(enum.IntEnum):
+        HAT = 1
+        HAIR = 2
+        FULL_BODY = 5
+        UPPER_BODY = 6
+        LOWER_BODY = 7
+        SHOES = 8
+        EYECOLOR = 35
+
+    class OutfitCategory(enum.IntEnum):
+        EVERYDAY = 0
+
+    class AutonomyState(enum.IntEnum):
+        DISABLED = 0
+        LIMITED_ONLY = 1
+        FULL = 3
+
+    class FinishingType(enum.IntEnum):
+        USER_CANCEL = 5
+
+    class FakeAutonomySettings:
+        def __init__(self):
+            self.values = {0: AutonomyState.FULL}
+
+        def get_setting(self, _setting_cls, group):
+            return self.values[group]
+
+        def set_setting(self, val, group):
+            self.values[group] = val
+
+    class FakeAutonomyComp:
+        def __init__(self):
+            self.settings = FakeAutonomySettings()
+
+        def get_autonomy_settings(self):
+            return self.settings
+
+        def get_autonomy_settings_group(self):
+            return 0
+
+    class FakeCommodityStat:
+        def __init__(self, name, val):
+            self.stat_type = type(name, (), {"__name__": name})
+            self._val = val
+
+        def get_value(self):
+            return self._val
+
+    class FakeCommodityTracker:
+        """TS4 BaseStatisticTracker.__iter__ yields stat classes, not instances."""
+
+        def __init__(self):
+            self._stats = [FakeCommodityStat("motive_Hunger", -24.4)]
+
+        def __iter__(self):
+            return iter([s.stat_type for s in self._stats])
+
+        def get_value(self, stat_type):
+            for s in self._stats:
+                if s.stat_type is stat_type:
+                    return s._val
+            return None
+
+        def get_all_commodities(self):
+            return list(self._stats)
+
+    class FakeRelTracker:
+        def get_relationship_score(self, _tid, _track):
+            return 25.0
+
+        def has_bit(self, _tid, _bit):
+            return True
+
+        def get_all_bits(self, _tid):
+            return []
+
+        def add_relationship_bit(self, *_a):
+            pass
+
+        def add_relationship_score(self, *_a):
+            pass
+
+    class FakeSimInfo:
+        def __init__(self, sim_id, sim_obj):
+            self.sim_id = sim_id
+            self.full_name = "Jane Doe"
+            self.age = Age.YOUNGADULT
+            self.gender = Gender.FEMALE
+            self.commodity_tracker = FakeCommodityTracker()
+            self.relationship_tracker = FakeRelTracker()
+            self.trait_tracker = types.SimpleNamespace(personality_traits=())
+            self._sim_obj = sim_obj
+            self.removed_buffs = []
+
+        def get_sim_instance(self):
+            return self._sim_obj
+
+        def get_mood(self):
+            return type("Happy", (), {"__name__": "Mood_Happy"})
+
+        def get_mood_intensity(self):
+            return 2
+
+        def get_current_outfit(self):
+            return (OutfitCategory.EVERYDAY, 0)
+
+        def get_active_buff_types(self):
+            return ()
+
+        def add_buff_from_op(self, buff):
+            return 42
+
+        def remove_buff(self, handle):
+            self.removed_buffs.append(handle)
+
+    class FakeMixerHostSI:
+        affordance = object()
+        social_group = set()
+
+        def get_name(self):
+            return "sim_Chat"
+
+    class FakeSim:
+        def __init__(self, sim_id):
+            self.sim_id = sim_id
+            self.position = types.SimpleNamespace(x=0.0, y=0.0, z=0.0)
+            self.routing_surface = None
+            self.autonomy_component = FakeAutonomyComp()
+            self.posture_state = types.SimpleNamespace(posture_name="Stand")
+            self.posture = types.SimpleNamespace(carry_target=None)
+            self.host_si = FakeMixerHostSI()
+            self.pushed_supers = []
+
+        def get_all_running_and_queued_interactions(self):
+            return [self.host_si]
+
+        def push_super_affordance(self, aff, target, context):
+            self.pushed_supers.append((aff, target, context))
+            return types.SimpleNamespace(test_result=types.SimpleNamespace(reason="ok"))
+
+    sim_a = FakeSim(1001)
+    sim_b = FakeSim(2001)
+    sim_a.host_si.social_group = {sim_a, sim_b}
+    info_a = FakeSimInfo(1001, sim_a)
+    info_b = FakeSimInfo(2001, sim_b)
+
+    alarm_calls = []
+
+    def fake_add_alarm(owner, span, cb):
+        # Match TS4 AlarmHandle: owner MUST be weakref-able (not int!)
+        ref = weakref.ref(owner)
+        alarm_calls.append((ref, span, cb))
+        return object()
+
+    aop_calls = []
+
+    class FakeAOP:
+        def __init__(self, affordance, target, sa, si):
+            aop_calls.append((affordance, target, sa, si))
+
+        def test_and_execute(self, context):
+            return True
+
+    cancelled_calls = []
+
+    class FakeWWSimInteraction:
+        def cancel(self, cancel_type, cancel_reason_msg=""):
+            cancelled_calls.append((cancel_type, cancel_reason_msg))
+
+    FakeWWSimInteraction.__name__ = "WickedWhimsSexInteraction"
+
+    # Build lightweight fake TS4 sys.modules tree
+    fake_aff_super = type("SuperAff", (), {"is_super": True, "guid64": 100})
+    fake_aff_mixer = type("MixerAff", (), {"is_super": False, "guid64": 200})
+    fake_buff = type("TestBuff", (), {"guid64": 300})
+
+    class FakeMgr:
+        def __init__(self, mapping):
+            self._m = mapping
+
+        def get(self, k):
+            return self._m.get(k)
+
+    class FakeSimMgr(FakeMgr):
+        def instanced_sims_gen(self):
+            return iter([sim_a, sim_b])
+
+    fake_sim_mgr = FakeSimMgr({1001: info_a, 2001: info_b})
+    fake_inter_mgr = FakeMgr({100: fake_aff_super, 200: fake_aff_mixer, 13998: fake_aff_super, 24071: fake_aff_super})
+    fake_buff_mgr = FakeMgr({300: fake_buff})
+
+    services_mod = types.ModuleType("services")
+    services_mod.sim_info_manager = lambda: fake_sim_mgr
+    services_mod.active_sim_info = lambda: info_a
+    services_mod.current_zone = lambda: types.SimpleNamespace(id=77, lot=None)
+    services_mod.venue_service = lambda: None
+    services_mod.weather_service = lambda: types.SimpleNamespace(
+        get_current_weather_types=lambda: {WeatherType.Warm, WeatherType.Sunny}
+    )
+    services_mod.time_service = lambda: types.SimpleNamespace(sim_now=types.SimpleNamespace(hour=lambda: 12, minute=lambda: 30, day=lambda: 1))
+    services_mod.object_manager = lambda: types.SimpleNamespace(values=lambda: ())
+    services_mod.game_clock_service = lambda: types.SimpleNamespace(clock_speed=1)
+    services_mod.get_instance_manager = lambda t: {
+        1: fake_inter_mgr,
+        2: fake_buff_mgr,
+        3: FakeMgr({}),
+        4: FakeMgr({}),
+        5: FakeMgr({}),
+        6: FakeMgr({}),
+    }.get(t, FakeMgr({}))
+
+    # Dialog & TextInput mocks matching TS4 AutoFactoryInit signatures
+    shown_dialogs = []
+
+    class FakeDialogInstance:
+        def __init__(self, owner, resolver=None, icon=None, **kwargs):
+            self.owner = owner
+            self.resolver = resolver
+            self.icon = icon
+            self.kwargs = kwargs
+            self.accepted = True
+            self.text_input_responses = {"text_input": "Hello!"}
+            self.listeners = []
+
+        def add_listener(self, cb):
+            self.listeners.append(cb)
+
+        def show_dialog(self, **kwargs):
+            shown_dialogs.append((self, kwargs))
+
+    def make_dialog_cls():
+        class _Dialog:
+            @classmethod
+            def TunableFactory(cls):
+                return types.SimpleNamespace(default=lambda owner, **kw: FakeDialogInstance(owner, **kw))
+        return _Dialog
+
+    class FakeTextInputLenFixed:
+        def __init__(self, *, min_length=None, max_length=20):
+            self.min_length = min_length
+            self.max_length = max_length
+
+    class FakeUiTextInput:
+        def __init__(self, *, sort_order, default_text=None, initial_value=None, title=None,
+                     length_restriction=None, restricted_characters=None, check_profanity=False, height=None):
+            self.sort_order = sort_order
+            self.default_text = default_text
+            self.initial_value = initial_value
+            self.title = title
+            self.length_restriction = length_restriction
+            self.restricted_characters = restricted_characters
+            self.check_profanity = check_profanity
+            self.height = height
+
+    # Stub module hierarchy cleanly via monkeypatch
+    mods = {
+        "services": services_mod,
+        "sims4": types.ModuleType("sims4"),
+        "sims4.resources": types.SimpleNamespace(Types=types.SimpleNamespace(
+            INTERACTION=1, BUFF=2, STATISTIC=3, RELATIONSHIP_BIT=4, ACTION=5, TRAIT=6,
+        )),
+        "sims4.tuning": types.ModuleType("sims4.tuning"),
+        "sims4.tuning.instance_manager": types.SimpleNamespace(Types=types.SimpleNamespace()),
+        "sims4.localization": types.SimpleNamespace(LocalizationHelperTuning=types.SimpleNamespace(get_raw_text=lambda s: s)),
+        "autonomy": types.ModuleType("autonomy"),
+        "autonomy.settings": types.SimpleNamespace(AutonomyState=AutonomyState),
+        "alarms": types.SimpleNamespace(add_alarm=fake_add_alarm),
+        "clock": types.SimpleNamespace(interval_in_sim_minutes=lambda m: float(m)),
+        "interactions": types.ModuleType("interactions"),
+        "interactions.aop": types.SimpleNamespace(AffordanceObjectPair=FakeAOP),
+        "interactions.context": types.SimpleNamespace(
+            InteractionContext=type("IC", (), {"SOURCE_SCRIPT": 1, "__init__": lambda self, *a, **kw: None}),
+            QueueInsertStrategy=types.SimpleNamespace(NEXT=0, FIRST=1, LAST=2),
+        ),
+        "interactions.priority": types.SimpleNamespace(Priority=types.SimpleNamespace(Low=1, High=2, Critical=3)),
+        "interactions.interaction_finisher": types.SimpleNamespace(FinishingType=FinishingType),
+        "event_testing": types.ModuleType("event_testing"),
+        "event_testing.resolver": types.SimpleNamespace(SingleSimResolver=lambda s: ("resolver", s)),
+        "distributor": types.ModuleType("distributor"),
+        "distributor.shared_messages": types.SimpleNamespace(IconInfoData=lambda obj_instance=None: ("icon", obj_instance)),
+        "ui": types.ModuleType("ui"),
+        "ui.ui_dialog": types.SimpleNamespace(UiDialog=make_dialog_cls(), UiDialogResponse=lambda **kw: kw),
+        "ui.ui_dialog_generic": types.SimpleNamespace(UiDialogTextInputOkCancel=make_dialog_cls()),
+        "ui.ui_dialog_notification": types.SimpleNamespace(UiDialogNotification=make_dialog_cls()),
+        "ui.ui_text_input": types.SimpleNamespace(UiTextInput=FakeUiTextInput, _TextInputLengthFixed=FakeTextInputLenFixed),
+        "sims": types.ModuleType("sims"),
+        "sims.outfits": types.ModuleType("sims.outfits"),
+        "sims.outfits.outfit_enums": types.SimpleNamespace(BodyType=BodyType, OutfitCategory=OutfitCategory),
+        "protocolbuffers": types.ModuleType("protocolbuffers"),
+        "protocolbuffers.Outfits_pb2": types.SimpleNamespace(
+            OutfitList=lambda: fake_outfit_list,
+        ),
+        "wickedwhims": types.SimpleNamespace(),
+    }
+
+    class FakeOutfitMsg:
+        def __init__(self):
+            self.category = int(OutfitCategory.EVERYDAY)
+            self.parts = types.SimpleNamespace(ids=[101, 102, 103])
+            self.body_types_list = types.SimpleNamespace(
+                body_types=[int(BodyType.UPPER_BODY), int(BodyType.LOWER_BODY), int(BodyType.EYECOLOR)]
+            )
+
+    class FakeOutfitList:
+        def __init__(self):
+            self.outfits = [FakeOutfitMsg()]
+            self.serialized = False
+
+        def ParseFromString(self, _raw):
+            pass
+
+        def SerializeToString(self):
+            self.serialized = True
+            return b"outfits_blob"
+
+    fake_outfit_list = FakeOutfitList()
+    info_a._base = types.SimpleNamespace(outfits=b"raw")
+    info_a.resend_calls = 0
+    info_a.resend_outfits = lambda: setattr(info_a, "resend_calls", info_a.resend_calls + 1)
+    info_a.resend_current_outfit = lambda: setattr(info_a, "resend_calls", info_a.resend_calls + 1)
+
+    for name, mod in mods.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    # Check A: AutonomyComponent settings lock & unlock
+    lock = exec_mod.SceneAutonomyLock(default_seconds=60)
+    assert lock.lock_sim(1001)
+    assert sim_a.autonomy_component.settings.values[0] == AutonomyState.LIMITED_ONLY
+    assert lock.unlock_sim(1001)
+    assert sim_a.autonomy_component.settings.values[0] == AutonomyState.FULL
+
+    # Check B: Mixer pushed via AffordanceObjectPair onto host SI
+    res = exec_mod.execute_sim_actions([{"sim_id": 1001, "affordance_id": 200, "target_sim_id": 2001}])
+    assert res["results"][0]["status"] == "mixer_queued"
+    assert aop_calls and aop_calls[0][0] is fake_aff_mixer and aop_calls[0][3] is sim_a.host_si
+
+    # Check C: Context collection (weather types plural, CommodityTracker get_all_commodities, enum .name)
+    ctx_data = ctx_mod.get_scene_context({"actor_sim_id": 1001, "target_sim_id": 2001})
+    assert ctx_data["lot"]["weather"] == "Sunny, Warm"
+    actor_entry = [s for s in ctx_data["sims"] if s["sim_id"] == 1001][0]
+    assert actor_entry["age"] == "YOUNGADULT"
+    assert actor_entry["gender"] == "FEMALE"
+    assert actor_entry["motives"]["hunger"] == -24
+
+    # Check D: Timed buff removal passes weakrefable sim_info (not int) + callback removes buff
+    mut_res = mut_mod.mutate_game_state({"sim_id": 1001, "add_buffs": [300], "buff_duration_minutes": 15})
+    assert mut_res["applied"] is True
+    assert len(alarm_calls) == 1
+    assert alarm_calls[0][0]() is info_a
+    alarm_calls[0][2](None)
+    assert info_a.removed_buffs == [42]
+
+    # Check E: NativeRoleplayUI input dialog builds UiTextInput with _TextInputLengthFixed + callable icon + icon_override
+    ui = NativeRoleplayUI()
+    submitted = []
+    ui.open_input_dialog(1001, 2001, "Jane Doe", lambda txt: submitted.append(txt))
+    assert len(shown_dialogs) == 1
+    dlg_inst, show_kw = shown_dialogs[0]
+    ti = dlg_inst.kwargs["text_inputs"]["text_input"]
+    assert ti.length_restriction.max_length == 400
+    assert callable(dlg_inst.icon) and dlg_inst.icon(dlg_inst.resolver) == ("icon", info_b)
+    assert show_kw["icon_override"] == ("icon", info_b)
+
+    # Check F: WickedWhims adapter cancels with FinishingType.USER_CANCEL
+    sim_a.host_si = FakeWWSimInteraction()
+    ww_res = WickedWhimsAdapter().execute("stop_animation", {"sim_id": 1001})
+    assert ww_res["stopped"] == 1
+    assert cancelled_calls[0][0] == FinishingType.USER_CANCEL
+
+    # Check G: CAS part mutation uses BodyType.EYECOLOR (35) & FULL_BODY (5) exclusion
+    applied_slots = mut_mod._apply_cas_parts(info_a, {"eyes": 987654, "full_body": 111222})
+    assert set(applied_slots) == {"eyes", "full_body"}
+    outfit_out = fake_outfit_list.outfits[0]
+    pairs_out = dict(zip(outfit_out.body_types_list.body_types, outfit_out.parts.ids))
+    assert pairs_out[35] == 987654
+    assert pairs_out[5] == 111222
+    assert 6 not in pairs_out and 7 not in pairs_out
+    assert fake_outfit_list.serialized is True and info_a.resend_calls == 2
+
+    # Check H: PieMenu XML emits target_type, pie_menu_priority, and allow_from_world
+    built = bridge_builder.build_all(tmp_path / "dist_xml")
+    assert built["ok"] is True
+    pkg_entries = read_retail_package(tmp_path / "dist_xml" / "Sims4ST_PieMenu.package")
+    inter_xml = [r.data.decode("utf-8") for r in pkg_entries if r.type == TYPE_INTERACTION][0]
+    assert '<T n="target_type">TARGET</T>' in inter_xml
+    assert '<T n="pie_menu_priority">5</T>' in inter_xml
+    assert '<T n="allow_from_world">True</T>' in inter_xml

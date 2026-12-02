@@ -63,6 +63,60 @@ def _sim_icon(sim_info):
         return None
 
 
+def _sim_resolver(sim_info):
+    if sim_info is None:
+        return None
+    try:
+        from event_testing.resolver import SingleSimResolver
+        return SingleSimResolver(sim_info)
+    except Exception:
+        return None
+
+
+def _build_dialog(factory_cls, owner_info, resolver_info=None, icon_info=None, **kwargs):
+    factory = factory_cls.TunableFactory()
+    resolver = _sim_resolver(resolver_info or owner_info)
+    if resolver is not None:
+        kwargs["resolver"] = resolver
+    icon_data = _sim_icon(icon_info or owner_info)
+    if icon_data is not None:
+        kwargs["icon"] = lambda *args, **kw: icon_data
+    return factory.default(owner_info, **kwargs), icon_data
+
+
+def _show_with_icon(dialog, icon_data):
+    if icon_data is not None:
+        try:
+            dialog.show_dialog(icon_override=icon_data)
+            return
+        except TypeError:
+            pass
+    dialog.show_dialog()
+
+
+def _build_text_input(max_length=400):
+    from ui.ui_text_input import UiTextInput
+    initial_fn = lambda *args, **kwargs: _raw_loc("")
+    try:
+        from ui.ui_text_input import _TextInputLengthFixed
+        length_restriction = _TextInputLengthFixed(min_length=None, max_length=int(max_length))
+        return UiTextInput(
+            sort_order=0,
+            default_text=None,
+            initial_value=initial_fn,
+            title=None,
+            length_restriction=length_restriction,
+            restricted_characters=None,
+            check_profanity=False,
+            height=None,
+        )
+    except Exception:
+        text_input = UiTextInput(sort_order=0)
+        text_input.max_length = int(max_length)
+        text_input.initial_value = initial_fn
+        return text_input
+
+
 class NativeRoleplayUI(RoleplayUI):
     """Renders Sims 4-ST conversations via native Python UiDialog classes."""
 
@@ -95,22 +149,18 @@ class NativeRoleplayUI(RoleplayUI):
     def open_input_dialog(self, actor_sim_id, target_sim_id, target_name, on_submit):
         import services
         from ui.ui_dialog_generic import UiDialogTextInputOkCancel
-        from ui.ui_text_input import UiTextInput
 
         actor_info = _sim_info(actor_sim_id) or services.active_sim_info()
         target_info = _sim_info(target_sim_id)
         self._capture_clock_speed()
 
-        text_input = UiTextInput(sort_order=0)
-        text_input.max_length = 400
-        text_input.initial_value = lambda *args, **kwargs: _raw_loc("")
-
-        factory = UiDialogTextInputOkCancel.TunableFactory()
-        dialog = factory.default(
+        text_input = _build_text_input(max_length=400)
+        dialog, icon_data = _build_dialog(
+            UiDialogTextInputOkCancel,
             actor_info,
+            icon_info=target_info or actor_info,
             text=lambda *args, **kwargs: _raw_loc("Type dialogue and *inline actions* (e.g. \"Hi!\" *smiles*)"),
             title=lambda *args, **kwargs: _raw_loc("Speak to {}".format(target_name or "Sim")),
-            icon=_sim_icon(target_info or actor_info),
             text_inputs={"text_input": text_input},
         )
 
@@ -123,7 +173,7 @@ class NativeRoleplayUI(RoleplayUI):
                     on_submit(raw)
 
         dialog.add_listener(_on_response)
-        dialog.show_dialog()
+        _show_with_icon(dialog, icon_data)
 
     def _schedule_or_run(self, delay_ms, fn):
         ms = int(delay_ms or 0)
@@ -190,12 +240,11 @@ class NativeRoleplayUI(RoleplayUI):
             )
         )
 
-        factory = UiDialogNotification.TunableFactory()
-        notif = factory.default(
+        notif, icon_data = _build_dialog(
+            UiDialogNotification,
             speaker_info,
             title=lambda *args, **kwargs: _raw_loc(title_str),
             text=lambda *args, **kwargs: _raw_loc(pages[page_idx]),
-            icon=_sim_icon(speaker_info),
             ui_responses=tuple(responses),
         )
 
@@ -209,7 +258,7 @@ class NativeRoleplayUI(RoleplayUI):
                 on_continue()
 
         notif.add_listener(_on_response)
-        notif.show_dialog()
+        _show_with_icon(notif, icon_data)
 
     def _show_modal_page(self, payload, pages, page_idx, on_reply, on_continue, on_end, show_page_fn):
         import services
@@ -234,12 +283,11 @@ class NativeRoleplayUI(RoleplayUI):
             ),
         ]
 
-        factory = UiDialog.TunableFactory()
-        dlg = factory.default(
+        dlg, icon_data = _build_dialog(
+            UiDialog,
             speaker_info,
             title=lambda *args, **kwargs: _raw_loc(speaker_name),
             text=lambda *args, **kwargs: _raw_loc(body),
-            icon=_sim_icon(speaker_info),
             ui_responses=tuple(responses),
         )
 
@@ -253,7 +301,7 @@ class NativeRoleplayUI(RoleplayUI):
                 on_end()
 
         dlg.add_listener(_on_response)
-        dlg.show_dialog()
+        _show_with_icon(dlg, icon_data)
 
     def show_thinking(self, speaker_name):
         self.show_notification("Sims 4-ST", "{} is listening...".format(speaker_name or "Character"))
@@ -263,14 +311,13 @@ class NativeRoleplayUI(RoleplayUI):
             import services
             from ui.ui_dialog_notification import UiDialogNotification
             owner = services.active_sim_info()
-            factory = UiDialogNotification.TunableFactory()
-            notif = factory.default(
+            notif, icon_data = _build_dialog(
+                UiDialogNotification,
                 owner,
                 title=lambda *args, **kwargs: _raw_loc(title),
                 text=lambda *args, **kwargs: _raw_loc(text),
-                icon=_sim_icon(owner),
             )
-            notif.show_dialog()
+            _show_with_icon(notif, icon_data)
         except Exception:
             pass
 

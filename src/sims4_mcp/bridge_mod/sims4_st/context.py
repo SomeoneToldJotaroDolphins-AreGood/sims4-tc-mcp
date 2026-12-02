@@ -67,9 +67,19 @@ def _get_lot_info():
         import services
         weather_srv = services.weather_service()
         if weather_srv is not None:
-            wtype = getattr(weather_srv, "get_current_weather_type", lambda: None)()
-            if wtype is not None:
-                info["weather"] = str(wtype)
+            if hasattr(weather_srv, "get_current_weather_types"):
+                wtypes = weather_srv.get_current_weather_types() or ()
+                names = sorted(
+                    str(getattr(wt, "name", wt))
+                    for wt in wtypes
+                    if wt is not None
+                )
+                if names:
+                    info["weather"] = ", ".join(names)
+            elif hasattr(weather_srv, "get_current_weather_type"):
+                wtype = weather_srv.get_current_weather_type()
+                if wtype is not None:
+                    info["weather"] = str(getattr(wtype, "name", wtype))
     except Exception:
         pass
     return info
@@ -78,16 +88,21 @@ def _get_lot_info():
 def _sim_motives(sim_info):
     motives = {}
     try:
-        from sims4.tuning.instance_manager import Types
-        import services
         tracker = getattr(sim_info, "commodity_tracker", None)
         if tracker is None:
             return motives
-        for stat in list(tracker):
-            sname = _safe_name(getattr(stat, "stat_type", stat)).lower()
+        if hasattr(tracker, "get_all_commodities"):
+            stats = list(tracker.get_all_commodities() or ())
+        else:
+            stats = list(tracker)
+        for stat in stats:
+            stat_type = getattr(stat, "stat_type", stat)
+            sname = _safe_name(stat_type).lower()
             for key in ("hunger", "energy", "bladder", "hygiene", "social", "fun"):
                 if "motive_" + key in sname:
-                    motives[key] = int(round(stat.get_value()))
+                    val = stat.get_value() if hasattr(stat, "get_value") else tracker.get_value(stat_type)
+                    if val is not None:
+                        motives[key] = int(round(val))
                     break
     except Exception:
         pass
@@ -198,11 +213,13 @@ def _serialize_sim(sim_info, actor_info=None, autonomy_lock=None, adapters=None)
     target_id_for_rel = int(getattr(actor_info, "sim_id", 0) or 0) if actor_info is not None and int(getattr(actor_info, "sim_id", 0) or 0) != sim_id else 0
     friendship, romance, bits, has_met = _sim_rel_summary(sim_info, target_id_for_rel)
 
+    age_val = getattr(sim_info, "age", "YOUNGADULT")
+    gender_val = getattr(sim_info, "gender", "FEMALE")
     entry = {
         "sim_id": sim_id,
         "name": _safe_name(sim_info, "Sim {}".format(sim_id)),
-        "age": str(getattr(sim_info, "age", "YOUNGADULT")),
-        "gender": str(getattr(sim_info, "gender", "FEMALE")),
+        "age": str(getattr(age_val, "name", age_val)),
+        "gender": str(getattr(gender_val, "name", gender_val)),
         "mood": mood_name,
         "mood_intensity": mood_intensity,
         "posture": posture,

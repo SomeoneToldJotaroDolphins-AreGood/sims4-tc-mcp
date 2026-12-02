@@ -186,11 +186,11 @@ def list_personas(home: Path | str | None = None) -> list[PersonaProfile]:
 _BODY_TYPE_SLOTS: dict[str, int] = {
     "hat": 1,
     "hair": 2,
+    "full_body": 5,
     "top": 6,
     "bottom": 7,
-    "full_body": 8,
-    "shoes": 10,
-    "eyes": 15,
+    "shoes": 8,
+    "eyes": 35,
 }
 
 

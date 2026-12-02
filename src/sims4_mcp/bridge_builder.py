@@ -52,8 +52,11 @@ def _interaction_xml(
         f'n="{name}" s="{instance_id}">\n'
         f'  <T n="display_name">0x{display_key:08X}</T>\n'
         f'  <T n="category">{category_id}</T>\n'
+        '  <T n="target_type">TARGET</T>\n'
+        '  <T n="pie_menu_priority">5</T>\n'
         '  <T n="allow_autonomous">False</T>\n'
         '  <T n="allow_user_directed">True</T>\n'
+        '  <T n="allow_from_world">True</T>\n'
         '</I>\n'
     )
     return xml.encode("utf-8")

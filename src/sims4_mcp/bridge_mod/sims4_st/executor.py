@@ -24,6 +24,15 @@ class SceneAutonomyLock(object):
             return False
         return True
 
+    @staticmethod
+    def _autonomy_component(sim_id):
+        import services
+        sinfo = services.sim_info_manager().get(int(sim_id))
+        sim = sinfo.get_sim_instance() if sinfo is not None else None
+        if sim is None:
+            return None
+        return getattr(sim, "autonomy_component", None)
+
     def lock_sim(self, sim_id, seconds=None):
         sid = int(sim_id)
         dur = int(seconds) if seconds is not None else self.default_seconds
@@ -34,14 +43,17 @@ class SceneAutonomyLock(object):
             return True
         prev_state = None
         try:
-            import services
             from autonomy.settings import AutonomyState
-            sinfo = services.sim_info_manager().get(sid)
-            sim = sinfo.get_sim_instance() if sinfo is not None else None
-            if sim is not None and getattr(sim, "autonomy_component", None) is not None:
-                comp = sim.autonomy_component
-                prev_state = comp.get_autonomy_state_setting()
-                comp.set_autonomy_state_setting(AutonomyState.LIMITED_ONLY)
+            comp = self._autonomy_component(sid)
+            if comp is not None:
+                if hasattr(comp, "get_autonomy_settings") and hasattr(comp, "get_autonomy_settings_group"):
+                    settings = comp.get_autonomy_settings()
+                    group = comp.get_autonomy_settings_group()
+                    prev_state = settings.get_setting(AutonomyState, group)
+                    settings.set_setting(AutonomyState.LIMITED_ONLY, group)
+                elif hasattr(comp, "get_autonomy_state_setting") and hasattr(comp, "set_autonomy_state_setting"):
+                    prev_state = comp.get_autonomy_state_setting()
+                    comp.set_autonomy_state_setting(AutonomyState.LIMITED_ONLY)
         except Exception:
             pass
         self._locks[sid] = (expire, prev_state)
@@ -55,11 +67,12 @@ class SceneAutonomyLock(object):
         _, prev_state = entry
         if prev_state is not None:
             try:
-                import services
-                sinfo = services.sim_info_manager().get(sid)
-                sim = sinfo.get_sim_instance() if sinfo is not None else None
-                if sim is not None and getattr(sim, "autonomy_component", None) is not None:
-                    sim.autonomy_component.set_autonomy_state_setting(prev_state)
+                comp = self._autonomy_component(sid)
+                if comp is not None:
+                    if hasattr(comp, "get_autonomy_settings") and hasattr(comp, "get_autonomy_settings_group"):
+                        comp.get_autonomy_settings().set_setting(prev_state, comp.get_autonomy_settings_group())
+                    elif hasattr(comp, "set_autonomy_state_setting"):
+                        comp.set_autonomy_state_setting(prev_state)
             except Exception:
                 pass
         return True
@@ -144,25 +157,63 @@ def _make_context(sim, priority_name="high", insert_name="next"):
     )
 
 
+def _reject_reason(res, default_reason="push_rejected"):
+    if res is None:
+        return default_reason
+    t_res = getattr(res, "test_result", None)
+    reason = getattr(t_res, "reason", None) if t_res is not None else getattr(res, "reason", None)
+    return str(reason) if reason else default_reason
+
+
+def _push_mixer_on_host(host_si, affordance, target, context):
+    from interactions.aop import AffordanceObjectPair
+    sa = getattr(host_si, "affordance", None)
+    aop = AffordanceObjectPair(affordance, target, sa, host_si)
+    res = aop.test_and_execute(context)
+    if res:
+        return True, None
+    return False, _reject_reason(res, "mixer_rejected")
+
+
 def _dispatch_single(sim, affordance, target, context, kind="auto"):
     is_super = getattr(affordance, "is_super", True)
     if kind == "mixer" or (kind == "auto" and not is_super):
         host_si = _find_host_social_si(sim, target)
-        if host_si is not None and hasattr(host_si, "push_mixer_interaction"):
-            res = host_si.push_mixer_interaction(affordance, target=target)
-            return bool(res), "mixer_queued", None
+        if host_si is not None:
+            try:
+                ok_mix, err = _push_mixer_on_host(host_si, affordance, target, context)
+                if ok_mix:
+                    return True, "mixer_queued", None
+                return False, "mixer_failed", err
+            except Exception:
+                if hasattr(host_si, "push_mixer_interaction"):
+                    res = host_si.push_mixer_interaction(affordance, target=target)
+                    return bool(res), "mixer_queued" if res else "mixer_failed", None if res else "push_rejected"
+                return False, "mixer_failed", "mixer_aop_error"
+
         # Ensure sim_Chat social group exists before queuing mixer
         import services
         from sims4.resources import Types
         chat_aff = services.get_instance_manager(Types.INTERACTION).get(SIM_CHAT_AFFORDANCE_ID)
         if chat_aff is not None:
-            ok_chat = sim.push_super_affordance(chat_aff, target, context)
-            if ok_chat:
+            chat_res = sim.push_super_affordance(chat_aff, target, context)
+            if chat_res:
+                new_host = getattr(chat_res, "interaction", None) or _find_host_social_si(sim, target)
+                if new_host is not None:
+                    try:
+                        ok_mix, _ = _push_mixer_on_host(new_host, affordance, target, context)
+                        if ok_mix:
+                            return True, "mixer_queued", None
+                    except Exception:
+                        pass
                 return True, "mixer_hosted_via_chat", None
+            return False, "mixer_failed", _reject_reason(chat_res, "chat_rejected")
         return False, "mixer_failed", "no_social_host"
 
     res = sim.push_super_affordance(affordance, target, context)
-    return bool(res), "queued" if res else "failed", None if res else "push_rejected"
+    if res:
+        return True, "queued", None
+    return False, "failed", _reject_reason(res, "push_rejected")
 
 
 def execute_sim_actions(actions, config=None, autonomy_lock=None):
@@ -217,10 +268,12 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None):
 
         # If target object is required but missing, or affordance missing, try fallback
         missing_obj = bool((target_obj_id or target_obj_tag) and target is None)
+        last_reason = None
         if affordance is not None and not missing_obj:
             ok, status, reason = _dispatch_single(
                 sim, affordance, target, context, kind=act.get("interaction_kind", "auto")
             )
+            last_reason = reason
             if ok:
                 results.append({
                     "sim_id": sim_id,
@@ -256,7 +309,7 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None):
             "sim_id": sim_id,
             "requested_affordance_id": aff_id,
             "status": "failed",
-            "reason": "missing_object" if missing_obj else "affordance_unavailable",
+            "reason": "missing_object" if missing_obj else (last_reason or "affordance_unavailable"),
             "fallback_used": False,
         })
     return {"results": results}

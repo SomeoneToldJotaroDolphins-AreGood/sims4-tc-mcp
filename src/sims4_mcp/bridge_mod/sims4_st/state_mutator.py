@@ -4,14 +4,34 @@
 from .config import log_warn
 from .context import BIT_HAS_MET, TRACK_FRIENDSHIP, TRACK_ROMANCE
 
-SAFE_TRAIT_TYPES = set(("PERSONALITY", "GAMEPLAY", "REWARD", "LIKE", "DISLIKE", "LIFESTYLE", "FEAR"))
+SAFE_TRAIT_TYPES = set((
+    "PERSONALITY",
+    "GAMEPLAY",
+    "GAMEPLAY_GENERIC",
+    "REWARD",
+    "CHILD_REWARD",
+    "LIKE",
+    "DISLIKE",
+    "LIFESTYLE",
+    "FEAR",
+))
 
 
-def _schedule_buff_removal(sim_id, buff_handle, minutes):
+def _schedule_buff_removal(owner_or_sim_id, buff_handle, minutes):
     try:
+        import weakref
         import alarms
         import clock
         import services
+
+        sim_id = int(getattr(owner_or_sim_id, "sim_id", owner_or_sim_id) or 0)
+        alarm_owner = owner_or_sim_id
+        try:
+            weakref.ref(alarm_owner)
+        except TypeError:
+            alarm_owner = services.current_zone()
+        if alarm_owner is None:
+            return
 
         def _remove_cb(_handle):
             sinfo = services.sim_info_manager().get(sim_id)
@@ -19,7 +39,7 @@ def _schedule_buff_removal(sim_id, buff_handle, minutes):
                 sinfo.remove_buff(buff_handle)
 
         alarms.add_alarm(
-            sim_id,
+            alarm_owner,
             clock.interval_in_sim_minutes(float(minutes)),
             _remove_cb,
         )
@@ -113,7 +133,7 @@ def mutate_game_state(params, autonomy_lock=None):
             handle = sim_info.add_buff_from_op(buff)
             applied["buffs_added"].append(int(bid))
             if duration_min and handle:
-                _schedule_buff_removal(sim_id, handle, duration_min)
+                _schedule_buff_removal(sim_info, handle, duration_min)
     for bid in params.get("remove_buffs") or []:
         buff = buff_mgr.get(int(bid))
         if buff is not None:
@@ -177,7 +197,7 @@ def _apply_cas_parts(sim_info, cas_parts_by_slot):
         "bottom": int(BodyType.LOWER_BODY),
         "full_body": int(BodyType.FULL_BODY),
         "shoes": int(BodyType.SHOES),
-        "eyes": int(BodyType.EYES),
+        "eyes": int(BodyType.EYECOLOR),
     }
 
     outfits_msg = Outfits_pb2.OutfitList()

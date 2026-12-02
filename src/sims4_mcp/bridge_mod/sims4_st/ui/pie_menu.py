@@ -44,6 +44,8 @@ class RoleplayConverseInteraction(ImmediateSuperInteraction):
         target_id = int(getattr(target, "sim_id", 0) or 0)
         target_name = str(getattr(getattr(target, "sim_info", None), "full_name", "") or "Sim")
         rt.open_conversation(actor_id, target_id, target_name)
+        if False:
+            yield None
         return True
 
 
@@ -55,6 +57,8 @@ class RoleplayAssignCardInteraction(ImmediateSuperInteraction):
         target = getattr(self, "target", None)
         target_id = int(getattr(target, "sim_id", 0) or 0)
         rt.open_assign_card_picker(target_id)
+        if False:
+            yield None
         return True
 
 
@@ -63,6 +67,8 @@ class RoleplayMemoryInteraction(ImmediateSuperInteraction):
 
     def _run_interaction_gen(self, timeline):
         _get_runtime().request_memory()
+        if False:
+            yield None
         return True
 
 
@@ -71,6 +77,8 @@ class RoleplayEndSceneInteraction(ImmediateSuperInteraction):
 
     def _run_interaction_gen(self, timeline):
         _get_runtime().end_scene()
+        if False:
+            yield None
         return True
 
 
@@ -79,6 +87,8 @@ class RoleplaySettingsInteraction(ImmediateSuperInteraction):
 
     def _run_interaction_gen(self, timeline):
         _get_runtime().open_settings_picker()
+        if False:
+            yield None
         return True
 
 

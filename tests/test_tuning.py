@@ -72,3 +72,47 @@ def test_unconfigured_reports_hint(monkeypatch):
     result = indexer.build_index()
     assert result["status"] == "unconfigured"
     assert "hint" in result
+
+
+def test_unsigned_64bit_instance_roundtrip(tmp_path, monkeypatch):
+    """High-bit 64-bit tuning IDs (>= 2^63) must not raise SQLite OverflowError."""
+    root = tmp_path / "tuning_u64"
+    root.mkdir()
+    high_id = 0x8000000000000001
+    high_dec_target = 0x9000000000000002
+    high_ref_target = 0xFFFFFFFFFFFFFFFE
+    (root / "high_parent.xml").write_text(
+        f'<I c="Interaction" i="interaction" n="u64_parent" s="{high_id}">'
+        f'<T n="loot">{high_dec_target}</T>'
+        f'<T n="buff" value="0x{high_ref_target:016X}"/>'
+        f"</I>"
+    )
+    (root / "high_child.xml").write_text(
+        f'<I c="LootActions" i="action" n="u64_child" s="{high_dec_target}">'
+        f'<T n="flag">true</T></I>'
+    )
+    monkeypatch.setenv("SIMS4_EXTRACTED_TUNING_DIR", str(root))
+
+    res = indexer.build_index(force=True)
+    assert res["status"] == "ok"
+    assert res["tunings_indexed"] == 2
+
+    hits = indexer.search("u64_parent")
+    assert len(hits) == 1
+    assert hits[0]["instance"] == "0x8000000000000001"
+
+    doc = indexer.read_tuning(high_id)
+    assert doc is not None
+    assert doc["instance"] == "0x8000000000000001"
+    assert doc["class"] == "Interaction"
+
+    graph = indexer.dependency_graph(high_dec_target, "both")
+    assert graph["root"]["instance"] == "0x9000000000000002"
+    assert graph["root"]["name"] == "u64_child"
+    assert {e["from"] for e in graph["depended_by"]} == {"0x8000000000000001"}
+
+    out_graph = indexer.dependency_graph(high_id, "outgoing")
+    assert {e["to"] for e in out_graph["depends_on"]} == {
+        "0x9000000000000002",
+        "0xFFFFFFFFFFFFFFFE",
+    }

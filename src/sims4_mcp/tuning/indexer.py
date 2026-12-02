@@ -33,6 +33,15 @@ _HEX_RE = re.compile(r"^0x([0-9a-fA-F]{1,16})$")
 _VALUE_TAGS = frozenset({"T", "L", "V", "A", "U", "S"})
 
 
+def _to_i64(val: int) -> int:
+    val &= 0xFFFFFFFFFFFFFFFF
+    return val - 0x10000000000000000 if val >= 0x8000000000000000 else val
+
+
+def _to_u64(val: int) -> int:
+    return val & 0xFFFFFFFFFFFFFFFF
+
+
 def _db_path() -> Path:
     return config.cache_dir() / "tuning_index.db"
 
@@ -69,7 +78,8 @@ def _resolve_instance(el: etree._Element) -> int | None:
     s = el.get("s")
     if s:
         if s.isdigit():
-            return int(s)
+            val = int(s)
+            return val if val <= 0xFFFFFFFFFFFFFFFF else None
         if _HEX_RE.match(s):
             return int(s, 16)
         return fnv32(s, high_bit=True)
@@ -80,7 +90,9 @@ def _resolve_instance(el: etree._Element) -> int | None:
 
 
 def _extract_refs(el: etree._Element, source: int) -> list[tuple[int, int, str]]:
-    """All integer tuning references inside a document."""
+    """All integer tuning references inside a document (stored as signed i64)."""
+    db_source = _to_i64(source)
+    src_u64 = _to_u64(source)
     refs = []
     for node in el.iter():
         if not isinstance(node.tag, str):
@@ -89,16 +101,16 @@ def _extract_refs(el: etree._Element, source: int) -> list[tuple[int, int, str]]
             v = node.get(attr)
             if v and _HEX_RE.match(v):
                 target = int(v, 16)
-                if target and target != source:
+                if target and target != src_u64:
                     fname = node.get("n") or etree.QName(node).localname
-                    refs.append((source, target, fname))
+                    refs.append((db_source, _to_i64(target), fname))
         if etree.QName(node).localname == "T" and node.text:
             txt = node.text.strip()
-            if 3 <= len(txt) <= 19 and txt.isdigit():
+            if 3 <= len(txt) <= 20 and txt.isdigit():
                 target = int(txt)
-                if target and target != source and target <= 0x7FFFFFFFFFFFFFFF:
+                if target and target != src_u64 and target <= 0xFFFFFFFFFFFFFFFF:
                     fname = node.get("n") or "T"
-                    refs.append((source, target, fname))
+                    refs.append((db_source, _to_i64(target), fname))
     return refs
 
 
@@ -120,6 +132,7 @@ def index_file(conn: sqlite3.Connection, path: Path) -> int:
         instance = _resolve_instance(el)
         if instance is None:
             continue
+        db_instance = _to_i64(instance)
         cls = (el.get("c") or local) if local == "I" else local
         name = el.get("n") or ""
         skey = el.get("s") or ""
@@ -128,14 +141,14 @@ def index_file(conn: sqlite3.Connection, path: Path) -> int:
             "INSERT OR REPLACE INTO tuning"
             "(instance, name, string_key, class, type_id, path, mtime)"
             " VALUES (?,?,?,?,?,?,?)",
-            (instance, name, skey, cls, type_id, str(path), mtime))
+            (db_instance, name, skey, cls, type_id, str(path), mtime))
         conn.execute("DELETE FROM tuning_fts WHERE instance = ?",
-                     (str(instance),))
+                     (str(db_instance),))
         conn.execute(
             "INSERT INTO tuning_fts(instance, name, class, path)"
             " VALUES (?,?,?,?)",
-            (str(instance), name, cls, str(path)))
-        conn.execute("DELETE FROM tuning_refs WHERE source=?", (instance,))
+            (str(db_instance), name, cls, str(path)))
+        conn.execute("DELETE FROM tuning_refs WHERE source=?", (db_instance,))
         refs = _extract_refs(el, instance)
         conn.executemany(
             "INSERT INTO tuning_refs(source, target, field) VALUES (?,?,?)",
@@ -220,7 +233,7 @@ def search(query: str, class_filter: str | None = None,
     try:
         q = _fts_query(query)
         sql = ("SELECT t.instance, t.name, t.class, t.path FROM tuning t "
-               "JOIN tuning_fts f ON t.instance = f.instance "
+               "JOIN tuning_fts f ON t.instance = CAST(f.instance AS INTEGER) "
                "WHERE tuning_fts MATCH ?")
         params: list = [q]
         if class_filter:
@@ -245,18 +258,19 @@ def search(query: str, class_filter: str | None = None,
             like_sql += " LIMIT ?"
             like_params.append(limit)
             rows = conn.execute(like_sql, like_params).fetchall()
-        return [{"instance": f"0x{r[0]:016X}", "name": r[1],
+        return [{"instance": f"0x{_to_u64(r[0]):016X}", "name": r[1],
                  "class": r[2], "path": r[3]} for r in rows]
     finally:
         conn.close()
 
 
 def read_tuning(instance: int) -> dict | None:
+    db_instance = _to_i64(instance)
     conn = _connect()
     try:
         row = conn.execute(
             "SELECT path, name, class FROM tuning WHERE instance = ?",
-            (instance,)).fetchone()
+            (db_instance,)).fetchone()
     finally:
         conn.close()
     if not row:
@@ -266,25 +280,26 @@ def read_tuning(instance: int) -> dict | None:
         xml = Path(path).read_text(encoding="utf-8", errors="replace")
     except OSError:
         xml = None
-    return {"instance": f"0x{instance:016X}", "name": name, "class": cls,
+    return {"instance": f"0x{_to_u64(instance):016X}", "name": name, "class": cls,
             "path": path, "xml": xml}
 
 
 def dependency_graph(instance: int, direction: str = "both",
                      depth: int = 2) -> dict:
     """BFS over tuning_refs in the requested direction."""
+    root_db = _to_i64(instance)
     conn = _connect()
     try:
         def _label(i: int) -> dict:
             row = conn.execute(
                 "SELECT name, class FROM tuning WHERE instance=?",
                 (i,)).fetchone()
-            return {"instance": f"0x{i:016X}",
+            return {"instance": f"0x{_to_u64(i):016X}",
                     "name": row[0] if row else None,
                     "class": row[1] if row else "Unknown"}
 
-        def _bfs(start: int, out: bool) -> list[dict]:
-            frontier = {start}
+        def _bfs(start_db: int, out: bool) -> list[dict]:
+            frontier = {start_db}
             seen: set[int] = set()
             edges = []
             for _ in range(depth):
@@ -301,20 +316,20 @@ def dependency_graph(instance: int, direction: str = "both",
                         f"WHERE target IN ({ph})", tuple(frontier)).fetchall()
                 nxt = set()
                 for s, t, field in rows:
-                    edges.append({"from": f"0x{s:016X}",
-                                  "to": f"0x{t:016X}", "field": field})
+                    edges.append({"from": f"0x{_to_u64(s):016X}",
+                                  "to": f"0x{_to_u64(t):016X}", "field": field})
                     other = t if out else s
-                    if other not in seen and other != instance:
+                    if other not in seen and other != start_db:
                         seen.add(other)
                         nxt.add(other)
                 frontier = nxt
             return edges
 
-        result: dict = {"root": _label(instance)}
+        result: dict = {"root": _label(root_db)}
         if direction in ("outgoing", "both"):
-            result["depends_on"] = _bfs(instance, out=True)
+            result["depends_on"] = _bfs(root_db, out=True)
         if direction in ("incoming", "both"):
-            result["depended_by"] = _bfs(instance, out=False)
+            result["depended_by"] = _bfs(root_db, out=False)
         return result
     finally:
         conn.close()

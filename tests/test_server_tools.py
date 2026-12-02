@@ -66,6 +66,11 @@ def test_inspect_and_extract(tmp_path):
     assert any("Tuning" in t for t in types)
     assert "CASP" in types
 
+    filtered = server.inspect_package(str(pkg_path), resource_type="CASP", limit=1)
+    assert filtered["entry_count"] == 2
+    assert filtered["matched_count"] == 1
+    assert len(filtered["entries"]) == 1 and filtered["entries"][0]["type"] == "CASP"
+
     tgi = str(TGI(type=0xE882D22F, group=0x1C000000, instance=0x80000000000000AA))
     out = tmp_path / "tuning.xml"
     ext = server.extract_package_resource(str(pkg_path), tgi, str(out))
