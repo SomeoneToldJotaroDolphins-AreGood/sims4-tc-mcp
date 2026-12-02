@@ -265,4 +265,89 @@ def test_update_cli_flag_and_tui_menu(sandbox, monkeypatch, capsys):
     from rich.console import Console
     c = Console(record=True)
     setup._menu(c)
-    assert "Update server & TUI" in c.export_text()
+    menu_text = c.export_text()
+    assert "Update server & TUI" in menu_text
+    assert "Start Roleplay Daemon" in menu_text
+    assert "Build & deploy mod" in menu_text
+
+
+def test_roleplay_env_file_roundtrip_and_daemon_profile(tmp_path, monkeypatch):
+    from sims4_mcp.roleplay.config import load_env_file, save_env_var
+    from sims4_mcp.roleplay.daemon import RoleplayDaemon
+    from sims4_mcp.roleplay.llm_client import DryRunLLMClient
+
+    rp_home = tmp_path / "st_home"
+    rp_home.mkdir()
+    (rp_home / ".env").write_text(
+        '# comment\n\nOPENROUTER_API_KEY="sk-quoted"\nNANOGPT_API_KEY=\'ng-single\'\n',
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("NANOGPT_API_KEY", raising=False)
+
+    loaded = load_env_file(rp_home)
+    assert loaded == {"OPENROUTER_API_KEY": "sk-quoted", "NANOGPT_API_KEY": "ng-single"}
+    assert loaded["OPENROUTER_API_KEY"] == "sk-quoted"
+
+    env_path = save_env_var("OPENROUTER_API_KEY", "  sk-new-secret  ", rp_home)
+    assert env_path == rp_home / ".env"
+    assert stat.S_IMODE(env_path.stat().st_mode) == 0o600
+    assert "OPENROUTER_API_KEY=sk-new-secret" in env_path.read_text(encoding="utf-8")
+    assert "NANOGPT_API_KEY=ng-single" in env_path.read_text(encoding="utf-8")
+
+    # Daemon loads .env on init and respects profile="dry_run" before instantiating LLM client
+    monkeypatch.delenv("CUSTOM_TEST_KEY", raising=False)
+    save_env_var("CUSTOM_TEST_KEY", "abc123", rp_home)
+    monkeypatch.delenv("CUSTOM_TEST_KEY", raising=False)
+    daemon = RoleplayDaemon(home=rp_home, port=0, control_port=0, profile="dry_run")
+    assert daemon.config.active_profile == "dry_run"
+    assert isinstance(daemon.llm, DryRunLLMClient)
+    import os
+    assert os.environ["CUSTOM_TEST_KEY"] == "abc123"
+
+
+def test_deploy_roleplay_mod(sandbox):
+    missing = setup.deploy_roleplay_mod({"paths": {}})
+    assert missing["ok"] is False
+    assert "SIMS4_MODS_DIR" in missing["error"]
+
+    docs = _make_steam_prefix(sandbox)
+    mods_dir = docs / "Mods"
+    res = setup.deploy_roleplay_mod({"paths": {"SIMS4_MODS_DIR": str(mods_dir)}}, reply_ui_mode="modal")
+    assert res["ok"] is True
+    out = mods_dir / "Sims4ST"
+    assert (out / "Sims4ST_Bridge.ts4script").is_file()
+    assert (out / "Sims4ST_PieMenu.package").is_file()
+    assert json.loads((out / "sims4_st_bridge.json").read_text())["reply_ui_mode"] == "modal"
+
+
+def test_run_roleplay_daemon_tui_key_save_and_dry_fallback(tmp_path, monkeypatch):
+    from rich.console import Console
+    from sims4_mcp.roleplay import daemon as daemon_mod
+
+    rp_home = tmp_path / "st_tui"
+    invoked: list[list[str]] = []
+    monkeypatch.setattr(daemon_mod, "main", lambda argv=None: invoked.append(list(argv or [])) or 0)
+
+    # Case 1: missing OPENROUTER_API_KEY -> prompt saves to .env (0600) and starts profile
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    answers_1 = iter(["openrouter_balanced", "sk-test-key"])
+    monkeypatch.setattr("rich.prompt.Prompt.ask", lambda *a, **kw: next(answers_1))
+
+    rc1 = setup.run_roleplay_daemon_tui(Console(record=True), home=rp_home)
+    assert rc1 == 0
+    env_file = rp_home / ".env"
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert "OPENROUTER_API_KEY=sk-test-key" in env_file.read_text(encoding="utf-8")
+    assert invoked[-1] == ["--home", str(rp_home.resolve()), "--profile", "openrouter_balanced"]
+
+    # Case 2: blank key -> falls back cleanly to dry_run
+    rp_home_2 = tmp_path / "st_tui_2"
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    answers_2 = iter(["openrouter_balanced", ""])
+    monkeypatch.setattr("rich.prompt.Prompt.ask", lambda *a, **kw: next(answers_2))
+
+    rc2 = setup.run_roleplay_daemon_tui(Console(record=True), home=rp_home_2)
+    assert rc2 == 0
+    assert not (rp_home_2 / ".env").exists()
+    assert invoked[-1] == ["--home", str(rp_home_2.resolve()), "--profile", "dry_run", "--dry-run"]

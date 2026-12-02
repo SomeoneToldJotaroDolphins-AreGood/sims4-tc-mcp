@@ -177,6 +177,56 @@ def resolve_home(home: Path | str | None = None) -> Path:
     return DEFAULT_HOME
 
 
+def load_env_file(home: Path | str | None = None, *, override: bool = False) -> dict[str, str]:
+    """Load KEY=VALUE pairs from ``<home>/.env`` into ``os.environ``."""
+    env_path = resolve_home(home) / ".env"
+    parsed: dict[str, str] = {}
+    if not env_path.is_file():
+        return parsed
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if not key:
+            continue
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        parsed[key] = val
+        if override or not os.environ.get(key, "").strip():
+            os.environ[key] = val
+    return parsed
+
+
+def save_env_var(key: str, value: str, home: Path | str | None = None) -> Path:
+    """Persist ``key=value`` in ``<home>/.env`` with ``0o600`` permissions."""
+    root = resolve_home(home)
+    root.mkdir(parents=True, exist_ok=True)
+    env_path = root / ".env"
+    entries: dict[str, str] = {}
+    if env_path.is_file():
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if k:
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                    v = v[1:-1]
+                entries[k] = v
+    cleaned = value.strip()
+    entries[key.strip()] = cleaned
+    lines = [f"{k}={v}\n" for k, v in entries.items()]
+    env_path.write_text("".join(lines), encoding="utf-8")
+    os.chmod(env_path, 0o600)
+    os.environ[key.strip()] = cleaned
+    return env_path
+
+
 def load_config(home: Path | str | None = None) -> RoleplayConfig:
     root = resolve_home(home)
     cfg_path = root / "config.toml"

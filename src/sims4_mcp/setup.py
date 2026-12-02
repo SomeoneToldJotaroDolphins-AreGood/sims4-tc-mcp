@@ -622,6 +622,7 @@ def _menu(console) -> None:
         ("3", "Re-detect game folders", "7", "Stop background service"),
         ("4", "Change port", "8", "Extract tuning + TDESC  (ts4-extract)"),
         ("9", "Update server & TUI", "d", "Decompile game scripts  (ts4-extract)"),
+        ("r", "Start Roleplay Daemon", "b", "Build & deploy mod  (Mods/Sims4ST)"),
         ("q", "Quit", "", ""),
     ]
     table = Table.grid(padding=(0, 1))
@@ -701,6 +702,77 @@ def update_installation(restart_service: bool = True,
     }
 
 
+def _required_api_key_env(rp_cfg, profile_name: str) -> str | None:
+    """Return the first required provider API key env var for a routing profile."""
+    profile = rp_cfg.profiles.get(profile_name)
+    if profile is None:
+        return None
+    for tier_name in ("router", "cheap", "standard", "premium", "summarizer"):
+        tier = getattr(profile, tier_name, None)
+        if tier is None:
+            continue
+        provider = rp_cfg.providers.get(tier.provider)
+        if provider is not None and provider.api_key_env:
+            return provider.api_key_env
+    return None
+
+
+def deploy_roleplay_mod(config: dict, reply_ui_mode: str = "notification") -> dict:
+    """Build and deploy Sims 4-ST artifacts directly into ``SIMS4_MODS_DIR/Sims4ST``."""
+    mods_dir = (config.get("paths") or {}).get("SIMS4_MODS_DIR")
+    if not mods_dir:
+        return {"ok": False, "error": "SIMS4_MODS_DIR not detected (press 3 to re-detect)"}
+    from . import bridge_builder
+
+    return bridge_builder.build_all(
+        Path(mods_dir) / "Sims4ST",
+        reply_ui_mode=reply_ui_mode,
+    )
+
+
+def run_roleplay_daemon_tui(console, home: Path | str | None = None) -> int:
+    """Interactive prompt for profile + private .env API key, then start sims4-st-daemon."""
+    from rich.prompt import Prompt
+
+    from .roleplay.config import init_workspace, load_config, load_env_file, save_env_var
+    from .roleplay.daemon import main as daemon_main
+
+    rp_home = init_workspace(home)
+    load_env_file(rp_home)
+    rp_cfg = load_config(rp_home)
+
+    profile_names = list(rp_cfg.profiles.keys())
+    if "dry_run" not in profile_names:
+        profile_names.append("dry_run")
+    default_profile = rp_cfg.active_profile if rp_cfg.active_profile in profile_names else "dry_run"
+
+    console.print(f"[dim]Roleplay config:[/dim] {rp_home / 'config.toml'}")
+    chosen = Prompt.ask("Profile", choices=profile_names, default=default_profile)
+
+    key_env = _required_api_key_env(rp_cfg, chosen)
+    if key_env and not os.environ.get(key_env, "").strip():
+        entered = Prompt.ask(
+            f"{key_env} (saved to {rp_home / '.env'}; leave blank for dry_run)",
+            password=True,
+            default="",
+        )
+        if entered and entered.strip():
+            save_env_var(key_env, entered.strip(), rp_home)
+            console.print(f"[green]Saved {key_env} to {rp_home / '.env'} (0600)[/green]")
+        else:
+            chosen = "dry_run"
+            console.print("[yellow]No API key entered; starting in dry_run mode.[/yellow]")
+
+    console.print(f"[dim]Starting Sims 4-ST daemon (profile={chosen}) — press Ctrl+C to stop.[/dim]")
+    argv = ["--home", str(rp_home), "--profile", chosen]
+    if chosen == "dry_run":
+        argv.append("--dry-run")
+    try:
+        return daemon_main(argv)
+    except KeyboardInterrupt:
+        return 0
+
+
 def tui(host: str = "0.0.0.0",
         overrides: dict[str, str | None] | None = None) -> int:
     """Interactive menu for non-technical users."""
@@ -709,7 +781,7 @@ def tui(host: str = "0.0.0.0",
 
     console = Console()
     config = _load_or_build(host, overrides)
-    choices = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "d", "q"]
+    choices = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "d", "r", "b", "q"]
 
     while True:
         if console.is_terminal:
@@ -786,6 +858,19 @@ def tui(host: str = "0.0.0.0",
             else:
                 console.print("[yellow]decompiler did not finish cleanly "
                               f"(exit {code}).[/yellow]")
+        elif choice == "r":
+            run_roleplay_daemon_tui(console)
+        elif choice == "b":
+            ui_mode = Prompt.ask("UI mode", choices=["notification", "modal"], default="notification")
+            res = deploy_roleplay_mod(config, reply_ui_mode=ui_mode)
+            if res.get("ok"):
+                out_dir = res.get("output_dir", "")
+                console.print(f"[green]Deployed Sims 4-ST mod files to:[/green] {out_dir}")
+                console.print("  - Sims4ST_Bridge.ts4script")
+                console.print("  - Sims4ST_PieMenu.package")
+                console.print("  - sims4_st_bridge.json")
+            else:
+                console.print(f"[red]Deploy failed:[/red] {res.get('error', 'unknown error')}")
         elif choice == "9":
             console.print("[cyan]Updating server & TUI…[/cyan]")
             summary = update_installation(restart_service=True, update_extractor=True)
@@ -867,6 +952,10 @@ def _parser() -> argparse.ArgumentParser:
                         help="show detection + running state, then exit")
     parser.add_argument("--update", action="store_true",
                         help="git pull, uv sync, and restart background service")
+    parser.add_argument("--roleplay", action="store_true",
+                        help="prompt for API key if needed and start sims4-st-daemon")
+    parser.add_argument("--deploy-mod", action="store_true",
+                        help="build and deploy Sims 4-ST bridge files into Mods/Sims4ST")
     parser.add_argument("--print-client-config", action="store_true",
                         help="print the OpenCode entry and exit")
     parser.add_argument("--port", type=int, default=None)
@@ -900,6 +989,14 @@ def main(argv: list[str] | None = None) -> int:
             if step.get("output"):
                 print(f"     {step['output']}", flush=True)
         return 0 if summary["ok"] else 1
+    if args.deploy_mod:
+        config = _load_or_build(args.host, overrides)
+        res = deploy_roleplay_mod(config)
+        print(json.dumps(res, indent=2), flush=True)
+        return 0 if res.get("ok") else 1
+    if args.roleplay:
+        from rich.console import Console
+        return run_roleplay_daemon_tui(Console())
     if args.decompile:
         code = decompile_game_scripts()
         config = _load_or_build(args.host, overrides)

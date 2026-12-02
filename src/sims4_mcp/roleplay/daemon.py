@@ -14,7 +14,7 @@ from ..live_bridge.session_client import (
 )
 from ..tuning import catalog
 from .cards import build_cas_blueprint, find_character_card, list_characters, list_personas
-from .config import RoleplayConfig, init_workspace, load_config, resolve_home
+from .config import RoleplayConfig, init_workspace, load_config, load_env_file, resolve_home
 from .harness import RoleplayHarness
 from .llm_client import DryRunLLMClient, LLMClient
 from .memory import SessionStore
@@ -33,10 +33,14 @@ class RoleplayDaemon:
         host: str | None = None,
         port: int | None = None,
         control_port: int | None = None,
+        profile: str | None = None,
         dry_run: bool = False,
     ) -> None:
         self.home = init_workspace(home)
+        load_env_file(self.home)
         self.config = config or load_config(self.home)
+        if profile and profile in self.config.profiles:
+            self.config.active_profile = profile
         if dry_run:
             self.config.active_profile = "dry_run"
         self.llm: LLMClient | None = DryRunLLMClient() if (dry_run or llm is None and self.config.active_profile == "dry_run") else llm
@@ -149,10 +153,9 @@ async def _serve(args: argparse.Namespace) -> None:
         host=args.host,
         port=args.port,
         control_port=args.control_port,
+        profile=args.profile,
         dry_run=args.dry_run,
     )
-    if args.profile and args.profile in daemon.config.profiles:
-        daemon.config.active_profile = args.profile
     await daemon.start()
     print(
         json.dumps({
