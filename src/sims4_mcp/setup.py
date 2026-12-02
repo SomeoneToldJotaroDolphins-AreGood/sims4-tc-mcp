@@ -675,6 +675,17 @@ def update_installation(restart_service: bool = True,
                                           [git, "-C", str(ext_dir), "pull", "--ff-only"]))
             steps.append(_run_update_step("uv sync (ts4-extract)",
                                           [uv, "sync", "--directory", str(ext_dir)]))
+            cargo_manifest = ext_dir / "rust" / "ts4-decompile" / "Cargo.toml"
+            cargo_bin = shutil.which("cargo") or (
+                str(Path.home() / ".cargo" / "bin" / "cargo")
+                if (Path.home() / ".cargo" / "bin" / "cargo").is_file()
+                else None
+            )
+            if cargo_manifest.is_file() and cargo_bin:
+                steps.append(_run_update_step(
+                    "cargo build (ts4-decompile)",
+                    [cargo_bin, "build", "--release", "--manifest-path", str(cargo_manifest)],
+                ))
 
     restarted = False
     if restart_service and shutil.which("systemctl") and (_service_active() or SERVICE_FILE.is_file()):

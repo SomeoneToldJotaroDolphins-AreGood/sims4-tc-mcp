@@ -344,7 +344,7 @@ def read_game_python_source(
 def decompile_game_scripts(
     game_dir: Optional[str] = None,
     output_dir: Optional[str] = None,
-    backend: Literal["auto", "builtin", "pycdc", "uncompyle6"] = "auto",
+    backend: Literal["auto", "rust", "builtin", "pycdc", "uncompyle6"] = "auto",
     jobs: int = 4,
     force: bool = False,
     auto_index: bool = True,
