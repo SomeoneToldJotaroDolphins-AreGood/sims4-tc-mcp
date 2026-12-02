@@ -44,17 +44,17 @@ def _interaction_xml(
     name: str,
     py_class: str,
     display_key: int,
-    category_id: int,
+    category_id: int | None = None,
 ) -> bytes:
+    cat_line = f'  <T n="category">{category_id}</T>\n' if category_id is not None else ""
     xml = (
         '<?xml version="1.0" encoding="utf-8"?>\n'
         f'<I c="{py_class}" i="interaction" m="sims4_st.ui.pie_menu" '
         f'n="{name}" s="{instance_id}">\n'
         f'  <T n="display_name">0x{display_key:08X}</T>\n'
-        f'  <T n="category">{category_id}</T>\n'
+        f"{cat_line}"
         '  <T n="target_type">TARGET</T>\n'
         '  <T n="pie_menu_priority">5</T>\n'
-        '  <T n="allow_autonomous">False</T>\n'
         '  <T n="allow_user_directed">True</T>\n'
         '  <T n="allow_from_world">True</T>\n'
         '</I>\n'
@@ -65,13 +65,11 @@ def _interaction_xml(
 def build_pie_menu_package(output_path: Path | str) -> dict:
     """Build ``Sims4ST_PieMenu.package`` using the retail DBPF v7.3 & STBL v5 codecs."""
     strings = {
-        _stbl_key("sims4st:cat.roleplay"): "Roleplay",
-        _stbl_key("sims4st:cat.settings"): "Roleplay Settings",
-        _stbl_key("sims4st:act.converse"): "Converse...",
-        _stbl_key("sims4st:act.assign_card"): "Assign Character Card...",
-        _stbl_key("sims4st:act.view_memory"): "View Memory Summary",
-        _stbl_key("sims4st:act.end_scene"): "End Scene",
-        _stbl_key("sims4st:act.settings"): "Open Settings...",
+        _stbl_key("sims4st:act.converse"): "Roleplay: Converse...",
+        _stbl_key("sims4st:act.assign_card"): "Roleplay: Assign Card...",
+        _stbl_key("sims4st:act.view_memory"): "Roleplay: View Memory",
+        _stbl_key("sims4st:act.end_scene"): "Roleplay: End Scene",
+        _stbl_key("sims4st:act.settings"): "Roleplay: Settings...",
     }
 
     resources: list[RetailResource] = [
@@ -81,37 +79,19 @@ def build_pie_menu_package(output_path: Path | str) -> dict:
             instance=(0x00 << 56) | fnv32("sims4st_en_us", high_bit=False),
             data=build_retail_stbl_v5(strings),
         ),
-        RetailResource(
-            type=TYPE_PIE_MENU_CATEGORY,
-            group=0x00000000,
-            instance=CAT_ROLEPLAY_ID,
-            data=_pie_menu_category_xml(
-                CAT_ROLEPLAY_ID, "sims4st_PieMenuCategory_Roleplay",
-                _stbl_key("sims4st:cat.roleplay"), priority=80,
-            ),
-        ),
-        RetailResource(
-            type=TYPE_PIE_MENU_CATEGORY,
-            group=0x00000000,
-            instance=CAT_SETTINGS_ID,
-            data=_pie_menu_category_xml(
-                CAT_SETTINGS_ID, "sims4st_PieMenuCategory_RoleplaySettings",
-                _stbl_key("sims4st:cat.settings"), priority=75,
-            ),
-        ),
     ]
 
     interactions = [
         (pie_menu.TUNING_ID_CONVERSE, "sims4st_SI_Converse", "RoleplayConverseInteraction",
-         _stbl_key("sims4st:act.converse"), CAT_ROLEPLAY_ID),
+         _stbl_key("sims4st:act.converse"), None),
         (pie_menu.TUNING_ID_ASSIGN_CARD, "sims4st_SI_AssignCard", "RoleplayAssignCardInteraction",
-         _stbl_key("sims4st:act.assign_card"), CAT_ROLEPLAY_ID),
+         _stbl_key("sims4st:act.assign_card"), None),
         (pie_menu.TUNING_ID_VIEW_MEMORY, "sims4st_SI_ViewMemory", "RoleplayMemoryInteraction",
-         _stbl_key("sims4st:act.view_memory"), CAT_ROLEPLAY_ID),
+         _stbl_key("sims4st:act.view_memory"), None),
         (pie_menu.TUNING_ID_END_SCENE, "sims4st_SI_EndScene", "RoleplayEndSceneInteraction",
-         _stbl_key("sims4st:act.end_scene"), CAT_ROLEPLAY_ID),
+         _stbl_key("sims4st:act.end_scene"), None),
         (pie_menu.TUNING_ID_SETTINGS, "sims4st_SI_Settings", "RoleplaySettingsInteraction",
-         _stbl_key("sims4st:act.settings"), CAT_SETTINGS_ID),
+         _stbl_key("sims4st:act.settings"), None),
     ]
 
     for iid, name, cls_name, dkey, cat_id in interactions:

@@ -55,17 +55,21 @@ class ExceptionReport:
                         "function": f.function} for f in self.frames],
             "tuning_refs": self.tuning_refs,
             "suspects": self.suspects,
+            "raw_excerpt": self.raw.strip()[:4000],
         }
 
 
 def _find_latest(user_dir: Path | None) -> Path | None:
-    if user_dir is None:
+    if user_dir is None or not user_dir.is_dir():
         return None
     best: Path | None = None
     best_mtime = -1.0
-    for name in EXCEPTION_FILES:
-        candidate = user_dir / name
-        if candidate.is_file():
+    seen: set[Path] = set()
+    for pattern in ("lastException*.txt", "lastUIException*.txt", "lastCrash*.txt"):
+        for candidate in user_dir.glob(pattern):
+            if candidate in seen or not candidate.is_file():
+                continue
+            seen.add(candidate)
             mtime = candidate.stat().st_mtime
             if mtime > best_mtime:
                 best, best_mtime = candidate, mtime
@@ -77,7 +81,7 @@ def parse_exception_text(text: str, source_file: str = "") -> ExceptionReport:
     # unescape XML entities, then strip tags keeping their text content
     cleaned = html.unescape(text)
     cleaned = cleaned.replace("&#10;", "\n").replace("&quot;", '"')
-    cleaned = _TAG_RE.sub("", cleaned)
+    cleaned = _TAG_RE.sub("\n", cleaned)
     cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
 
     frames = [TraceFrame(file=m["file"], line=int(m["line"]),
@@ -87,13 +91,20 @@ def parse_exception_text(text: str, source_file: str = "") -> ExceptionReport:
     exc_type = None
     message = None
     # last line like: "AttributeError: 'NoneType' object has no attribute"
-    for line in reversed(cleaned.splitlines()):
-        line = line.strip()
+    # or Scaleform AS3: "TypeError: Error #1009: Cannot access a property..."
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    for line in reversed(lines):
         m = re.match(r"^([A-Za-z_][\w.]*?(?:Error|Exception|Warning))"
                      r":\s*(.*)$", line)
         if m:
             exc_type, message = m.group(1), m.group(2)
             break
+    if exc_type is None:
+        for line in reversed(lines):
+            m = re.match(r"^(TypeError|ReferenceError|RangeError|Error(?:\s*#\d+)?):\s*(.*)$", line)
+            if m:
+                exc_type, message = m.group(1), m.group(2)
+                break
 
     tuning_refs = [m.group("tuning") for m in _TUNING_RE.finditer(cleaned)]
     report = ExceptionReport(

@@ -689,6 +689,7 @@ def inspect_retail_package(
     package_path: str,
     limit: int = 100,
     type_filter: Optional[str] = None,
+    group_filter: Optional[str] = None,
 ) -> dict:
     """Inspect a retail Sims 4 DBPF 2.1 (v7.3 / RefPack / STBL v5) .package file."""
     p = Path(package_path)
@@ -698,10 +699,15 @@ def inspect_retail_package(
     tf = int(type_filter, 16) if type_filter and type_filter.lower().startswith("0x") else (
         int(type_filter) if type_filter else None
     )
+    gf = int(group_filter, 16) if group_filter and group_filter.lower().startswith("0x") else (
+        int(group_filter) if group_filter else None
+    )
     items: list[dict] = []
     with p.open("rb") as fh:
         for e in entries:
             if tf is not None and e.tgi.type != tf:
+                continue
+            if gf is not None and e.tgi.group != gf:
                 continue
             row: dict = {
                 "tgi": str(e.tgi),

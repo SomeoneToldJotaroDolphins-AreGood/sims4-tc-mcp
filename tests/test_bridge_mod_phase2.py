@@ -97,11 +97,10 @@ def test_retail_dbpf_and_stbl_roundtrip_and_build_all(tmp_path):
         assert "mod_version.py" in names
 
     pie_resources = read_retail_package(pie_pkg)
-    assert len(pie_resources) == 8  # 1 STBL + 2 PieMenuCategory + 5 ImmediateSuperInteraction
+    assert len(pie_resources) == 6  # 1 STBL + 5 ImmediateSuperInteraction (no SimData-less PieMenuCategory)
     stbl_res = [r for r in pie_resources if r.type == TYPE_STBL][0]
     parsed_strings = parse_retail_stbl_v5(stbl_res.data)
-    assert "Roleplay" in parsed_strings.values()
-    assert "Converse..." in parsed_strings.values()
+    assert "Roleplay: Converse..." in parsed_strings.values()
     assert json.loads(cfg_json.read_text())["reply_ui_mode"] == "modal"
 
 
@@ -220,9 +219,28 @@ def test_phase2_mcp_tools(tmp_path, monkeypatch):
     # Filtered inspect_retail_package (type_filter + limit) & inspect_package filter
     pkg_all = server.build_sims4_st_artifacts(output_dir=str(tmp_path / "dist_inspect"))["package"]["package_path"]
     insp_filtered = server.inspect_retail_package(pkg_all, type_filter=f"0x{TYPE_STBL:08X}", limit=1)
-    assert insp_filtered["total_entries"] == 8
+    assert insp_filtered["total_entries"] == 6
     assert insp_filtered["returned"] == 1
     assert insp_filtered["entries"][0]["type"] == "STBL"
+    insp_grp = server.inspect_retail_package(pkg_all, group_filter="0x80000000", limit=10)
+    assert insp_grp["returned"] == 1
+
+
+def test_analyze_last_ui_exception_returns_raw_excerpt(tmp_path):
+    from sims4_mcp.live_bridge.diagnostics import analyze_last_exception
+
+    (tmp_path / "lastUIException.txt").write_text(
+        "<report><version>2</version><type>ui</type><desyncdata>"
+        "TypeError: Error #1009: Cannot access a property or method of a null object reference.\n"
+        "\tat widgets.Gameplay.PieMenu::PieMenuMain/Populate()\n"
+        "</desyncdata></report>",
+        encoding="utf-8",
+    )
+    res = analyze_last_exception(str(tmp_path))
+    assert res["found"] is True
+    assert res["exception_type"] == "TypeError"
+    assert "Error #1009" in res["message"]
+    assert "PieMenuMain/Populate" in res["raw_excerpt"]
 
 
 def test_list_installed_mods_handles_symlinked_mods_dir(tmp_path, monkeypatch):
@@ -661,3 +679,4 @@ def test_ts4_api_contracts_mocked(tmp_path, monkeypatch):
     assert '<T n="target_type">TARGET</T>' in inter_xml
     assert '<T n="pie_menu_priority">5</T>' in inter_xml
     assert '<T n="allow_from_world">True</T>' in inter_xml
+    assert '<T n="category">' not in inter_xml
