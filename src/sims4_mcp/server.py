@@ -21,6 +21,7 @@ import base64
 import hashlib
 import hmac
 import json
+import subprocess
 import threading
 import time
 import uuid
@@ -30,7 +31,7 @@ from typing import Literal, Optional
 from mcp.server.mcpserver import MCPServer
 from pydantic import BaseModel, Field
 
-from . import config
+from . import config, setup as _setup_mod
 from .bridge_builder import build_all as _build_st_artifacts
 from .catalog.patcher import batch_create_catalog_overrides as _batch_overrides
 from .catalog.patcher import inspect_catalog_resource
@@ -327,6 +328,73 @@ def search_game_python_api(query: str, limit: int = 25) -> dict:
     res["status"] = ("ok" if config.decompiled_scripts_dir()
                      else "unconfigured")
     return res
+
+
+@mcp.tool()
+def read_game_python_source(
+    module_or_path: str,
+    symbol: Optional[str] = None,
+    max_lines: int = 200,
+) -> dict:
+    """Read decompiled Sims 4 Python source for a module (e.g. ui.ui_dialog_notification) or symbol."""
+    return astindex.read_source(module_or_path, symbol=symbol, max_lines=max_lines)
+
+
+@mcp.tool()
+def decompile_game_scripts(
+    game_dir: Optional[str] = None,
+    output_dir: Optional[str] = None,
+    backend: Literal["auto", "builtin", "pycdc", "uncompyle6"] = "auto",
+    jobs: int = 4,
+    force: bool = False,
+    auto_index: bool = True,
+    background: bool = True,
+) -> dict:
+    """Decompile Sims 4 Python 3.7 archives (base/core/simulation/generated.zip) and index APIs."""
+    cmd_base = _setup_mod.extractor_command()
+    if cmd_base is None:
+        return {
+            "ok": False,
+            "error": "ts4-extract not found",
+            "hint": "Install ts4-extract or set TS4_EXTRACT_DIR",
+        }
+
+    dest = Path(output_dir).expanduser().resolve() if output_dir else (
+        Path.home() / "sims4" / "decompiled"
+    )
+    cmd = list(cmd_base) + [
+        "--only", "scripts",
+        "--decompiled-dir", str(dest),
+        "--decompile-backend", backend,
+        "--jobs", str(max(1, jobs)),
+        "--json",
+    ]
+    if game_dir:
+        cmd += ["--game-dir", game_dir]
+    if force:
+        cmd.append("--force")
+
+    def _work() -> dict:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode not in (0, 1):
+            return {
+                "ok": False,
+                "returncode": proc.returncode,
+                "stderr": proc.stderr[-500:],
+            }
+        try:
+            res = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            res = {"ok": True, "raw": proc.stdout[-500:]}
+        if auto_index and dest.is_dir():
+            import os
+            os.environ["SIMS4_DECOMPILED_SCRIPTS_DIR"] = str(dest)
+            res["python_api_index"] = astindex.build_index(force=force)
+        return res
+
+    if background:
+        return _start_index_job("decompile_game_scripts", _work)
+    return _work()
 
 
 # ---------------------------------------------------------------------------

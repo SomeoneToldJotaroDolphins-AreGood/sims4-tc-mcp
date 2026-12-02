@@ -185,6 +185,20 @@ def extract_game_data() -> int:
     return subprocess.run(command, check=False).returncode
 
 
+def decompile_game_scripts(jobs: int = 4) -> int:
+    """Run ts4-extract --only scripts to decompile base/core/simulation/generated.zip."""
+    command = extractor_command()
+    if command is None:
+        print("ts4-extract was not found.\n"
+              "Install it from "
+              "https://github.com/SomeoneToldJotaroDolphins-AreGood/"
+              "ts4-extract (or set TS4_EXTRACT_DIR to its checkout).")
+        return 1
+    full_cmd = list(command) + ["--only", "scripts", "--jobs", str(max(1, jobs))]
+    print(f"running: {' '.join(full_cmd)}", flush=True)
+    return subprocess.run(full_cmd, check=False).returncode
+
+
 def detect_paths() -> dict[str, str | None]:
     user = detect_user_dir()
     return {
@@ -607,7 +621,8 @@ def _menu(console) -> None:
         ("2", "Install background service", "6", "Add desktop icon"),
         ("3", "Re-detect game folders", "7", "Stop background service"),
         ("4", "Change port", "8", "Extract tuning + TDESC  (ts4-extract)"),
-        ("9", "Update server & TUI", "q", "Quit"),
+        ("9", "Update server & TUI", "d", "Decompile game scripts  (ts4-extract)"),
+        ("q", "Quit", "", ""),
     ]
     table = Table.grid(padding=(0, 1))
     table.add_column(justify="right", style="bold cyan", width=1)
@@ -683,7 +698,7 @@ def tui(host: str = "0.0.0.0",
 
     console = Console()
     config = _load_or_build(host, overrides)
-    choices = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "q"]
+    choices = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "d", "q"]
 
     while True:
         if console.is_terminal:
@@ -747,6 +762,18 @@ def tui(host: str = "0.0.0.0",
                               "in your MCP client to search them.[/dim]")
             else:
                 console.print("[yellow]extractor did not finish cleanly "
+                              f"(exit {code}).[/yellow]")
+        elif choice == "d":
+            code = decompile_game_scripts()
+            if code == 0:
+                config["paths"] = detect_paths()
+                write_config(config)
+                write_env_file(config)
+                console.print("[green]scripts decompiled; paths refreshed.[/green]")
+                console.print("[dim]Run rebuild_indexes(python_api=true, background=true) "
+                              "in your MCP client to index them.[/dim]")
+            else:
+                console.print("[yellow]decompiler did not finish cleanly "
                               f"(exit {code}).[/yellow]")
         elif choice == "9":
             console.print("[cyan]Updating server & TUI…[/cyan]")
@@ -822,6 +849,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--extract", action="store_true",
                         help="run ts4-extract to rebuild the tuning + TDESC "
                              "corpora before starting")
+    parser.add_argument("--decompile", action="store_true",
+                        help="run ts4-extract --only scripts to decompile "
+                             "game Python archives")
     parser.add_argument("--status", action="store_true",
                         help="show detection + running state, then exit")
     parser.add_argument("--update", action="store_true",
@@ -859,6 +889,13 @@ def main(argv: list[str] | None = None) -> int:
             if step.get("output"):
                 print(f"     {step['output']}", flush=True)
         return 0 if summary["ok"] else 1
+    if args.decompile:
+        code = decompile_game_scripts()
+        config = _load_or_build(args.host, overrides)
+        config["paths"] = detect_paths()
+        write_config(config)
+        write_env_file(config)
+        return code
     if args.extract:
         code = extract_game_data()
         if code != 0:

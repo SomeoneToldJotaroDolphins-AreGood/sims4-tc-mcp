@@ -21,6 +21,9 @@ def _db_path() -> Path:
 
 def _connect() -> sqlite3.Connection:
     conn = sqlite3.connect(_db_path())
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA temp_store=MEMORY")
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS classes (
             id INTEGER PRIMARY KEY,
@@ -47,13 +50,21 @@ def _sig(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
     return f"{fn.name}({args})"
 
 
-def index_file(conn: sqlite3.Connection, path: Path) -> int:
+def index_file(conn: sqlite3.Connection, path: Path,
+               root: Path | None = None) -> int:
     try:
         src = path.read_text(encoding="utf-8", errors="replace")
         tree = ast.parse(src)
     except (SyntaxError, OSError, UnicodeDecodeError):
         return 0
-    module = ".".join(path.with_suffix("").parts[-2:])
+    if root is not None:
+        try:
+            rel = path.relative_to(root).with_suffix("")
+            module = ".".join(rel.parts)
+        except ValueError:
+            module = ".".join(path.with_suffix("").parts[-2:])
+    else:
+        module = ".".join(path.with_suffix("").parts[-2:])
     count = 0
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef):
@@ -136,7 +147,7 @@ def build_index(force: bool = False) -> dict:
                                (str(path),)).fetchone()
             if row and abs(row[0] - mtime) < 1e-6:
                 continue
-            index_file(conn, path)
+            index_file(conn, path, root=Path(root))
             conn.execute(
                 "INSERT OR REPLACE INTO manifest(path, mtime) VALUES (?,?)",
                 (str(path), mtime))
@@ -202,3 +213,75 @@ def class_mro(class_name: str) -> dict:
         return {"class": class_name, "mro": chain, "methods": methods}
     finally:
         conn.close()
+
+
+def read_source(module_or_path: str, symbol: str | None = None,
+                max_lines: int = 200) -> dict:
+    """Read decompiled Python source for a module name or relative path."""
+    root = config.decompiled_scripts_dir()
+    if not root or not root.is_dir():
+        return {"found": False, "status": "unconfigured",
+                "hint": "Set SIMS4_DECOMPILED_SCRIPTS_DIR or run decompile_game_scripts"}
+
+    root_res = root.resolve()
+    raw = module_or_path.strip().replace("\\", "/")
+    candidates: list[Path] = []
+    if raw.endswith(".py"):
+        candidates.append((root_res / raw.lstrip("/")).resolve())
+    else:
+        rel_parts = [p for p in raw.split(".") if p and p != ".."]
+        if rel_parts:
+            candidates.append((root_res / Path(*rel_parts).with_suffix(".py")).resolve())
+            candidates.append((root_res / Path(*rel_parts) / "__init__.py").resolve())
+            # Also search under top-level archive subdirs (base/, core/, simulation/, generated/)
+            for sub in ("simulation", "core", "base", "generated"):
+                candidates.append((root_res / sub / Path(*rel_parts).with_suffix(".py")).resolve())
+
+    target: Path | None = None
+    for cand in candidates:
+        if cand.is_relative_to(root_res) and cand.is_file():
+            target = cand
+            break
+
+    if target is None:
+        # Fallback: check indexed classes/methods path
+        if _db_path().exists():
+            conn = _connect()
+            try:
+                row = conn.execute(
+                    "SELECT path FROM classes WHERE module LIKE ? OR name = ? COLLATE NOCASE LIMIT 1",
+                    (f"%{raw}%", raw),
+                ).fetchone()
+                if row:
+                    cand = Path(row[0]).resolve()
+                    if cand.is_relative_to(root_res) and cand.is_file():
+                        target = cand
+            finally:
+                conn.close()
+
+    if target is None:
+        return {"found": False, "query": module_or_path}
+
+    text = target.read_text(encoding="utf-8", errors="replace")
+    lines = text.splitlines()
+    if symbol:
+        try:
+            tree = ast.parse(text)
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == symbol:
+                    start = max(1, node.lineno)
+                    end = getattr(node, "end_lineno", start + max_lines)
+                    lines = lines[start - 1:min(end, start - 1 + max_lines)]
+                    break
+        except SyntaxError:
+            lines = lines[:max_lines]
+    else:
+        lines = lines[:max_lines]
+
+    return {
+        "found": True,
+        "path": target.relative_to(root_res).as_posix(),
+        "module": ".".join(target.relative_to(root_res).with_suffix("").parts),
+        "lines": len(lines),
+        "source": "\n".join(lines),
+    }
