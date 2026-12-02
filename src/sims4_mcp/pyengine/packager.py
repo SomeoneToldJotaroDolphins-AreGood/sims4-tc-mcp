@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .gatekeeper import check_source
+from .pyc import build_py37_import_stub_pyc
 
 SCRIPT_VERSION = 57
 
@@ -94,7 +95,8 @@ def _mod_version_source(module_name: str) -> str:
 
 def build_ts4script(source_dir: str, output_path: str,
                     module_name: str = "mod",
-                    strict: bool = True) -> PackageResult:
+                    strict: bool = True,
+                    emit_py37_loader: bool = False) -> PackageResult:
     """Validate and bundle a ``.ts4script`` archive.
 
     ``strict=True`` (default) refuses to write the archive when any file
@@ -122,6 +124,10 @@ def build_ts4script(source_dir: str, output_path: str,
             written += 1
         zf.writestr("mod_version.py", _mod_version_source(module_name))
         written += 1
+        if emit_py37_loader:
+            loader_name = f"{module_name}_loader.pyc"
+            zf.writestr(loader_name, build_py37_import_stub_pyc(module_name))
+            written += 1
 
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)

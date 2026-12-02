@@ -95,11 +95,15 @@ def test_retail_dbpf_and_stbl_roundtrip_and_build_all(tmp_path):
     with zipfile.ZipFile(script_zip) as zf:
         names = set(zf.namelist())
         assert "sims4_st/__init__.py" in names
-        assert "sims4_st_loader.py" in names
+        assert "sims4_st_loader.pyc" in names
+        assert "sims4_st_loader.py" not in names
         assert "sims4_st/ipc.py" in names
         assert "sims4_st/commands.py" in names
         assert "sims4_st/ui/pie_menu.py" not in names
         assert "mod_version.py" in names
+
+        from sims4_mcp.pyengine.pyc import MAGIC_3394, parse_pyc_header
+        assert parse_pyc_header(zf.read("sims4_st_loader.pyc"))["magic"] == MAGIC_3394
 
     assert json.loads(cfg_json.read_text())["reply_ui_mode"] == "modal"
 
@@ -206,6 +210,12 @@ def test_phase2_mcp_tools(tmp_path, monkeypatch):
     built = server.build_sims4_st_artifacts(output_dir=str(tmp_path / "dist"))
     assert built["ok"] is True
     assert (tmp_path / "dist" / "Sims4ST_Bridge.ts4script").is_file()
+
+    diag = server.diagnose_bridge()
+    assert diag["ok"] is True
+    assert diag["mods_dir"] == str(mods_dir)
+    assert "sims4st_files" in diag
+    assert "daemon_status" in diag
 
     # Background index job test
     job = server.rebuild_indexes(tuning=False, python_api=False, tdesc=True, background=True)

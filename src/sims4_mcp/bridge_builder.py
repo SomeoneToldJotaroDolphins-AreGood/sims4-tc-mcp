@@ -35,6 +35,7 @@ def build_all(
         str(ts4script_path),
         module_name="sims4_st",
         strict=True,
+        emit_py37_loader=True,
     )
     if not script_res.compatible:
         return {

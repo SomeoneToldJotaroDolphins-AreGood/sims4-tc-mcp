@@ -131,3 +131,31 @@ def test_packager_missing_source_dir(tmp_path):
     with pytest.raises(FileNotFoundError):
         packager.build_ts4script(str(tmp_path / "nope"),
                                 str(tmp_path / "o.ts4script"))
+
+
+def test_build_py37_import_stub_pyc_structure(tmp_path):
+    import struct
+    from sims4_mcp.pyengine.pyc import build_py37_import_stub_pyc
+
+    blob = build_py37_import_stub_pyc("sims4_st")
+    hdr = parse_pyc_header(blob)
+    assert hdr["magic"] == MAGIC_3394
+    assert hdr["flags"] == 0
+
+    body = blob[16:]
+    assert body[0:1] == b"c"
+    argcount, kwonly, nlocals, stacksize, flags = struct.unpack("<5I", body[1:21])
+    assert (argcount, kwonly, nlocals, stacksize, flags) == (0, 0, 0, 2, 0x40)
+    assert bytes([100, 0, 100, 1, 108, 0, 90, 0, 100, 1, 83, 0]) in body
+    assert b"sims4_st" in body
+
+    src = tmp_path / "src"
+    (src / "sims4_st").mkdir(parents=True)
+    (src / "sims4_st" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+    out = tmp_path / "out_loader.ts4script"
+    res = packager.build_ts4script(str(src), str(out), module_name="sims4_st", emit_py37_loader=True)
+    assert res.compatible
+    with zipfile.ZipFile(out) as zf:
+        names = set(zf.namelist())
+        assert "sims4_st_loader.pyc" in names
+        assert parse_pyc_header(zf.read("sims4_st_loader.pyc"))["magic"] == MAGIC_3394

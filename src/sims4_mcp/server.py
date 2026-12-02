@@ -856,6 +856,79 @@ def invoke_mod_adapter(
     )
 
 
+@mcp.tool()
+def diagnose_bridge() -> dict:
+    """Inspect Mods/Sims4ST files, bridge log, Options.ini ScriptMods flag, and live daemon status."""
+    import zipfile
+    from .live_bridge.session_client import (
+        DEFAULT_BRIDGE_HOST,
+        DEFAULT_CONTROL_PORT,
+        send_control_request,
+    )
+
+    user_dir = config.sims4_user_dir()
+    mods = config.mods_dir()
+    sims4st_dir = (mods / "Sims4ST") if mods is not None else None
+
+    files: list[dict] = []
+    ts4script_entries: list[str] = []
+    bridge_cfg: dict | None = None
+    log_tail: list[str] | None = None
+
+    if sims4st_dir is not None and sims4st_dir.is_dir():
+        for entry in sorted(sims4st_dir.iterdir(), key=lambda p: p.name.lower()):
+            if entry.is_file():
+                files.append({"name": entry.name, "size": entry.stat().st_size})
+        script_path = sims4st_dir / "Sims4ST_Bridge.ts4script"
+        if script_path.is_file():
+            try:
+                with zipfile.ZipFile(script_path) as zf:
+                    ts4script_entries = sorted(zf.namelist())
+            except Exception as exc:  # noqa: BLE001
+                ts4script_entries = [f"<zip error: {exc}>"]
+        cfg_path = sims4st_dir / "sims4_st_bridge.json"
+        if cfg_path.is_file():
+            try:
+                bridge_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                bridge_cfg = None
+        log_path = sims4st_dir / "sims4_st_bridge.log"
+        if log_path.is_file():
+            lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            log_tail = lines[-50:]
+
+    options_info: dict[str, str] = {}
+    if user_dir is not None:
+        opt_path = user_dir / "Options.ini"
+        if opt_path.is_file():
+            for line in opt_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                low = line.strip().lower()
+                if low.startswith(("scriptmodsenabled", "modsdisabled")):
+                    k, _, v = line.partition("=")
+                    options_info[k.strip().lower()] = v.strip()
+
+    daemon_status = send_control_request(
+        "daemon.status",
+        {},
+        host=DEFAULT_BRIDGE_HOST,
+        port=DEFAULT_CONTROL_PORT,
+        timeout=2.0,
+    )
+
+    return {
+        "ok": True,
+        "user_dir": str(user_dir) if user_dir is not None else None,
+        "mods_dir": str(mods) if mods is not None else None,
+        "sims4st_dir": str(sims4st_dir) if sims4st_dir is not None else None,
+        "sims4st_files": files,
+        "ts4script_entries": ts4script_entries,
+        "bridge_config": bridge_cfg,
+        "bridge_log_tail": log_tail,
+        "options_ini": options_info,
+        "daemon_status": daemon_status,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Resources & prompt
 # ---------------------------------------------------------------------------
