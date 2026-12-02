@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import threading
 import time
 import warnings
@@ -316,3 +317,18 @@ def test_qt_hud_handles_unsigned_64bit_sims4_ids(monkeypatch):
         and ("libshiboken" in str(w.message) or "Overflow" in str(w.message))
     ]
     assert overflow_warnings == []
+
+
+def test_configure_qt_platform_suppresses_portal_spam_without_clobbering(monkeypatch):
+    from sims4_mcp.roleplay.hud import _configure_qt_platform
+
+    monkeypatch.delenv("QT_LOGGING_RULES", raising=False)
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    monkeypatch.delenv("QT_QPA_PLATFORM", raising=False)
+    _configure_qt_platform()
+    assert os.environ["QT_QPA_PLATFORM"] == "wayland;xcb"
+    assert os.environ["QT_LOGGING_RULES"] == "qt.qpa.services.warning=false"
+
+    monkeypatch.setenv("QT_LOGGING_RULES", "custom.rule=true")
+    _configure_qt_platform()
+    assert os.environ["QT_LOGGING_RULES"] == "custom.rule=true"

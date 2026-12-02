@@ -158,11 +158,13 @@ def format_action_summary(actions: list[dict[str, Any]], mutations: list[dict[st
 def _configure_qt_platform() -> None:
     if os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("QT_QPA_PLATFORM"):
         os.environ["QT_QPA_PLATFORM"] = "wayland;xcb"
+    os.environ.setdefault("QT_LOGGING_RULES", "qt.qpa.services.warning=false")
 
 
 def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None] | None = None):
     _configure_qt_platform()
     from PySide6.QtCore import QObject, Qt, QTimer, Signal
+    from PySide6.QtGui import QGuiApplication
     from PySide6.QtWidgets import (
         QApplication,
         QComboBox,
@@ -175,8 +177,12 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
         QWidget,
     )
 
-    app = QApplication.instance() or QApplication(sys.argv[:1])
-    app.setDesktopFileName("sims4-st-hud")
+    existing = QApplication.instance()
+    if existing is None:
+        QGuiApplication.setDesktopFileName("sims4-st-hud")
+        app = QApplication(sys.argv[:1])
+    else:
+        app = existing
 
     class _Signals(QObject):
         scene_ready = Signal(object)
