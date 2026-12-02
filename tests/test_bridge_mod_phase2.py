@@ -283,9 +283,15 @@ def test_ts4_api_contracts_mocked(tmp_path, monkeypatch):
 
     # 2. Fake TS4 modules matching real decompiled signatures
     class Age(enum.IntEnum):
+        TODDLER = 2
+        CHILD = 4
+        TEEN = 8
         YOUNGADULT = 16
+        ADULT = 32
+        ELDER = 64
 
     class Gender(enum.IntEnum):
+        MALE = 4096
         FEMALE = 8192
 
     class WeatherType(enum.IntEnum):
@@ -494,6 +500,7 @@ def test_ts4_api_contracts_mocked(tmp_path, monkeypatch):
     services_mod.time_service = lambda: types.SimpleNamespace(sim_now=types.SimpleNamespace(hour=lambda: 12, minute=lambda: 30, day=lambda: 1))
     services_mod.object_manager = lambda: types.SimpleNamespace(values=lambda: ())
     services_mod.game_clock_service = lambda: types.SimpleNamespace(clock_speed=1)
+    services_mod.account_service = lambda: types.SimpleNamespace(get_current_account=lambda: object())
     services_mod.get_instance_manager = lambda t: {
         1: fake_inter_mgr,
         2: fake_buff_mgr,
@@ -580,6 +587,41 @@ def test_ts4_api_contracts_mocked(tmp_path, monkeypatch):
         "sims": types.ModuleType("sims"),
         "sims.outfits": types.ModuleType("sims.outfits"),
         "sims.outfits.outfit_enums": types.SimpleNamespace(BodyType=BodyType, OutfitCategory=OutfitCategory),
+        "sims.sim_info_types": types.SimpleNamespace(Age=Age, Gender=Gender),
+        "sims.sim_spawner": types.SimpleNamespace(
+            SimCreator=lambda gender=None, age=None, first_name="", last_name="", traits=(): types.SimpleNamespace(
+                gender=gender, age=age, first_name=first_name, last_name=last_name, traits=traits
+            ),
+            SimSpawner=type(
+                "FakeSimSpawner",
+                (),
+                {
+                    "create_sim_infos": classmethod(
+                        lambda cls, sim_creators, household=None, account=None, creation_source=None: (
+                            (
+                                [
+                                    types.SimpleNamespace(
+                                        sim_id=3001,
+                                        first_name=sim_creators[0].first_name,
+                                        last_name=sim_creators[0].last_name,
+                                        _base=types.SimpleNamespace(outfits=b"raw"),
+                                        get_sim_instance=lambda: None,
+                                        resend_outfits=lambda: None,
+                                        resend_current_outfit=lambda: None,
+                                    )
+                                ],
+                                None,
+                            )
+                            if created_spawns.append((sim_creators, account, creation_source)) is None
+                            else ()
+                        )
+                    ),
+                    "spawn_sim": classmethod(
+                        lambda cls, sim_info, sim_position=None: spawned_coords.append((sim_info.sim_id, sim_position))
+                    ),
+                },
+            ),
+        ),
         "protocolbuffers": types.ModuleType("protocolbuffers"),
         "protocolbuffers.Outfits_pb2": types.SimpleNamespace(
             OutfitList=lambda: fake_outfit_list,
@@ -608,6 +650,8 @@ def test_ts4_api_contracts_mocked(tmp_path, monkeypatch):
             return b"outfits_blob"
 
     fake_outfit_list = FakeOutfitList()
+    created_spawns = []
+    spawned_coords = []
     info_a._base = types.SimpleNamespace(outfits=b"raw")
     info_a.resend_calls = 0
     info_a.resend_outfits = lambda: setattr(info_a, "resend_calls", info_a.resend_calls + 1)
@@ -688,3 +732,17 @@ def test_ts4_api_contracts_mocked(tmp_path, monkeypatch):
     assert '<T n="pie_menu_priority">5</T>' in inter_xml
     assert '<T n="allow_from_world">True</T>' in inter_xml
     assert '<T n="category">' not in inter_xml
+
+    # Check I: generate_sim_from_card calls SimSpawner.create_sim_infos without invalid 'is_npc' kwarg
+    spawn_res = mut_mod.generate_sim_from_card({
+        "first_name": "Jane",
+        "last_name": "Doe",
+        "age": "young_adult",
+        "gender": "female",
+        "spawn_on_lot": True,
+    })
+    assert spawn_res["sim_id"] == 3001
+    assert spawn_res["full_name"] == "Jane Doe"
+    assert len(created_spawns) == 1
+    assert created_spawns[0][2] == "Sims4ST:generate_sim_from_card"
+    assert spawned_coords == [(3001, sim_a.position)]

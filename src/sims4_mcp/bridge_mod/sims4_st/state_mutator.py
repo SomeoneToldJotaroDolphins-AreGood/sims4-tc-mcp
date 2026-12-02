@@ -288,7 +288,7 @@ def generate_sim_from_card(blueprint):
         sim_infos, _ = SimSpawner.create_sim_infos(
             (creator,),
             account=services.account_service().get_current_account(),
-            is_npc=True,
+            creation_source="Sims4ST:generate_sim_from_card",
         )
         sim_info = sim_infos[0]
     else:
@@ -297,7 +297,12 @@ def generate_sim_from_card(blueprint):
         for tobj in trait_objs:
             sim_info.add_trait(tobj)
 
-    applied_slots = _apply_cas_parts(sim_info, blueprint.get("cas_parts_by_slot") or {})
+    warnings = list(blueprint.get("warnings") or [])
+    applied_slots = []
+    try:
+        applied_slots = _apply_cas_parts(sim_info, blueprint.get("cas_parts_by_slot") or {})
+    except Exception as exc:
+        warnings.append("cas_parts: {}".format(exc))
 
     if blueprint.get("spawn_on_lot", True) and sim_info.get_sim_instance() is None:
         active_info = services.active_sim_info()
@@ -310,5 +315,5 @@ def generate_sim_from_card(blueprint):
         "full_name": "{} {}".format(sim_info.first_name, sim_info.last_name).strip(),
         "traits": [int(t.guid64) for t in trait_objs],
         "applied_cas_slots": applied_slots,
-        "warnings": blueprint.get("warnings") or [],
+        "warnings": warnings,
     }
