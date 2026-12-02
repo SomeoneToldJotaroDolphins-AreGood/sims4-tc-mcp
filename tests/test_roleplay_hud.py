@@ -6,6 +6,7 @@ import asyncio
 import json
 import threading
 import time
+import warnings
 
 from sims4_mcp.live_bridge.mock_bridge import MockWorldState
 from sims4_mcp.roleplay.config import init_workspace
@@ -184,3 +185,134 @@ def test_qt_hud_window_offscreen(tmp_path, monkeypatch):
         app.processEvents()
         holder["loop"].call_soon_threadsafe(holder["stop"].set)
         t.join(timeout=3.0)
+
+
+def test_qt_hud_handles_unsigned_64bit_sims4_ids(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+
+    sim_active = 0x8000000000001001
+    sim_target = 0x8000000000002002
+
+    class _FakeHUDClient:
+        def __init__(self) -> None:
+            self.chat_calls: list[dict] = []
+            self.end_scene_calls: list[int | None] = []
+
+        def history(self, *, card_id=None, persona_id=None, limit: int = 20) -> dict:
+            return {"ok": True, "turns": []}
+
+        def scene(self, radius: float = 16.0) -> dict:
+            return {
+                "ok": True,
+                "connected": True,
+                "characters": ["jane_doe"],
+                "active_character": "jane_doe",
+                "scene": {
+                    "lot": {
+                        "zone_id": 0x9000000000000001,
+                        "name": "Willow Creek",
+                        "sim_time_hhmm": "14:30",
+                    },
+                    "sims": [
+                        {
+                            "sim_id": sim_active,
+                            "name": "Player Sim",
+                            "mood": "Mood_Fine",
+                            "traits": [0xDEADBEEFCAFEBABE],
+                            "active_buffs": [{"id": 0xF000000000000001, "name": "Buff_Custom"}],
+                        },
+                        {
+                            "sim_id": sim_target,
+                            "name": "Jane Doe",
+                            "mood": "Mood_Happy",
+                            "traits": [0xDEADBEEFCAFEBABE],
+                            "active_buffs": [{"id": 0xF000000000000001, "name": "Buff_Custom"}],
+                        },
+                    ],
+                    "objects": [
+                        {
+                            "object_id": 0xCAFEBABE12345678,
+                            "definition_id": 0xFFFFFFFF00000001,
+                            "name": "Sofa",
+                        }
+                    ],
+                },
+            }
+
+        def chat(
+            self,
+            text: str,
+            *,
+            actor_sim_id=None,
+            target_sim_id=None,
+            card_id=None,
+            persona_id=None,
+        ) -> dict:
+            self.chat_calls.append(
+                {
+                    "text": text,
+                    "actor_sim_id": actor_sim_id,
+                    "target_sim_id": target_sim_id,
+                    "card_id": card_id,
+                    "persona_id": persona_id,
+                }
+            )
+            return {
+                "ok": True,
+                "speaker_name": "Jane",
+                "reply_text": "Hi",
+                "actions_dispatched": [{"affordance_id": 0x8000000000009999}],
+                "mutations_applied": [{"buffs_added": [0xF000000000000001]}],
+            }
+
+        def end_scene(self, *, sim_id=None) -> dict:
+            self.end_scene_calls.append(sim_id)
+            return {"ok": True, "sim_id": sim_id}
+
+    fake_client = _FakeHUDClient()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        app, win = _build_hud_app_and_window(fake_client)  # type: ignore[arg-type]
+        try:
+            deadline = time.monotonic() + 2.0
+            while win.target_combo.count() < 2 and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.02)
+
+            assert win.target_combo.count() == 2
+            assert win._active_sim_id == sim_active
+            assert win._selected_target_sim_id() == sim_target
+
+            win.input_box.setText("Hello there!")
+            win._send_chat()
+
+            deadline = time.monotonic() + 2.0
+            while not win.input_box.isEnabled() and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.02)
+
+            assert win.input_box.isEnabled()
+            assert len(fake_client.chat_calls) == 1
+            assert fake_client.chat_calls[0]["actor_sim_id"] == sim_active
+            assert fake_client.chat_calls[0]["target_sim_id"] == sim_target
+
+            win._on_end_scene()
+            deadline = time.monotonic() + 2.0
+            while not fake_client.end_scene_calls and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.02)
+            app.processEvents()
+
+            assert fake_client.end_scene_calls == [sim_target]
+        finally:
+            win.close()
+            app.processEvents()
+
+    overflow_warnings = [
+        str(w.message)
+        for w in caught
+        if issubclass(w.category, RuntimeWarning)
+        and ("libshiboken" in str(w.message) or "Overflow" in str(w.message))
+    ]
+    assert overflow_warnings == []

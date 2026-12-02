@@ -252,7 +252,123 @@ def _serialize_sim(sim_info, actor_info=None, autonomy_lock=None, adapters=None)
     return entry
 
 
-def _nearby_objects(actor_sim, radius=12.0, limit=25):
+_INTERACTIVE_TAG_KEYWORDS = (
+    "bed", "sofa", "couch", "chair", "sit", "seating", "table", "desk",
+    "sink", "fridge", "stove", "toilet", "shower", "tub", "book", "bar",
+    "coffee", "water", "drink", "tv", "computer", "surface",
+)
+_DEPRIORITIZED_TAG_PREFIXES = (
+    "fire_flammable", "color_", "style_", "pack_", "buildbuy_",
+    "deco_", "spawn_", "venue_", "lot_",
+)
+_IGNORED_AFFORDANCE_SUBSTRINGS = (
+    "debug", "cheat", "setashead", "putdown", "moveaway", "destroy",
+    "upgrade", "repair", "autonomous_only", "si_touching",
+)
+_CORE_INTERACTIVE_VERBS = (
+    "sit", "sleep", "nap", "relax", "drink", "eat", "cook", "read",
+    "watch", "wash", "shower", "bath", "use", "play", "write",
+    "browse", "make", "chat",
+)
+
+
+def _resolve_tag_name(raw_tag):
+    name = getattr(raw_tag, "name", None)
+    if name:
+        return str(name).lower()
+    if isinstance(raw_tag, int) and not isinstance(raw_tag, bool):
+        try:
+            from tag import Tag
+            vmap = getattr(Tag, "value_to_name", None)
+            if isinstance(vmap, dict) and raw_tag in vmap:
+                return str(vmap[raw_tag]).lower()
+            resolved = Tag(raw_tag)
+            rname = getattr(resolved, "name", None)
+            if rname:
+                return str(rname).lower()
+        except Exception:
+            pass
+    return str(raw_tag).lower()
+
+
+def _object_name(obj):
+    defn = getattr(obj, "definition", None)
+    if defn is not None:
+        dname = getattr(defn, "name", None)
+        if isinstance(dname, str):
+            stripped = dname.strip()
+            if stripped and not stripped.startswith("<") and stripped != "Definition":
+                return stripped
+        d_dunder = getattr(defn, "__name__", None)
+        if isinstance(d_dunder, str):
+            stripped = d_dunder.strip()
+            if stripped and stripped not in ("Definition", "type", "object") and not stripped.startswith("<"):
+                return stripped
+        cls_name = getattr(getattr(defn, "cls", None), "__name__", None)
+        if isinstance(cls_name, str):
+            stripped = cls_name.strip()
+            if stripped and stripped not in ("GameObject", "ScriptObject", "BaseObject", "object"):
+                return stripped
+    obj_type = type(obj).__name__
+    if obj_type not in ("GameObject", "ScriptObject", "BaseObject", "SimpleNamespace", "object", "MockObject"):
+        return obj_type
+    return _safe_name(obj, "Object {}".format(getattr(obj, "id", 0)))
+
+
+def _prioritize_tags(raw_tags, limit=10):
+    seen = set()
+    resolved = []
+    for t in list(raw_tags or ()):
+        tname = _resolve_tag_name(t)
+        if tname and tname not in seen:
+            seen.add(tname)
+            resolved.append(tname)
+
+    def _bucket(tag_str):
+        if tag_str.startswith("func_") or tag_str.startswith("buycat"):
+            return 0
+        for kw in _INTERACTIVE_TAG_KEYWORDS:
+            if kw in tag_str:
+                return 0
+        if tag_str.isdigit() or tag_str.startswith(_DEPRIORITIZED_TAG_PREFIXES):
+            return 2
+        return 1
+
+    resolved.sort(key=_bucket)
+    return resolved[:limit]
+
+
+def _sample_object_affordances(obj, limit=6):
+    if not hasattr(obj, "super_affordances"):
+        return []
+    candidates = []
+    seen_ids = set()
+    try:
+        aff_iter = obj.super_affordances() or ()
+    except Exception:
+        return []
+    for aff in aff_iter:
+        if aff is None:
+            continue
+        if getattr(aff, "cheat", False) or getattr(aff, "debug", False):
+            continue
+        gid = int(getattr(aff, "guid64", 0) or 0)
+        if not gid or gid in seen_ids:
+            continue
+        aname = _safe_name(aff, "")
+        if not aname:
+            continue
+        lname = aname.lower()
+        if any(bad in lname for bad in _IGNORED_AFFORDANCE_SUBSTRINGS):
+            continue
+        seen_ids.add(gid)
+        score = 1 if any(v in lname for v in _CORE_INTERACTIVE_VERBS) else 0
+        candidates.append((score, aname, gid))
+    candidates.sort(key=lambda item: (-item[0], item[1].lower()))
+    return [{"id": gid, "name": aname} for _, aname, gid in candidates[:limit]]
+
+
+def _nearby_objects(actor_sim, radius=16.0, limit=25):
     objs = []
     if actor_sim is None:
         return objs
@@ -273,21 +389,32 @@ def _nearby_objects(actor_sim, radius=12.0, limit=25):
                 continue
             tags = []
             try:
-                for t in list(obj.get_tags() or ()):
-                    tags.append(str(getattr(t, "name", t)).lower())
+                tags = _prioritize_tags(obj.get_tags() or (), limit=10)
             except Exception:
                 pass
+            affs = _sample_object_affordances(obj, limit=6)
+            is_interactive = (
+                bool(affs)
+                or any(t.startswith("func_") or t.startswith("buycat") for t in tags)
+                or not hasattr(obj, "super_affordances")
+            )
+            same_level = getattr(obj, "routing_surface", None) == surface
             objs.append({
                 "object_id": int(getattr(obj, "id", 0) or 0),
                 "definition_id": int(getattr(getattr(obj, "definition", None), "id", 0) or 0),
-                "name": _safe_name(getattr(obj, "definition", obj)),
-                "tags": tags[:8],
+                "name": _object_name(obj),
+                "tags": tags,
+                "affordances": affs,
                 "distance": round(dist, 2),
                 "in_use": bool(getattr(obj, "in_use", False)),
-                "same_level": getattr(obj, "routing_surface", None) == surface,
+                "same_level": same_level,
+                "_is_interactive": is_interactive,
             })
-        objs.sort(key=lambda item: item["distance"])
-        return objs[:limit]
+        objs.sort(key=lambda item: (not item["same_level"], not item["_is_interactive"], item["distance"]))
+        trimmed = objs[:limit]
+        for item in trimmed:
+            item.pop("_is_interactive", None)
+        return trimmed
     except Exception:
         return objs
 

@@ -188,7 +188,13 @@ class DryRunLLMClient:
                     req_obj = "water"
                 elif "coffee" in cl:
                     req_obj = "coffee"
-                elif "sit" in cl or "sofa" in cl:
+                elif "bed" in cl:
+                    req_obj = "bed"
+                elif "sofa" in cl or "couch" in cl:
+                    req_obj = "sofa"
+                elif "chair" in cl:
+                    req_obj = "chair"
+                elif "sit" in cl:
                     req_obj = "sofa"
                 extracted_cues.append({"actor": "persona", "intent": cue.strip(), "requires_object": req_obj})
 
@@ -249,6 +255,28 @@ class DryRunLLMClient:
                 "target_object_tag": "coffee",
                 "fallback_gesture": "mixer_social_Smile",
                 "fallback_affordance_id": 25824,
+            })
+        if "bed" in lower_cues and any(w in lower_cues for w in ("sit", "sat", "perch")):
+            actions.append({
+                "sim_id": persona_id,
+                "affordance_id": 288609,
+                "target_object_tag": "bed",
+                "intent": "sit",
+            })
+        elif "bed" in lower_cues and any(w in lower_cues for w in ("nap", "sleep", "lie", "rest")):
+            actions.append({
+                "sim_id": persona_id,
+                "affordance_id": 13091,
+                "target_object_tag": "bed",
+                "intent": "nap",
+            })
+        elif any(w in lower_cues for w in ("sit", "sofa", "couch", "chair")):
+            sit_tag = "chair" if "chair" in lower_cues else "sofa"
+            actions.append({
+                "sim_id": persona_id,
+                "affordance_id": 31564,
+                "target_object_tag": sit_tag,
+                "intent": "sit",
             })
         if "smile" in lower_cues:
             actions.append({

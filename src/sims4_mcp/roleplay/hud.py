@@ -132,9 +132,15 @@ def format_action_summary(actions: list[dict[str, Any]], mutations: list[dict[st
     """Render a compact badge summarizing dispatched in-game actions and state changes."""
     chunks: list[str] = []
     for act in actions[:4]:
+        if act.get("status") == "failed" and act.get("reason"):
+            chunks.append(f"failed:{act['reason']}")
+            continue
+        aff = act.get("affordance")
+        obj = act.get("target_object")
         label = (
             act.get("fallback_gesture")
-            or act.get("affordance")
+            or (f"{aff}@{obj}" if aff and obj else None)
+            or aff
             or act.get("status")
             or act.get("affordance_id")
         )
@@ -173,10 +179,10 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
     app.setDesktopFileName("sims4-st-hud")
 
     class _Signals(QObject):
-        scene_ready = Signal(dict)
-        chat_ready = Signal(dict, str)
-        action_ready = Signal(dict, str)
-        history_ready = Signal(dict)
+        scene_ready = Signal(object)
+        chat_ready = Signal(object, str)
+        action_ready = Signal(object, str)
+        history_ready = Signal(object)
 
     class _HudWindow(QWidget):
         def __init__(self) -> None:
@@ -382,6 +388,15 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
 
             self._spawn_worker(_work)
 
+        def _selected_target_sim_id(self) -> int | None:
+            raw = self.target_combo.currentData()
+            if raw is None or raw == "":
+                return None
+            try:
+                return int(raw)
+            except (TypeError, ValueError):
+                return None
+
         def _on_scene(self, data: dict[str, Any]) -> None:
             if not data.get("ok"):
                 self.status_label.setText("● Daemon offline")
@@ -414,15 +429,15 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             if sims:
                 if self._active_sim_id is None:
                     self._active_sim_id = int(sims[0].get("sim_id") or 0) or None
-                prev_target = self.target_combo.currentData()
+                prev_target = self._selected_target_sim_id()
                 self.target_combo.blockSignals(True)
                 self.target_combo.clear()
                 for s in sims:
                     sid = int(s.get("sim_id") or 0)
                     label = format_sim_label(s, is_active=(self._active_sim_id == sid))
-                    self.target_combo.addItem(label, sid)
+                    self.target_combo.addItem(label, str(sid))
                 desired = prev_target if prev_target is not None else select_default_target_sim(sims, self._active_sim_id)
-                idx = self.target_combo.findData(desired)
+                idx = self.target_combo.findData(str(desired)) if desired is not None else -1
                 if idx >= 0:
                     self.target_combo.setCurrentIndex(idx)
                 self.target_combo.blockSignals(False)
@@ -437,7 +452,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             self.send_btn.setText("...")
             self._append_turn("You", text, is_user=True)
 
-            target_sim_id = self.target_combo.currentData()
+            target_sim_id = self._selected_target_sim_id()
             card_id = self.card_combo.currentData()
             actor_sim_id = self._active_sim_id
 
@@ -490,7 +505,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             )
 
         def _on_end_scene(self) -> None:
-            sid = self.target_combo.currentData() or self._active_sim_id
+            sid = self._selected_target_sim_id() or self._active_sim_id
             self._spawn_worker(
                 lambda: self._signals.action_ready.emit(
                     self.client.end_scene(sim_id=int(sid) if sid else None),

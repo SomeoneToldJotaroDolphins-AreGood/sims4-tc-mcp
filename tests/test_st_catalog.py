@@ -125,3 +125,74 @@ def test_catalog_ingestion_and_search(tmp_path):
     # Mismatched age_gender filter excludes the female part
     male_hits = catalog.search_catalog("auburn", kind="casp", body_type=2, age_gender=0x1000)
     assert male_hits["count"] == 0
+
+
+def test_catalog_excludes_situation_goals_and_ranks_exact_bed_sit(tmp_path):
+    tdir = tmp_path / "tuning"
+    tdir.mkdir()
+    (tdir / "13328.xml").write_text(MAXIS_INTERACTION_XML, encoding="utf-8")
+    (tdir / "112922.xml").write_text(
+        """<?xml version="1.0" encoding="utf-8"?>
+<I c="SituationGoalObjectInteraction" i="situation_goal" m="situations.situation_goal_object_interaction" n="situationGoalObjectInteraction_SitBed" s="112922">
+  <T n="display_name">0x81234569</T>
+</I>
+""",
+        encoding="utf-8",
+    )
+    assert catalog.extract_catalog_record_from_xml(tdir / "112922.xml") is None
+
+    (tdir / "288609.xml").write_text(
+        """<?xml version="1.0" encoding="utf-8"?>
+<I c="SuperInteraction" i="interaction" m="interactions.base.super_interaction" n="seating_Sit_Bed_YAE" s="288609">
+  <L n="interaction_category_tags">
+    <E>Interaction_Sit</E>
+    <E>BED</E>
+    <E>YOUNGADULT</E>
+  </L>
+</I>
+""",
+        encoding="utf-8",
+    )
+    (tdir / "74779.xml").write_text(
+        """<?xml version="1.0" encoding="utf-8"?>
+<I c="SuperInteraction" i="interaction" m="interactions.base.super_interaction" n="seating_Sit_single" s="74779">
+  <L n="interaction_category_tags">
+    <E>Interaction_Sit</E>
+  </L>
+</I>
+""",
+        encoding="utf-8",
+    )
+    (tdir / "99001.xml").write_text(
+        """<?xml version="1.0" encoding="utf-8"?>
+<I c="SuperInteraction" i="interaction" m="interactions.base.super_interaction" n="situation_Watcher_Talk" s="99001">
+  <L n="interaction_category_tags">
+    <E>Interaction_Social</E>
+  </L>
+</I>
+""",
+        encoding="utf-8",
+    )
+
+    res = catalog.build_catalog_index(tuning_dir=tdir, force=True)
+    assert res["status"] == "ok"
+
+    # Even if a legacy DB had a SituationGoal row, search_catalog filters it out
+    catalog.upsert_records([{
+        "record": "tuning",
+        "kind": "interaction",
+        "instance": 112922,
+        "name": "situationGoalObjectInteraction_Sit",
+        "class_name": "SituationGoalObjectInteraction",
+        "target_type": "object",
+        "tags": ["Sit"],
+        "source": "vanilla",
+    }])
+    sit_hits = catalog.search_catalog("sit", kind="interaction", limit=5)
+    names = [h["name"] for h in sit_hits["results"]]
+    assert "situationGoalObjectInteraction_Sit" not in names
+    assert any(n.startswith("seating_Sit") for n in names[:2])
+
+    bed_hits = catalog.search_catalog("I sit at my bed", kind="interaction", limit=5)
+    assert bed_hits["count"] >= 1
+    assert bed_hits["results"][0]["id"] == 288609

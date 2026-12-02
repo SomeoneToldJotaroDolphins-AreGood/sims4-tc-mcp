@@ -2,10 +2,51 @@
 """Sim action & mixer dispatcher with per-Sim autonomy lock and 3-tier fallbacks."""
 
 import math
+import re
 import time
+
+from .context import _object_name, _resolve_tag_name, _sample_object_affordances
 
 SIM_CHAT_AFFORDANCE_ID = 13998
 SMILE_AFFORDANCE_ID = 25824
+
+_STOP_WORDS = frozenset((
+    "i", "me", "my", "myself", "you", "your", "the", "a", "an", "at", "on",
+    "in", "into", "onto", "to", "of", "for", "with", "by", "from", "up", "down",
+    "over", "her", "his", "their", "our", "and", "then", "just",
+))
+_AGE_AND_NOISE_TOKENS = frozenset((
+    "ct", "yae", "ctyae", "child", "teen", "toddler", "adult", "elder",
+    "single", "only", "notvisible", "autonomous", "seating",
+))
+_CORE_VERBS = (
+    "sit", "sleep", "nap", "relax", "drink", "eat", "cook", "read",
+    "watch", "wash", "shower", "bath", "use", "play", "write",
+    "browse", "make",
+)
+_OBJECT_SYNONYMS = {
+    "bed": ("bed", "func_bed", "buycat_bed", "sleepsurface"),
+    "couch": ("sofa", "couch", "loveseat", "func_sofa"),
+    "sofa": ("sofa", "couch", "loveseat", "func_sofa"),
+    "chair": ("chair", "armchair", "stool", "diningchair", "livingchair", "recliner"),
+    "seat": ("chair", "sofa", "couch", "bench", "stool", "bed"),
+    "table": ("table", "diningtable", "coffeetable", "endtable"),
+    "desk": ("desk", "computerdesk"),
+    "sink": ("sink", "kitchensink", "bathroomsink"),
+    "fridge": ("fridge", "refrigerator"),
+    "tv": ("tv", "television"),
+    "computer": ("computer", "laptop", "pc"),
+    "pc": ("computer", "laptop", "pc"),
+    "shower": ("shower", "tub", "shower_tub"),
+    "toilet": ("toilet",),
+    "book": ("book", "bookshelf", "bookcase"),
+    "bar": ("bar", "barcounter"),
+    "coffee": ("coffee", "coffeemaker", "espresso"),
+    "water": ("water", "sink", "glass", "waterglass"),
+    "tea": ("tea", "teamaker", "kettle"),
+}
+_CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_TOKEN_SPLIT_RE = re.compile(r"[^A-Za-z0-9]+")
 
 
 class SceneAutonomyLock(object):
@@ -88,6 +129,39 @@ class SceneAutonomyLock(object):
                 self.unlock_sim(sid)
 
 
+def _has_free_slot(obj):
+    parts = getattr(obj, "parts", None)
+    if parts:
+        for p in parts:
+            is_dis = getattr(p, "is_disabled", None)
+            if callable(is_dis) and is_dis():
+                continue
+            if not getattr(p, "in_use", False):
+                return True
+        return False
+    return not getattr(obj, "in_use", False)
+
+
+def _expand_object_tokens(target_object_tag):
+    raw = str(target_object_tag or "").strip().lower()
+    if not raw:
+        return []
+    parts = [p for p in _TOKEN_SPLIT_RE.split(raw) if p and p not in _STOP_WORDS]
+    if not parts:
+        parts = [raw]
+    tokens = []
+    seen = set()
+    for p in parts:
+        if p not in seen:
+            seen.add(p)
+            tokens.append(p)
+        for syn in _OBJECT_SYNONYMS.get(p, ()):
+            if syn not in seen:
+                seen.add(syn)
+                tokens.append(syn)
+    return tokens
+
+
 def _find_object_for_action(sim, target_object_id=None, target_object_tag=None, radius=15.0):
     import services
     obj_mgr = services.object_manager()
@@ -98,10 +172,14 @@ def _find_object_for_action(sim, target_object_id=None, target_object_tag=None, 
     if not target_object_tag:
         return None
 
-    tag_q = str(target_object_tag).lower()
+    search_tokens = _expand_object_tokens(target_object_tag)
+    if not search_tokens:
+        return None
     origin = sim.position
+    sim_surface = getattr(sim, "routing_surface", None)
+    max_radius = max(float(radius), 60.0)
     best = None
-    best_dist = float(radius) + 1.0
+    best_rank = None
     for obj in list(obj_mgr.values()):
         if getattr(obj, "is_sim", False):
             continue
@@ -109,21 +187,29 @@ def _find_object_for_action(sim, target_object_id=None, target_object_tag=None, 
         if pos is None:
             continue
         dist = math.sqrt((pos.x - origin.x) ** 2 + (pos.z - origin.z) ** 2)
-        if dist > float(radius):
+        if dist > max_radius:
             continue
-        name = str(getattr(getattr(obj, "definition", obj), "__name__", "")).lower()
-        tag_hit = tag_q in name
+        oname = _object_name(obj).lower()
+        tag_names = []
+        try:
+            for t in list(obj.get_tags() or ()):
+                tag_names.append(_resolve_tag_name(t))
+        except Exception:
+            pass
+        tag_hit = False
+        for tok in search_tokens:
+            if tok in oname or any(tok in tn for tn in tag_names):
+                tag_hit = True
+                break
         if not tag_hit:
-            try:
-                for t in list(obj.get_tags() or ()):
-                    if tag_q in str(getattr(t, "name", t)).lower():
-                        tag_hit = True
-                        break
-            except Exception:
-                pass
-        if tag_hit and not getattr(obj, "in_use", False) and dist < best_dist:
+            continue
+        in_radius_bucket = 0 if dist <= float(radius) else 1
+        same_level = getattr(obj, "routing_surface", None) == sim_surface
+        has_free = _has_free_slot(obj)
+        rank = (in_radius_bucket, not same_level, not has_free, dist)
+        if best_rank is None or rank < best_rank:
             best = obj
-            best_dist = dist
+            best_rank = rank
     return best
 
 
@@ -149,9 +235,14 @@ def _make_context(sim, priority_name="high", insert_name="next"):
         "first": QueueInsertStrategy.FIRST,
         "last": QueueInsertStrategy.LAST,
     }
+    source = getattr(
+        InteractionContext,
+        "SOURCE_SCRIPT_WITH_USER_INTENT",
+        InteractionContext.SOURCE_SCRIPT,
+    )
     return InteractionContext(
         sim,
-        InteractionContext.SOURCE_SCRIPT,
+        source,
         pmap.get(str(priority_name).lower(), Priority.High),
         insert_strategy=imap.get(str(insert_name).lower(), QueueInsertStrategy.NEXT),
     )
@@ -173,6 +264,172 @@ def _push_mixer_on_host(host_si, affordance, target, context):
     if res:
         return True, None
     return False, _reject_reason(res, "mixer_rejected")
+
+
+def _candidate_targets(target, affordance):
+    parts = getattr(target, "parts", None)
+    if not parts:
+        return [target]
+    preferred = []
+    other_free = []
+    fallback_busy = []
+    for p in parts:
+        is_dis = getattr(p, "is_disabled", None)
+        if callable(is_dis) and is_dis():
+            continue
+        in_use = bool(getattr(p, "in_use", False))
+        supports = getattr(p, "supports_affordance", None)
+        is_sup = bool(supports(affordance)) if callable(supports) else True
+        if not in_use and is_sup:
+            preferred.append(p)
+        elif not in_use:
+            other_free.append(p)
+        else:
+            fallback_busy.append(p)
+    ordered = preferred + other_free + [target] + fallback_busy
+    dedup = []
+    seen_ids = set()
+    for item in ordered:
+        oid = id(item)
+        if oid not in seen_ids:
+            seen_ids.add(oid)
+            dedup.append(item)
+    return dedup
+
+
+def _push_super_with_parts(sim, affordance, target, context):
+    last_reason = None
+    for cand in _candidate_targets(target, affordance):
+        res = sim.push_super_affordance(affordance, cand, context)
+        if res:
+            return True, "queued", None, cand
+        last_reason = _reject_reason(res, "push_rejected")
+    return False, "failed", last_reason or "push_rejected", target
+
+
+def _split_tokens(text):
+    if not text:
+        return []
+    spaced = _CAMEL_SPLIT_RE.sub(" ", str(text))
+    tokens = []
+    for part in _TOKEN_SPLIT_RE.split(spaced):
+        low = part.lower()
+        if low and low not in _STOP_WORDS:
+            tokens.append(low)
+    return tokens
+
+
+def _tokenize_simple(text):
+    tokens = []
+    seen = set()
+    for tok in _split_tokens(text):
+        if tok not in _AGE_AND_NOISE_TOKENS and tok not in seen:
+            seen.add(tok)
+            tokens.append(tok)
+    return tokens
+
+
+def _collect_object_affordances(target):
+    affs = []
+    seen_ids = set()
+    sources = [target]
+    parts = getattr(target, "parts", None)
+    if parts:
+        sources.extend(list(parts))
+    for src in sources:
+        if not hasattr(src, "super_affordances"):
+            continue
+        try:
+            items = src.super_affordances() or ()
+        except Exception:
+            continue
+        for aff in items:
+            if aff is None:
+                continue
+            gid = int(getattr(aff, "guid64", 0) or 0)
+            key = gid if gid else id(aff)
+            if key not in seen_ids:
+                seen_ids.add(key)
+                affs.append(aff)
+    return affs
+
+
+def _find_live_object_affordances(sim, target, requested_affordance=None, intent=None, sim_info=None):
+    if target is None:
+        return []
+    req_gid = int(getattr(requested_affordance, "guid64", 0) or 0) if requested_affordance is not None else 0
+    req_name = getattr(requested_affordance, "__name__", "") if requested_affordance is not None else ""
+    intent_raw = set(_split_tokens(intent or ""))
+    intent_tokens = _tokenize_simple(intent or "")
+    desired_raw = intent_raw | set(_split_tokens(req_name))
+    desired_keywords = []
+    seen_kw = set()
+    for kw in intent_tokens + _tokenize_simple(req_name):
+        if kw not in seen_kw:
+            seen_kw.add(kw)
+            desired_keywords.append(kw)
+    if not desired_keywords:
+        return []
+
+    intent_verbs = [v for v in _CORE_VERBS if v in intent_tokens or v in intent_raw]
+    desired_verbs = intent_verbs if intent_verbs else [
+        v for v in _CORE_VERBS if v in desired_keywords or v in desired_raw
+    ]
+
+    sinfo = sim_info or getattr(sim, "sim_info", None)
+    age_val = getattr(sinfo, "age", None) if sinfo is not None else None
+    age_str = str(getattr(age_val, "name", age_val or "")).upper()
+    is_yae = age_str in ("YOUNGADULT", "ADULT", "ELDER")
+    is_ct = age_str in ("CHILD", "TEEN")
+    is_toddler = age_str == "TODDLER"
+
+    scored = []
+    for aff in _collect_object_affordances(target):
+        if getattr(aff, "cheat", False) or getattr(aff, "debug", False):
+            continue
+        gid = int(getattr(aff, "guid64", 0) or 0)
+        if requested_affordance is not None and (aff is requested_affordance or (req_gid and gid == req_gid)):
+            continue
+        aname = getattr(aff, "__name__", "")
+        if not aname:
+            continue
+        lname = aname.lower()
+        if any(bad in lname for bad in ("debug", "cheat", "setashead", "putdown", "moveaway", "destroy", "upgrade", "repair")):
+            continue
+        aff_tokens = _split_tokens(aname)
+        aff_token_set = set(aff_tokens)
+        if desired_verbs and not any(v in aff_token_set or any(v in tok for tok in aff_tokens) for v in desired_verbs):
+            continue
+        score = 0
+        for kw in desired_keywords:
+            if kw in aff_token_set or any(kw in tok for tok in aff_tokens):
+                score += 10
+        if any(v in aff_token_set for v in desired_verbs):
+            score += 4
+        if age_str:
+            if is_yae:
+                if "yae" in aff_token_set or "ctyae" in aff_token_set:
+                    score += 3
+                if aff_token_set.intersection(("ct", "child", "childonly", "toddler", "toddleronly")):
+                    score -= 8
+            elif is_ct:
+                if "ct" in aff_token_set or "ctyae" in aff_token_set:
+                    score += 3
+                if aff_token_set.intersection(("yae", "toddler", "toddleronly")):
+                    score -= 8
+            elif is_toddler:
+                if "toddler" in aff_token_set or "toddleronly" in aff_token_set:
+                    score += 3
+                if aff_token_set.intersection(("yae", "ct", "ctyae")):
+                    score -= 8
+        for noisy in ("sleepingbag", "autonomous", "notvisible"):
+            if noisy in aff_token_set and noisy not in desired_raw:
+                score -= 4
+        if score > 0:
+            scored.append((score, aname, aff))
+
+    scored.sort(key=lambda item: (-item[0], item[1].lower()))
+    return [aff for _, _, aff in scored[:5]]
 
 
 def _dispatch_single(sim, affordance, target, context, kind="auto"):
@@ -210,10 +467,8 @@ def _dispatch_single(sim, affordance, target, context, kind="auto"):
             return False, "mixer_failed", _reject_reason(chat_res, "chat_rejected")
         return False, "mixer_failed", "no_social_host"
 
-    res = sim.push_super_affordance(affordance, target, context)
-    if res:
-        return True, "queued", None
-    return False, "failed", _reject_reason(res, "push_rejected")
+    ok, status, reason, _used_target = _push_super_with_parts(sim, affordance, target, context)
+    return ok, status, reason
 
 
 def execute_sim_actions(actions, config=None, autonomy_lock=None):
@@ -244,9 +499,11 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None):
         target_obj_tag = act.get("target_object_tag")
 
         target = None
+        target_sim_obj = None
         if target_sim_id:
             tinfo = sim_mgr.get(int(target_sim_id))
-            target = tinfo.get_sim_instance() if tinfo is not None else None
+            target_sim_obj = tinfo.get_sim_instance() if tinfo is not None else None
+            target = target_sim_obj
         elif target_obj_id or target_obj_tag:
             target = _find_object_for_action(sim, target_obj_id, target_obj_tag)
             if target is None and allow_temp_props and act.get("prop_definition_id"):
@@ -266,7 +523,7 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None):
             insert_name=act.get("insert_strategy", "next"),
         )
 
-        # If target object is required but missing, or affordance missing, try fallback
+        is_obj_target = bool(target is not None and not getattr(target, "is_sim", False))
         missing_obj = bool((target_obj_id or target_obj_tag) and target is None)
         last_reason = None
         if affordance is not None and not missing_obj:
@@ -275,22 +532,67 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None):
             )
             last_reason = reason
             if ok:
-                results.append({
+                res_entry = {
                     "sim_id": sim_id,
                     "affordance_id": int(aff_id),
+                    "affordance": getattr(affordance, "__name__", ""),
                     "status": status,
                     "fallback_used": False,
-                })
+                }
+                if is_obj_target:
+                    res_entry["target_object"] = _object_name(target)
+                results.append(res_entry)
                 continue
 
-        # Fallback tier
-        fb_id = act.get("fallback_affordance_id") or SMILE_AFFORDANCE_ID
-        fb_aff = inter_mgr.get(int(fb_id))
-        fb_target = target if target is not None else sim
-        if target_sim_id:
-            tinfo = sim_mgr.get(int(target_sim_id))
-            if tinfo is not None and tinfo.get_sim_instance() is not None:
-                fb_target = tinfo.get_sim_instance()
+        # Live object affordance adaptation if requested affordance was rejected or missing
+        if is_obj_target and not missing_obj and (affordance is not None or act.get("intent")):
+            adapted_ok = False
+            for live_aff in _find_live_object_affordances(
+                sim,
+                target,
+                requested_affordance=affordance,
+                intent=act.get("intent"),
+                sim_info=sim_info,
+            ):
+                ok_live, status_live, reason_live, _used_cand = _push_super_with_parts(
+                    sim, live_aff, target, context
+                )
+                if ok_live:
+                    results.append({
+                        "sim_id": sim_id,
+                        "affordance_id": int(getattr(live_aff, "guid64", 0) or 0),
+                        "affordance": getattr(live_aff, "__name__", ""),
+                        "requested_affordance_id": aff_id,
+                        "target_object": _object_name(target),
+                        "status": status_live,
+                        "adapted": True,
+                        "fallback_used": False,
+                    })
+                    adapted_ok = True
+                    break
+                last_reason = reason_live
+            if adapted_ok:
+                continue
+
+        # Fallback tier: never push a social mixer onto a furniture object or self
+        has_other_target_sim = bool(
+            target_sim_obj is not None
+            and int(getattr(target_sim_obj, "sim_id", 0) or 0) != sim_id
+        )
+        explicit_fb_id = act.get("fallback_affordance_id")
+        fb_id = None
+        fb_aff = None
+        fb_target = None
+        if has_other_target_sim:
+            fb_id = explicit_fb_id or SMILE_AFFORDANCE_ID
+            fb_aff = inter_mgr.get(int(fb_id))
+            fb_target = target_sim_obj
+        elif explicit_fb_id:
+            cand_fb = inter_mgr.get(int(explicit_fb_id))
+            if cand_fb is not None and getattr(cand_fb, "is_super", True):
+                fb_id = explicit_fb_id
+                fb_aff = cand_fb
+                fb_target = target if target is not None else sim
 
         if fb_aff is not None:
             ok, _fb_status, _fb_reason = _dispatch_single(sim, fb_aff, fb_target, context, kind="auto")
@@ -305,11 +607,15 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None):
                 })
                 continue
 
-        results.append({
+        err_entry = {
             "sim_id": sim_id,
             "requested_affordance_id": aff_id,
             "status": "failed",
             "reason": "missing_object" if missing_obj else (last_reason or "affordance_unavailable"),
             "fallback_used": False,
-        })
+        }
+        if is_obj_target:
+            err_entry["target_object"] = _object_name(target)
+            err_entry["available_affordances"] = _sample_object_affordances(target, limit=6)
+        results.append(err_entry)
     return {"results": results}

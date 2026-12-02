@@ -1,15 +1,27 @@
-"""Fast Decision / Router Model classifier for dynamic model-tier selection."""
+"""Fast Decision / Router Model classifier (OpenAI-compat or TypeSafe Jev System One)."""
 
 from __future__ import annotations
 
 import json
 import re
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, Field
 
-from .config import RoleplayConfig
+from .config import ProviderConfig, RoleplayConfig, TierModelConfig
 from .llm_client import LLMClient
+
+if TYPE_CHECKING:
+    from .systemone import SystemOneClient
+
+_VALID_INTERACTION_TYPES = frozenset({
+    "casual_banter",
+    "emotional_milestone",
+    "physical_scene",
+    "cas_request",
+    "mod_event",
+})
+_VALID_TIERS = frozenset({"cheap", "standard", "premium"})
 
 
 class ActionCue(BaseModel):
@@ -28,8 +40,10 @@ class RouterDecision(BaseModel):
     ] = "casual_banter"
     recommended_tier: Literal["cheap", "standard", "premium"] = "cheap"
     needs_catalog_lookup: bool = False
+    needs_action: bool = True
     action_cues: list[ActionCue] = Field(default_factory=list)
     needs_state_mutation: bool = False
+    emotional_intensity: float = 0.0
     mod_adapter_hint: str | None = None
     reasoning: str = ""
 
@@ -38,12 +52,10 @@ _CUE_RE = re.compile(r"\*([^*]+)\*")
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 
 
-def heuristic_classify(player_text: str, scene_context: dict | None = None) -> RouterDecision:
-    """Fast local fallback classifier when the router LLM fails or returns malformed output."""
-    cues_raw = _CUE_RE.findall(player_text)
-    lower = player_text.lower()
+def extract_action_cues(player_text: str) -> list[ActionCue]:
+    """Parse ``*action cue*`` spans and obvious object hints from player input."""
     cues: list[ActionCue] = []
-    for raw in cues_raw:
+    for raw in _CUE_RE.findall(player_text):
         rl = raw.lower()
         req_obj = None
         for obj in ("water", "coffee", "tea", "sofa", "chair", "bed", "bar", "book"):
@@ -51,14 +63,23 @@ def heuristic_classify(player_text: str, scene_context: dict | None = None) -> R
                 req_obj = obj
                 break
         cues.append(ActionCue(actor="persona", intent=raw.strip(), requires_object=req_obj))
+    return cues
+
+
+def heuristic_classify(player_text: str, scene_context: dict | None = None) -> RouterDecision:
+    """Fast local fallback classifier when the router model fails or returns malformed output."""
+    cues = extract_action_cues(player_text)
+    lower = player_text.lower()
 
     if any(w in lower for w in ("love", "kiss", "propose", "break up", "heartbreak", "confess")):
         return RouterDecision(
             interaction_type="emotional_milestone",
             recommended_tier="premium",
             needs_catalog_lookup=True,
+            needs_action=True,
             action_cues=cues,
             needs_state_mutation=True,
+            emotional_intensity=3.0,
             reasoning="heuristic emotional milestone",
         )
     if any(w in lower for w in ("spawn sim", "create sim", "generate sim", "makeover")):
@@ -66,6 +87,7 @@ def heuristic_classify(player_text: str, scene_context: dict | None = None) -> R
             interaction_type="cas_request",
             recommended_tier="standard",
             needs_catalog_lookup=True,
+            needs_action=True,
             action_cues=cues,
             reasoning="heuristic CAS request",
         )
@@ -75,6 +97,7 @@ def heuristic_classify(player_text: str, scene_context: dict | None = None) -> R
             interaction_type="mod_event",
             recommended_tier="standard",
             needs_catalog_lookup=True,
+            needs_action=True,
             action_cues=cues,
             needs_state_mutation=True,
             mod_adapter_hint=adapters[0] if adapters else "wickedwhims",
@@ -85,15 +108,136 @@ def heuristic_classify(player_text: str, scene_context: dict | None = None) -> R
             interaction_type="physical_scene",
             recommended_tier="standard",
             needs_catalog_lookup=True,
+            needs_action=True,
             action_cues=cues,
+            emotional_intensity=1.0,
             reasoning="heuristic physical cues",
         )
     return RouterDecision(
         interaction_type="casual_banter",
         recommended_tier="cheap",
         needs_catalog_lookup=False,
+        needs_action=False,
         action_cues=[],
+        emotional_intensity=0.5,
         reasoning="heuristic casual banter",
+    )
+
+
+async def _classify_with_systemone(
+    player_text: str,
+    scene_context: dict,
+    provider: ProviderConfig,
+    router_tier: TierModelConfig,
+    systemone: SystemOneClient,
+) -> RouterDecision:
+    lot = scene_context.get("lot") or {}
+    adapters = [str(a) for a in (scene_context.get("adapters") or [])]
+    state = {
+        "player_input": player_text,
+        "lot": lot.get("name", "Lot"),
+        "venue": lot.get("venue", "Residential"),
+        "sims": [
+            {
+                "name": s.get("name"),
+                "mood": s.get("mood"),
+                "friendship": s.get("friendship"),
+                "romance": s.get("romance"),
+            }
+            for s in (scene_context.get("sims") or [])[:6]
+        ],
+        "nearby_objects": [
+            str(o.get("name") or "")
+            for o in (scene_context.get("nearby_objects") or [])[:10]
+        ],
+        "adapters": adapters,
+    }
+    questions = {
+        "interaction_type": {
+            "type": "choice",
+            "instructions": "Classify the type of Sims 4 roleplay interaction implied by player_input.",
+            "criteria": {
+                "casual_banter": "Everyday conversation with no major physical action or emotional milestone.",
+                "physical_scene": "Involves a physical gesture, animation, posture change, or using a nearby object.",
+                "emotional_milestone": "Deep confession, romance milestone, heartbreak, argument, or high emotion.",
+                "cas_request": "Request to spawn, create, or makeover a Sim.",
+                "mod_event": "Explicitly references a loaded script mod adapter or adult mod event.",
+            },
+        },
+        "recommended_tier": {
+            "type": "choice",
+            "instructions": "Select the best Dialogue Writer model tier for replying to player_input.",
+            "criteria": {
+                "cheap": "Quick banter, greetings, or short casual replies.",
+                "standard": "Normal roleplay scene with physical cues or moderate detail.",
+                "premium": "Complex dramatic scenes, emotional turning points, or deep character prose.",
+            },
+        },
+        "needs_action": {
+            "type": "noul",
+            "instructions": (
+                "Does player_input imply or warrant a physical Sim action, gesture, "
+                "object interaction, or animation in the game?"
+            ),
+        },
+        "needs_state_mutation": {
+            "type": "noul",
+            "instructions": (
+                "Does player_input warrant changing Sim mood buffs or friendship/romance scores?"
+            ),
+        },
+        "emotional_intensity": {
+            "type": "score",
+            "instructions": "Rate the emotional intensity of player_input.",
+            "criteria": [
+                "Neutral everyday greeting or small talk",
+                "Warm, friendly, or lightly expressive moment",
+                "Noticeably affectionate, flirtatious, tense, or heartfelt moment",
+                "Intense emotional milestone, passion, confession, or conflict",
+            ],
+        },
+    }
+
+    resp = await systemone.decide(
+        provider=provider,
+        tier=router_tier,
+        state=state,
+        questions=questions,
+    )
+    answers = resp.answers
+
+    raw_itype = (answers.get("interaction_type").choice if "interaction_type" in answers else None) or "casual_banter"
+    itype = raw_itype if raw_itype in _VALID_INTERACTION_TYPES else "casual_banter"
+
+    raw_tier = (answers.get("recommended_tier").choice if "recommended_tier" in answers else None) or "standard"
+    rec_tier = raw_tier if raw_tier in _VALID_TIERS else "standard"
+
+    cues = extract_action_cues(player_text)
+    action_ans = answers.get("needs_action")
+    action_prob = float(action_ans.noul) if (action_ans and action_ans.noul is not None) else 0.0
+    needs_action = (action_prob >= 0.5) or bool(cues)
+
+    mut_ans = answers.get("needs_state_mutation")
+    mut_prob = float(mut_ans.noul) if (mut_ans and mut_ans.noul is not None) else 0.0
+    needs_mutation = (mut_prob >= 0.5) or (itype == "emotional_milestone")
+
+    score_ans = answers.get("emotional_intensity")
+    intensity = float(score_ans.score) if (score_ans and score_ans.score is not None) else 0.0
+
+    mod_hint = None
+    if itype == "mod_event":
+        mod_hint = adapters[0] if adapters else ("wickedwhims" if "wicked" in player_text.lower() else None)
+
+    return RouterDecision(
+        interaction_type=itype,  # type: ignore[arg-type]
+        recommended_tier=rec_tier,  # type: ignore[arg-type]
+        needs_catalog_lookup=bool(needs_action or needs_mutation),
+        needs_action=needs_action,
+        action_cues=cues,
+        needs_state_mutation=needs_mutation,
+        emotional_intensity=intensity,
+        mod_adapter_hint=mod_hint,
+        reasoning=f"jev({resp.model}): tier={rec_tier}, intensity={intensity:.2f}",
     )
 
 
@@ -102,13 +246,32 @@ async def classify_turn(
     scene_context: dict,
     config: RoleplayConfig,
     llm: LLMClient,
+    *,
+    systemone: SystemOneClient | None = None,
 ) -> RouterDecision:
-    """Invoke the fast/cheap router model to classify the turn and extract action cues."""
+    """Classify the turn and extract action cues via Jev System One or an OpenAI-compat router LLM."""
     profile = config.current_profile()
     router_tier = profile.router
     provider = config.providers.get(router_tier.provider)
     if provider is None:
         return heuristic_classify(player_text, scene_context)
+
+    if provider.protocol == "systemone":
+        try:
+            client = systemone
+            if client is None:
+                from .systemone import SystemOneClient
+
+                client = SystemOneClient()
+            return await _classify_with_systemone(
+                player_text,
+                scene_context,
+                provider,
+                router_tier,
+                client,
+            )
+        except Exception:  # noqa: BLE001 - safe fallback keeps turn responsive
+            return heuristic_classify(player_text, scene_context)
 
     lot_name = (scene_context.get("lot") or {}).get("name", "Lot")
     adapters = scene_context.get("adapters") or []
@@ -117,6 +280,7 @@ async def classify_turn(
         'interaction_type ("casual_banter"|"emotional_milestone"|"physical_scene"|"cas_request"|"mod_event"), '
         'recommended_tier ("cheap"|"standard"|"premium"), '
         "needs_catalog_lookup (bool), "
+        "needs_action (bool), "
         'action_cues (list of {"actor":"persona"|"character"|"both","intent":str,"requires_object":str|null}), '
         "needs_state_mutation (bool), mod_adapter_hint (str|null), reasoning (str).\n"
         f"Lot: {lot_name}. Loaded adapters: {adapters}.\n"

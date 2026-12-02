@@ -117,7 +117,11 @@ def _classify_kind(class_name: str, tuning_type: str, name: str) -> str | None:
     cls = class_name.lower()
     ttype = tuning_type.lower()
     lname = name.lower()
-    if ttype in ("interaction",) or "interaction" in cls:
+    if ttype == "interaction" or (
+        not ttype
+        and "interaction" in cls
+        and not any(bad in cls for bad in ("situationgoal", "whim", "test", "filter", "loot", "snippet"))
+    ):
         return "interaction"
     if ttype == "buff" or cls == "buff" or cls.endswith("buff"):
         return "buff"
@@ -147,6 +151,14 @@ def _parse_stbl_key(raw: str | None) -> int | None:
     return None
 
 
+_OBJECT_INTERACTION_KEYWORDS = (
+    "drink", "eat", "sit", "seating", "cook", "bed", "sleep", "nap", "relax",
+    "sofa", "chair", "couch", "table", "desk", "sink", "fridge", "toilet",
+    "shower", "bath", "book", "read", "watch", "tv", "computer", "bar",
+    "wash", "piano", "guitar", "easel", "mirror",
+)
+
+
 def _infer_target_type(root: etree._Element, class_name: str, name: str) -> str:
     lname = name.lower()
     lcls = class_name.lower()
@@ -157,6 +169,8 @@ def _infer_target_type(root: etree._Element, class_name: str, name: str) -> str:
             continue
         attr_n = (el.get("n") or "").lower()
         txt = (el.text or "").strip().lower()
+        if attr_n == "target_type" and "object" in txt:
+            return "object"
         if attr_n in ("participant_type", "target_participant_type", "subject"):
             if "targetsim" in txt or "listenersim" in txt:
                 return "sim"
@@ -164,7 +178,7 @@ def _infer_target_type(root: etree._Element, class_name: str, name: str) -> str:
                 return "object"
         if attr_n in ("object_tests", "required_objects", "carry_target"):
             return "object"
-    if "drink" in lname or "eat" in lname or "sit" in lname or "cook" in lname:
+    if any(kw in lname for kw in _OBJECT_INTERACTION_KEYWORDS):
         return "object"
     if "self" in lname:
         return "self"
@@ -490,6 +504,13 @@ def _format_row(row: tuple) -> dict:
     }
 
 
+_QUERY_STOP_WORDS = frozenset({
+    "i", "me", "my", "myself", "you", "your", "the", "a", "an", "at", "on",
+    "in", "into", "onto", "to", "of", "for", "with", "by", "from", "up", "down",
+    "over", "her", "his", "their", "our", "and", "then", "just",
+})
+
+
 def search_catalog(
     query: str,
     kind: str | None = None,
@@ -505,8 +526,11 @@ def search_catalog(
 
     conn = _connect()
     try:
-        tokens = tokenize_identifier(query).split()
+        raw_tokens = tokenize_identifier(query).split()
+        filtered_tokens = [t for t in raw_tokens if t not in _QUERY_STOP_WORDS]
+        tokens = filtered_tokens or raw_tokens
         rows: list[tuple] = []
+        fetch_cap = max(limit * 4, limit)
 
         def _run_fts(fts_expr: str) -> list[tuple]:
             sql = (
@@ -520,6 +544,8 @@ def search_catalog(
             if kind:
                 sql += " AND c.kind = ?"
                 params.append(kind)
+                if kind == "interaction":
+                    sql += " AND c.class_name NOT LIKE '%SituationGoal%'"
             if target_type:
                 sql += " AND c.target_type = ?"
                 params.append(target_type)
@@ -527,21 +553,34 @@ def search_catalog(
                 sql += " AND c.source LIKE ?"
                 params.append(f"%{source}%")
             sql += " ORDER BY bm25(catalog_fts) LIMIT ?"
-            params.append(max(limit * 4, limit))
+            params.append(fetch_cap)
             return conn.execute(sql, params).fetchall()
 
         if tokens:
-            and_expr = " ".join(f"{t}*" for t in tokens)
-            try:
-                rows = _run_fts(and_expr)
-            except sqlite3.OperationalError:
-                rows = []
-            if not rows and len(tokens) > 1:
-                or_expr = " OR ".join(f"{t}*" for t in tokens)
+            seen_keys: set[tuple[str, int]] = set()
+            fts_stages = [
+                " ".join(f'"{t}"' for t in tokens),
+                " ".join(f'"{t}"*' for t in tokens),
+            ]
+            if len(tokens) > 1:
+                fts_stages.extend([
+                    " OR ".join(f'"{t}"' for t in tokens),
+                    " OR ".join(f'"{t}"*' for t in tokens),
+                ])
+            for expr in fts_stages:
+                if len(rows) >= fetch_cap:
+                    break
                 try:
-                    rows = _run_fts(or_expr)
+                    batch = _run_fts(expr)
                 except sqlite3.OperationalError:
-                    rows = []
+                    batch = []
+                for r in batch:
+                    key = (r[0], r[1])
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        rows.append(r)
+                        if len(rows) >= fetch_cap:
+                            break
 
         if not rows:
             like_sql = (
@@ -556,6 +595,8 @@ def search_catalog(
             if kind:
                 like_sql += " AND kind = ?"
                 like_params.append(kind)
+                if kind == "interaction":
+                    like_sql += " AND class_name NOT LIKE '%SituationGoal%'"
             if target_type:
                 like_sql += " AND target_type = ?"
                 like_params.append(target_type)
@@ -563,7 +604,7 @@ def search_catalog(
                 like_sql += " AND source LIKE ?"
                 like_params.append(f"%{source}%")
             like_sql += " LIMIT ?"
-            like_params.append(max(limit * 4, limit))
+            like_params.append(fetch_cap)
             rows = conn.execute(like_sql, like_params).fetchall()
 
         formatted = [_format_row(r) for r in rows]
@@ -610,6 +651,15 @@ _STARTER_RECORDS: list[dict] = [
     {"record": "tuning", "kind": "interaction", "instance": 31564, "name": "sit_On_Sofa",
      "display_name": "Sit", "class_name": "SuperInteraction", "target_type": "object",
      "tags": ["Sit", "Sofa", "Chair", "Posture"], "source": "vanilla:seed"},
+    {"record": "tuning", "kind": "interaction", "instance": 288609, "name": "seating_Sit_Bed_YAE",
+     "display_name": "Sit on Bed", "class_name": "SuperInteraction", "target_type": "object",
+     "tags": ["Sit", "Bed", "Seating", "Posture", "YOUNGADULT", "ADULT", "ELDER"], "source": "vanilla:seed"},
+    {"record": "tuning", "kind": "interaction", "instance": 74779, "name": "seating_Sit_single",
+     "display_name": "Sit", "class_name": "SuperInteraction", "target_type": "object",
+     "tags": ["Sit", "Chair", "Sofa", "Bed", "Seating"], "source": "vanilla:seed"},
+    {"record": "tuning", "kind": "interaction", "instance": 13091, "name": "bed_Nap",
+     "display_name": "Nap", "class_name": "SuperInteraction", "target_type": "object",
+     "tags": ["Bed", "Nap", "Sleep", "Rest"], "source": "vanilla:seed"},
     {"record": "tuning", "kind": "interaction", "instance": 25801, "name": "mixer_social_WaveHello",
      "display_name": "Wave Hello", "class_name": "SocialMixerInteraction", "target_type": "sim",
      "tags": ["Wave", "Greeting", "Friendly", "Gesture"], "source": "vanilla:seed"},

@@ -24,6 +24,7 @@ from .cards import (
 )
 from .config import ProviderConfig, RoleplayConfig, TierModelConfig, resolve_home
 from .llm_client import LLMClient, OpenAICompatClient
+from .systemone import SystemOneClient
 from .memory import (
     SessionStore,
     TurnRecord,
@@ -58,7 +59,12 @@ RP_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "execute_sim_actions",
-            "description": "Dispatch resolved Tuning IDs / animations to Persona Sim and/or Character Sim(s).",
+            "description": (
+                "Dispatch resolved Tuning IDs / animations to Persona Sim and/or Character Sim(s). "
+                "For object interactions, pass target_object_id (from [Live Sims 4 Scene]) or "
+                "target_object_tag (e.g. 'bed', 'sofa', 'chair') plus intent (e.g. 'sit', 'nap'), "
+                "and prefer affordances listed directly on the nearby object or matching the Sim's age."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -73,6 +79,10 @@ RP_TOOL_SCHEMAS: list[dict[str, Any]] = [
                                 "target_sim_id": {"type": "integer"},
                                 "target_object_id": {"type": "integer"},
                                 "target_object_tag": {"type": "string"},
+                                "intent": {
+                                    "type": "string",
+                                    "description": "Short action verb/intent (e.g. 'sit', 'nap', 'drink') for live affordance adaptation.",
+                                },
                                 "fallback_gesture": {"type": "string"},
                                 "fallback_affordance_id": {"type": "integer"},
                             },
@@ -150,11 +160,13 @@ class RoleplayHarness:
         bridge: BridgeRPCClient,
         home: Path | str | None = None,
         llm: LLMClient | None = None,
+        systemone: SystemOneClient | None = None,
     ) -> None:
         self.config = config
         self.bridge = bridge
         self.home = resolve_home(home)
         self.llm: LLMClient = llm or OpenAICompatClient()
+        self.systemone: SystemOneClient = systemone or SystemOneClient()
         catalog.seed_builtin_fallback_catalog()
 
     def _load_persona(self, persona_id: str | None) -> PersonaProfile:
@@ -179,13 +191,19 @@ class RoleplayHarness:
         sim_lines = []
         for s in sims:
             sim_lines.append(
-                f"- {s.get('name')} (sim_id={s.get('sim_id')}): mood={s.get('mood')}, "
+                f"- {s.get('name')} (sim_id={s.get('sim_id')}, age={s.get('age')}): mood={s.get('mood')}, "
                 f"posture={s.get('posture')}, friendship={s.get('friendship')}, romance={s.get('romance')}"
             )
-        obj_tags = ", ".join(
-            f"{o.get('name')}[id={o.get('object_id')},tags={','.join(o.get('tags') or [])}]"
-            for o in objs[:12]
-        )
+        obj_parts = []
+        for o in objs[:20]:
+            tags_str = ",".join(str(t) for t in (o.get("tags") or [])[:6])
+            affs = o.get("affordances") or []
+            acts_part = ""
+            if affs:
+                acts_str = ",".join(f"{a.get('name')}:{a.get('id')}" for a in affs[:4])
+                acts_part = f",acts={acts_str}"
+            obj_parts.append(f"{o.get('name')}[id={o.get('object_id')},tags={tags_str}{acts_part}]")
+        obj_tags = ", ".join(obj_parts)
         return (
             f"Persona Sim ID: {persona_sim_id}\n"
             f"Character Sim ID: {target_sim_id}\n"
@@ -199,18 +217,32 @@ class RoleplayHarness:
     def _pre_resolve_catalog(self, decision: RouterDecision) -> str:
         lines: list[str] = []
         seen: set[tuple[str, int]] = set()
-        for cue in decision.action_cues:
-            q = cue.requires_object or cue.intent
-            res = catalog.search_catalog(q, kind="interaction", limit=4)
-            for hit in res.get("results") or []:
+        age_tags_set = {"TODDLER", "CHILD", "TEEN", "YOUNGADULT", "ADULT", "ELDER"}
+
+        def _append_hits(hits: list[dict[str, Any]]) -> None:
+            for hit in hits:
                 key = (hit["kind"], hit["id"])
                 if key in seen:
                     continue
                 seen.add(key)
+                ages = [str(t) for t in (hit.get("tags") or []) if str(t).upper() in age_tags_set]
+                age_note = f" ages={','.join(ages)}" if ages else ""
                 lines.append(
                     f"- {hit['kind']} id={hit['id']} name={hit['name']} "
-                    f"display={hit['display_name']!r} target={hit['target_type']}"
+                    f"display={hit['display_name']!r} target={hit['target_type']}{age_note}"
                 )
+
+        for cue in decision.action_cues:
+            if cue.requires_object and cue.requires_object.lower() not in cue.intent.lower():
+                combined_q = f"{cue.intent} {cue.requires_object}"
+            else:
+                combined_q = cue.intent or (cue.requires_object or "")
+            res = catalog.search_catalog(combined_q, kind="interaction", limit=5)
+            hits = res.get("results") or []
+            _append_hits(hits)
+            if len(hits) < 2 and cue.requires_object:
+                extra = catalog.search_catalog(cue.requires_object, kind="interaction", limit=3)
+                _append_hits(extra.get("results") or [])
         if decision.needs_state_mutation:
             for hit in catalog.search_catalog("happy flirty", kind="buff", limit=3).get("results") or []:
                 lines.append(f"- buff id={hit['id']} name={hit['name']} display={hit['display_name']!r}")
@@ -417,6 +449,291 @@ class RoleplayHarness:
             action_error,
         )
 
+    def _gather_jev_action_candidates(
+        self,
+        *,
+        player_text: str,
+        scene: dict[str, Any],
+        decision: RouterDecision,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        interactions: list[dict[str, Any]] = []
+        seen_inter: set[int] = set()
+
+        def _add_interactions(query: str, limit: int) -> None:
+            if not query.strip() or len(interactions) >= 40:
+                return
+            hits = catalog.search_catalog(query, kind="interaction", limit=limit).get("results") or []
+            for hit in hits:
+                hid = int(hit["id"])
+                if hid not in seen_inter:
+                    seen_inter.add(hid)
+                    interactions.append(hit)
+                    if len(interactions) >= 40:
+                        break
+
+        for cue in decision.action_cues:
+            _add_interactions(cue.requires_object or cue.intent, 6)
+        _add_interactions(player_text, 8)
+        for obj in (scene.get("nearby_objects") or [])[:4]:
+            _add_interactions(str(obj.get("name") or ""), 2)
+        _add_interactions("smile chat hug flirt wave nod sit drink", 10)
+
+        buffs: list[dict[str, Any]] = []
+        seen_buffs: set[int] = set()
+
+        def _add_buffs(query: str, limit: int) -> None:
+            if not query.strip() or len(buffs) >= 12:
+                return
+            hits = catalog.search_catalog(query, kind="buff", limit=limit).get("results") or []
+            for hit in hits:
+                hid = int(hit["id"])
+                if hid not in seen_buffs:
+                    seen_buffs.add(hid)
+                    buffs.append(hit)
+                    if len(buffs) >= 12:
+                        break
+
+        _add_buffs(player_text, 4)
+        _add_buffs("happy flirty confident sad embarrassed", 10)
+        return interactions, buffs
+
+    @staticmethod
+    def _build_sim_action_payload(
+        hit: dict[str, Any],
+        *,
+        actor_sim_id: int,
+        other_sim_id: int,
+        scene: dict[str, Any],
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "sim_id": actor_sim_id,
+            "affordance_id": int(hit["id"]),
+            "fallback_gesture": "mixer_social_Smile",
+            "fallback_affordance_id": 25824,
+        }
+        target_type = str(hit.get("target_type") or "")
+        if target_type == "object":
+            hit_words = {
+                w.lower()
+                for w in (
+                    str(hit.get("display_name") or "").split()
+                    + str(hit.get("name") or "").replace("_", " ").split()
+                    + [str(t) for t in (hit.get("tags") or [])]
+                )
+                if len(w) >= 3
+            }
+            matched_obj_id = None
+            for obj in scene.get("nearby_objects") or []:
+                obj_blob = " ".join(
+                    [str(obj.get("name") or "")] + [str(t) for t in (obj.get("tags") or [])]
+                ).lower()
+                if any(tok in obj_blob for tok in hit_words):
+                    matched_obj_id = obj.get("object_id")
+                    break
+            if matched_obj_id is not None:
+                payload["target_object_id"] = int(matched_obj_id)
+            else:
+                tags = [str(t).lower() for t in (hit.get("tags") or []) if str(t).strip()]
+                payload["target_object_tag"] = tags[0] if tags else str(hit.get("display_name") or "").lower()
+        elif target_type == "sim":
+            payload["target_sim_id"] = other_sim_id
+        return payload
+
+    async def _run_jev_action_selector(
+        self,
+        *,
+        player_text: str,
+        scene: dict[str, Any],
+        p_sim_id: int,
+        c_sim_id: int,
+        decision: RouterDecision,
+        history: list[TurnRecord],
+        persona: PersonaProfile,
+        card: CharacterCard,
+        tier_cfg: TierModelConfig,
+        provider_cfg: ProviderConfig,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str, str, dict[str, int], str]:
+        # Action gate: skip System One call on pure casual banter with no cues or mood shifts.
+        if not decision.needs_action and not decision.needs_state_mutation and not decision.action_cues:
+            return (
+                [],
+                [],
+                tier_cfg.model,
+                tier_cfg.provider,
+                {"prompt_tokens": 0, "completion_tokens": 0},
+                "",
+            )
+
+        actions_dispatched: list[dict[str, Any]] = []
+        mutations_applied: list[dict[str, Any]] = []
+        try:
+            interactions, buffs = self._gather_jev_action_candidates(
+                player_text=player_text,
+                scene=scene,
+                decision=decision,
+            )
+            inter_by_key = {f"id_{int(h['id'])}": h for h in interactions}
+            buff_by_key = {f"id_{int(b['id'])}": int(b["id"]) for b in buffs}
+
+            state = {
+                "persona": {"name": persona.name, "sim_id": p_sim_id},
+                "character": {"name": card.name, "sim_id": c_sim_id},
+                "player_input": player_text,
+                "recent_turns": [f"{t.speaker}: {t.content}" for t in history[-4:]],
+                "lot": (scene.get("lot") or {}).get("name", "Lot"),
+                "nearby_objects": [
+                    {
+                        "object_id": o.get("object_id"),
+                        "name": o.get("name"),
+                        "tags": o.get("tags") or [],
+                    }
+                    for o in (scene.get("nearby_objects") or [])[:12]
+                ],
+                "adapters": scene.get("adapters") or [],
+                "router_hints": {
+                    "interaction_type": decision.interaction_type,
+                    "needs_action": decision.needs_action,
+                    "needs_state_mutation": decision.needs_state_mutation,
+                    "emotional_intensity": decision.emotional_intensity,
+                    "action_cues": [c.model_dump() for c in decision.action_cues],
+                },
+            }
+
+            inter_options = {
+                f"id_{int(h['id'])}": f"{h['display_name']} ({h['name']}, target={h['target_type']})"
+                for h in interactions
+            }
+            buff_options = {
+                f"id_{int(b['id'])}": f"{b['display_name']} ({b['name']})"
+                for b in buffs
+            }
+            questions: dict[str, dict[str, Any]] = {
+                "persona_action": {
+                    "type": "choice",
+                    "instructions": f"Pick the physical Sims 4 interaction for {persona.name}, or none.",
+                    "criteria": {
+                        "none": "No physical action for the player Sim",
+                        **inter_options,
+                    },
+                },
+                "character_action": {
+                    "type": "choice",
+                    "instructions": f"Pick the physical Sims 4 interaction for {card.name}, or none.",
+                    "criteria": {
+                        "none": "No physical action for the character Sim",
+                        **inter_options,
+                    },
+                },
+                "character_buff": {
+                    "type": "choice",
+                    "instructions": f"Pick a mood buff for {card.name} matching this turn, or none.",
+                    "criteria": {
+                        "none": "No mood buff change",
+                        **buff_options,
+                    },
+                },
+                "friendship_delta": {
+                    "type": "choice",
+                    "instructions": "Select how friendship changes on this turn.",
+                    "criteria": {
+                        "down": "Unfriendly, rude, or tense (-4)",
+                        "none": "Neutral friendship (0)",
+                        "up_small": "Warm or friendly (+3)",
+                        "up_large": "Deeply bonding (+7)",
+                    },
+                },
+                "romance_delta": {
+                    "type": "choice",
+                    "instructions": "Select how romance changes on this turn.",
+                    "criteria": {
+                        "down": "Rejection or awkward romance (-4)",
+                        "none": "Non-romantic (0)",
+                        "up_small": "Flirty or affectionate (+4)",
+                        "up_large": "Passionate or romantic milestone (+9)",
+                    },
+                },
+            }
+
+            resp = await self.systemone.decide(
+                provider=provider_cfg,
+                tier=tier_cfg,
+                state=state,
+                questions=questions,
+            )
+            answers = resp.answers
+
+            chosen_actions: list[dict[str, Any]] = []
+            p_choice = answers.get("persona_action").choice if "persona_action" in answers else None
+            if p_choice and p_choice in inter_by_key:
+                chosen_actions.append(
+                    self._build_sim_action_payload(
+                        inter_by_key[p_choice],
+                        actor_sim_id=p_sim_id,
+                        other_sim_id=c_sim_id,
+                        scene=scene,
+                    )
+                )
+            c_choice = answers.get("character_action").choice if "character_action" in answers else None
+            if c_choice and c_choice in inter_by_key:
+                chosen_actions.append(
+                    self._build_sim_action_payload(
+                        inter_by_key[c_choice],
+                        actor_sim_id=c_sim_id,
+                        other_sim_id=p_sim_id,
+                        scene=scene,
+                    )
+                )
+
+            if chosen_actions:
+                act_out = await self._run_tool("execute_sim_actions", {"actions": chosen_actions})
+                actions_dispatched.extend(act_out.get("results") or chosen_actions)
+
+            f_map = {"down": -4, "none": 0, "up_small": 3, "up_large": 7}
+            r_map = {"down": -4, "none": 0, "up_small": 4, "up_large": 9}
+            f_choice = (answers.get("friendship_delta").choice if "friendship_delta" in answers else None) or "none"
+            r_choice = (answers.get("romance_delta").choice if "romance_delta" in answers else None) or "none"
+            f_val = f_map.get(f_choice, 0)
+            r_val = r_map.get(r_choice, 0)
+
+            rel_deltas: dict[str, int] = {}
+            if f_val:
+                rel_deltas["friendship"] = f_val
+            if r_val:
+                rel_deltas["romance"] = r_val
+
+            b_choice = answers.get("character_buff").choice if "character_buff" in answers else None
+            add_buffs = [buff_by_key[b_choice]] if b_choice and b_choice in buff_by_key else []
+
+            if rel_deltas or add_buffs:
+                mut_args: dict[str, Any] = {
+                    "sim_id": c_sim_id,
+                    "target_sim_id": p_sim_id,
+                }
+                if rel_deltas:
+                    mut_args["relationship_deltas"] = rel_deltas
+                if add_buffs:
+                    mut_args["add_buffs"] = add_buffs
+                mut_out = await self._run_tool("mutate_game_state", mut_args)
+                mutations_applied.append(mut_out)
+
+            return (
+                actions_dispatched,
+                mutations_applied,
+                resp.model or tier_cfg.model,
+                tier_cfg.provider,
+                dict(resp.usage or {}),
+                "",
+            )
+        except Exception as exc:  # noqa: BLE001 - isolate action errors from dialogue stream
+            return (
+                actions_dispatched,
+                mutations_applied,
+                tier_cfg.model,
+                tier_cfg.provider,
+                {"prompt_tokens": 0, "completion_tokens": 0},
+                f"{type(exc).__name__}: {exc}",
+            )
+
     async def process_turn(
         self,
         player_text: str,
@@ -434,12 +751,26 @@ class RoleplayHarness:
 
         scene = await self.bridge.call_async(
             "get_scene_context",
-            {"actor_sim_id": p_sim_id, "target_sim_id": c_sim_id, "radius": 12.0},
+            {"actor_sim_id": p_sim_id, "target_sim_id": c_sim_id, "radius": 16.0},
         )
-        if not scene.get("ok"):
+        if scene.get("ok") is False or (not scene.get("ok") and "sims" not in scene):
             scene = {"ok": True, "lot": {"name": "Offline Lot"}, "sims": [], "nearby_objects": [], "adapters": []}
 
-        decision = await classify_turn(player_text, scene, self.config, self.llm)
+        scene_sims = scene.get("sims") or []
+        live_ids = [int(s["sim_id"]) for s in scene_sims if s.get("sim_id")]
+        if live_ids:
+            if p_sim_id not in live_ids:
+                p_sim_id = live_ids[0]
+            if c_sim_id not in live_ids:
+                c_sim_id = next((sid for sid in live_ids if sid != p_sim_id), live_ids[0])
+
+        decision = await classify_turn(
+            player_text,
+            scene,
+            self.config,
+            self.llm,
+            systemone=self.systemone,
+        )
 
         session_key = f"{persona.persona_id}__{card.card_id}"
         store = SessionStore(session_key, self.home)
@@ -506,6 +837,26 @@ class RoleplayHarness:
         action_tier = profile.action_recognizer
         action_provider = self._resolve_provider(action_tier.provider)
 
+        if action_provider.protocol == "systemone":
+            action_coro = self._run_jev_action_selector(
+                player_text=player_text,
+                scene=scene,
+                p_sim_id=p_sim_id,
+                c_sim_id=c_sim_id,
+                decision=decision,
+                history=history,
+                persona=persona,
+                card=card,
+                tier_cfg=action_tier,
+                provider_cfg=action_provider,
+            )
+        else:
+            action_coro = self._run_action_recognizer(
+                messages=action_messages,
+                tier_cfg=action_tier,
+                provider_cfg=action_provider,
+            )
+
         (final_text, model_used, provider_used, dlg_usage), (
             actions_dispatched,
             mutations_applied,
@@ -519,11 +870,7 @@ class RoleplayHarness:
                 tier_cfg=dialogue_tier,
                 provider_cfg=dialogue_provider,
             ),
-            self._run_action_recognizer(
-                messages=action_messages,
-                tier_cfg=action_tier,
-                provider_cfg=action_provider,
-            ),
+            action_coro,
         )
 
         total_prompt = int(dlg_usage.get("prompt_tokens", 0)) + int(act_usage.get("prompt_tokens", 0))

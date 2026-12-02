@@ -633,7 +633,7 @@ def _menu(console) -> None:
         ("4", "Change port", "8", "Extract tuning + TDESC  (ts4-extract)"),
         ("9", "Update server & TUI", "d", "Decompile game scripts  (ts4-extract)"),
         ("r", "Start Roleplay Daemon", "b", "Build & deploy mod  (Mods/Sims4ST)"),
-        ("m", "Select NanoGPT models", "q", "Quit"),
+        ("m", "Select NanoGPT / Jev models", "q", "Quit"),
     ]
     table = Table.grid(padding=(0, 1))
     table.add_column(justify="right", style="bold cyan", width=1)
@@ -712,19 +712,26 @@ def update_installation(restart_service: bool = True,
     }
 
 
-def _required_api_key_env(rp_cfg, profile_name: str) -> str | None:
-    """Return the first required provider API key env var for a routing profile."""
+def _required_api_key_envs(rp_cfg, profile_name: str) -> list[str]:
+    """Return unique required provider API key env vars across all profile tiers."""
     profile = rp_cfg.profiles.get(profile_name)
     if profile is None:
-        return None
+        return []
+    seen: list[str] = []
     for tier_name in ("router", "action_recognizer", "cheap", "standard", "premium", "summarizer"):
         tier = getattr(profile, tier_name, None)
         if tier is None:
             continue
         provider = rp_cfg.providers.get(tier.provider)
-        if provider is not None and provider.api_key_env:
-            return provider.api_key_env
-    return None
+        if provider is not None and provider.api_key_env and provider.api_key_env not in seen:
+            seen.append(provider.api_key_env)
+    return seen
+
+
+def _required_api_key_env(rp_cfg, profile_name: str) -> str | None:
+    """Return the first required provider API key env var for a routing profile."""
+    envs = _required_api_key_envs(rp_cfg, profile_name)
+    return envs[0] if envs else None
 
 
 def deploy_roleplay_mod(config: dict, reply_ui_mode: str = "hud") -> dict:
@@ -760,19 +767,20 @@ def run_roleplay_daemon_tui(console, home: Path | str | None = None) -> int:
     console.print(f"[dim]Roleplay config:[/dim] {rp_home / 'config.toml'}")
     chosen = Prompt.ask("Profile", choices=profile_names, default=default_profile)
 
-    key_env = _required_api_key_env(rp_cfg, chosen)
-    if key_env and not os.environ.get(key_env, "").strip():
-        entered = Prompt.ask(
-            f"{key_env} (saved to {rp_home / '.env'}; leave blank for dry_run)",
-            password=True,
-            default="",
-        )
-        if entered and entered.strip():
-            save_env_var(key_env, entered.strip(), rp_home)
-            console.print(f"[green]Saved {key_env} to {rp_home / '.env'} (0600)[/green]")
-        else:
-            chosen = "dry_run"
-            console.print("[yellow]No API key entered; starting in dry_run mode.[/yellow]")
+    for key_env in _required_api_key_envs(rp_cfg, chosen):
+        if not os.environ.get(key_env, "").strip():
+            entered = Prompt.ask(
+                f"{key_env} (saved to {rp_home / '.env'}; leave blank for dry_run)",
+                password=True,
+                default="",
+            )
+            if entered and entered.strip():
+                save_env_var(key_env, entered.strip(), rp_home)
+                console.print(f"[green]Saved {key_env} to {rp_home / '.env'} (0600)[/green]")
+            else:
+                chosen = "dry_run"
+                console.print("[yellow]No API key entered; starting in dry_run mode.[/yellow]")
+                break
 
     use_hud = Prompt.ask("Launch floating HUD chat bar?", choices=["yes", "no"], default="yes")
     argv = ["--home", str(rp_home), "--profile", chosen]
@@ -975,7 +983,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--roleplay", action="store_true",
                         help="prompt for API key if needed and start sims4-st-daemon")
     parser.add_argument("--models", action="store_true",
-                        help="fetch NanoGPT models and configure routing tiers")
+                        help="fetch NanoGPT / TypeSafe Jev models and configure routing tiers")
     parser.add_argument("--deploy-mod", action="store_true",
                         help="build and deploy Sims 4-ST bridge files into Mods/Sims4ST")
     parser.add_argument("--print-client-config", action="store_true",

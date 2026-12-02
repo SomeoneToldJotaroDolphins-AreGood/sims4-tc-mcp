@@ -16,6 +16,7 @@ DEFAULT_HOME = Path.home() / ".config" / "sims4-st"
 class ProviderConfig(BaseModel):
     base_url: str
     api_key_env: str = ""
+    protocol: Literal["openai", "systemone"] = "openai"
     default_headers: dict[str, str] = Field(default_factory=dict)
 
 
@@ -90,6 +91,11 @@ def default_config() -> RoleplayConfig:
                 base_url="https://nano-gpt.com/api/v1",
                 api_key_env="NANOGPT_API_KEY",
             ),
+            "typesafe": ProviderConfig(
+                base_url="https://api.typesafe.ai/v1",
+                api_key_env="TYPESAFE_API_KEY",
+                protocol="systemone",
+            ),
             "ollama": ProviderConfig(
                 base_url="http://127.0.0.1:11434/v1",
                 api_key_env="",
@@ -150,6 +156,46 @@ def default_config() -> RoleplayConfig:
                     model="gpt-4o-mini",
                     temperature=0.1,
                     max_tokens=512,
+                ),
+                cheap=TierModelConfig(
+                    provider="nanogpt",
+                    model="gpt-4o-mini",
+                    temperature=0.75,
+                    max_tokens=450,
+                ),
+                standard=TierModelConfig(
+                    provider="nanogpt",
+                    model="deepseek-chat",
+                    temperature=0.8,
+                    max_tokens=600,
+                ),
+                premium=TierModelConfig(
+                    provider="nanogpt",
+                    model="claude-3-7-sonnet-20250219",
+                    temperature=0.85,
+                    max_tokens=700,
+                ),
+                summarizer=TierModelConfig(
+                    provider="nanogpt",
+                    model="gpt-4o-mini",
+                    temperature=0.2,
+                    max_tokens=300,
+                ),
+            ),
+            "nanogpt_jev": RoutingProfileConfig(
+                router=TierModelConfig(
+                    provider="typesafe",
+                    model="jev-latest",
+                    temperature=0.0,
+                    max_tokens=1,
+                    timeout_s=15.0,
+                ),
+                action_recognizer=TierModelConfig(
+                    provider="typesafe",
+                    model="jev-latest",
+                    temperature=0.0,
+                    max_tokens=1,
+                    timeout_s=15.0,
                 ),
                 cheap=TierModelConfig(
                     provider="nanogpt",
@@ -305,6 +351,8 @@ def dump_config_toml(cfg: RoleplayConfig) -> str:
             f"base_url = {_toml_value(prov.base_url)}",
             f"api_key_env = {_toml_value(prov.api_key_env)}",
         ])
+        if prov.protocol != "openai":
+            lines.append(f"protocol = {_toml_value(prov.protocol)}")
         if prov.default_headers:
             lines.append(f"default_headers = {_toml_value(prov.default_headers)}")
 

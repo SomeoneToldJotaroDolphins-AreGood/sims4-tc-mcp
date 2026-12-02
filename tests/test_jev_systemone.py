@@ -1,0 +1,268 @@
+"""Tests for TypeSafe AI System One ("Jev") router & parallel choice action selection."""
+
+from __future__ import annotations
+
+import asyncio
+
+from sims4_mcp.live_bridge.mock_bridge import MockWorldState
+from sims4_mcp.live_bridge.session_client import BridgeRPCClient
+from sims4_mcp.roleplay.config import ProviderConfig, TierModelConfig, init_workspace, load_config
+from sims4_mcp.roleplay.harness import RoleplayHarness
+from sims4_mcp.roleplay.llm_client import LLMResponse
+from sims4_mcp.roleplay.systemone import SystemOneClient
+
+
+def test_systemone_client_request_and_response_parsing(monkeypatch):
+    monkeypatch.setenv("TYPESAFE_API_KEY", "jv-live-test")
+    seen: list[dict] = []
+
+    def fake_transport(url, headers, body, timeout_s):
+        seen.append({"url": url, "headers": headers, "body": body, "timeout_s": timeout_s})
+        return {
+            "model": "jev-1.14.0",
+            "answers": {
+                "recommended_tier": {
+                    "type": "choice",
+                    "choice": "premium",
+                    "probabilities": {"cheap": 0.05, "standard": 0.15, "premium": 0.80},
+                    "confidence": 0.80,
+                },
+                "needs_action": {"type": "noul", "noul": 0.94},
+                "emotional_intensity": {"type": "score", "score": 2.75},
+            },
+            "usage": {"input_tokens": 180, "output_tokens": 9},
+        }
+
+    client = SystemOneClient(transport=fake_transport)
+    resp = asyncio.run(
+        client.decide(
+            provider=ProviderConfig(
+                base_url="https://api.typesafe.ai/v1/",
+                api_key_env="TYPESAFE_API_KEY",
+                protocol="systemone",
+            ),
+            tier=TierModelConfig(provider="typesafe", model="jev-latest", timeout_s=12.0),
+            state={"player_input": "*kisses her cheek*"},
+            questions={"needs_action": {"type": "noul", "instructions": "Action?"}},
+        )
+    )
+
+    assert len(seen) == 1
+    assert seen[0]["url"] == "https://api.typesafe.ai/v1/systemone"
+    assert seen[0]["headers"]["Authorization"] == "Bearer jv-live-test"
+    assert seen[0]["body"]["model"] == "jev-latest"
+    assert resp.model == "jev-1.14.0"
+    assert resp.answers["recommended_tier"].choice == "premium"
+    assert resp.answers["needs_action"].noul == 0.94
+    assert resp.answers["emotional_intensity"].score == 2.75
+    assert resp.usage == {"prompt_tokens": 180, "completion_tokens": 9}
+
+
+def test_jev_router_and_parallel_choice_action_selection(tmp_path, monkeypatch):
+    monkeypatch.setenv("TYPESAFE_API_KEY", "jv-test-key")
+    monkeypatch.setenv("NANOGPT_API_KEY", "ng-test-key")
+
+    home = init_workspace(tmp_path / "st_jev_parallel")
+    cfg = load_config(home)
+    cfg.active_profile = "nanogpt_jev"
+    cfg.profiles["nanogpt_jev"].standard.model = "dialogue-prose-model"
+
+    world = MockWorldState()
+    bridge = BridgeRPCClient()
+    bridge.bind_local_handler(world.handle_rpc)
+
+    class BarrierCoordination:
+        def __init__(self) -> None:
+            self.in_flight = 0
+            self.max_in_flight = 0
+            self.barrier = asyncio.Barrier(2)
+            self.sys_calls: list[dict] = []
+            self.llm_calls: list[dict] = []
+
+    coord = BarrierCoordination()
+
+    async def sys_decide(*, provider, tier, state, questions):
+        coord.sys_calls.append({"url": provider.base_url, "model": tier.model, "questions": questions})
+        # Distinguish Router call vs parallel Action Selection call
+        if "recommended_tier" in questions:
+            from sims4_mcp.roleplay.systemone import SystemOneAnswer, SystemOneResponse
+
+            return SystemOneResponse(
+                model="jev-latest",
+                provider="typesafe",
+                answers={
+                    "interaction_type": SystemOneAnswer(type="choice", choice="physical_scene"),
+                    "recommended_tier": SystemOneAnswer(type="choice", choice="standard"),
+                    "needs_action": SystemOneAnswer(type="noul", noul=0.96),
+                    "needs_state_mutation": SystemOneAnswer(type="noul", noul=0.89),
+                    "emotional_intensity": SystemOneAnswer(type="score", score=2.4),
+                },
+                usage={"prompt_tokens": 100, "completion_tokens": 0},
+            )
+
+        # Action Selector call runs in parallel with Dialogue Writer
+        coord.in_flight += 1
+        coord.max_in_flight = max(coord.max_in_flight, coord.in_flight)
+        try:
+            await asyncio.wait_for(coord.barrier.wait(), timeout=2.0)
+        finally:
+            coord.in_flight -= 1
+
+        # Pick valid catalog choices presented to Jev
+        assert "id_13328" in questions["persona_action"]["criteria"]
+        assert "id_25824" in questions["character_action"]["criteria"]
+        assert "id_12488" in questions["character_buff"]["criteria"]
+        from sims4_mcp.roleplay.systemone import SystemOneAnswer, SystemOneResponse
+
+        return SystemOneResponse(
+            model="jev-latest",
+            provider="typesafe",
+            answers={
+                "persona_action": SystemOneAnswer(type="choice", choice="id_13328"),
+                "character_action": SystemOneAnswer(type="choice", choice="id_25824"),
+                "character_buff": SystemOneAnswer(type="choice", choice="id_12488"),
+                "friendship_delta": SystemOneAnswer(type="choice", choice="up_small"),
+                "romance_delta": SystemOneAnswer(type="choice", choice="up_small"),
+            },
+            usage={"prompt_tokens": 220, "completion_tokens": 0},
+        )
+
+    class ParallelDialogueLLM:
+        async def chat(self, provider, tier, messages, tools=None, response_format=None):
+            coord.llm_calls.append({"model": tier.model, "tools": tools})
+            coord.in_flight += 1
+            coord.max_in_flight = max(coord.max_in_flight, coord.in_flight)
+            try:
+                await asyncio.wait_for(coord.barrier.wait(), timeout=2.0)
+            finally:
+                coord.in_flight -= 1
+            return LLMResponse(
+                content='*smiles across the counter* "That water looks refreshing."',
+                model=tier.model,
+                provider=tier.provider,
+                usage={"prompt_tokens": 80, "completion_tokens": 18},
+            )
+
+    sys_client = SystemOneClient()
+    sys_client.decide = sys_decide  # type: ignore[method-assign]
+
+    harness = RoleplayHarness(
+        cfg,
+        bridge,
+        home=home,
+        llm=ParallelDialogueLLM(),
+        systemone=sys_client,
+    )
+    res = asyncio.run(harness.process_turn('*drinks water and grins* "Hey Jane!"', suppress_game_reply=True))
+
+    assert coord.max_in_flight == 2
+    assert len(coord.sys_calls) == 2
+    assert len(coord.llm_calls) == 1
+    assert coord.llm_calls[0]["tools"] is None
+    assert res.router_decision.interaction_type == "physical_scene"
+    assert res.router_decision.needs_action is True
+    assert res.router_decision.emotional_intensity == 2.4
+    assert res.model_used == "dialogue-prose-model"
+    assert res.action_model_used == "jev-latest"
+    assert res.action_provider_used == "typesafe"
+    assert res.action_error == ""
+    assert any(a.get("target_object") == "Water Glass" for a in res.actions_dispatched)
+    assert world.sims[2001].friendship == 38  # 35 + 3 (up_small)
+    assert world.sims[2001].romance == 14     # 10 + 4 (up_small)
+    assert 12488 in world.sims[2001].buffs
+    assert res.usage == {"prompt_tokens": 300, "completion_tokens": 18}
+
+
+def test_jev_action_gate_skips_action_call_on_pure_banter(tmp_path):
+    from sims4_mcp.roleplay.systemone import SystemOneAnswer, SystemOneResponse
+
+    home = init_workspace(tmp_path / "st_jev_gate")
+    cfg = load_config(home)
+    cfg.active_profile = "nanogpt_jev"
+
+    world = MockWorldState()
+    bridge = BridgeRPCClient()
+    bridge.bind_local_handler(world.handle_rpc)
+
+    sys_calls: list[dict] = []
+
+    async def sys_decide(*, provider, tier, state, questions):
+        sys_calls.append({"questions": questions})
+        return SystemOneResponse(
+            model="jev-latest",
+            provider="typesafe",
+            answers={
+                "interaction_type": SystemOneAnswer(type="choice", choice="casual_banter"),
+                "recommended_tier": SystemOneAnswer(type="choice", choice="cheap"),
+                "needs_action": SystemOneAnswer(type="noul", noul=0.05),
+                "needs_state_mutation": SystemOneAnswer(type="noul", noul=0.04),
+                "emotional_intensity": SystemOneAnswer(type="score", score=0.2),
+            },
+        )
+
+    class CheapDialogueLLM:
+        async def chat(self, provider, tier, messages, tools=None, response_format=None):
+            return LLMResponse(
+                content='"Not bad! Just enjoying the afternoon."',
+                model=tier.model,
+                provider=tier.provider,
+                usage={"prompt_tokens": 25, "completion_tokens": 10},
+            )
+
+    sys_client = SystemOneClient()
+    sys_client.decide = sys_decide  # type: ignore[method-assign]
+
+    harness = RoleplayHarness(cfg, bridge, home=home, llm=CheapDialogueLLM(), systemone=sys_client)
+    res = asyncio.run(harness.process_turn("How is your afternoon going?", suppress_game_reply=True))
+
+    # Only the router System One call runs; action selection is cleanly gated out.
+    assert len(sys_calls) == 1
+    assert res.router_decision.interaction_type == "casual_banter"
+    assert res.router_decision.needs_action is False
+    assert res.actions_dispatched == []
+    assert res.mutations_applied == []
+    assert res.action_error == ""
+    assert res.reply_text == '"Not bad! Just enjoying the afternoon."'
+
+
+def test_jev_action_selector_error_isolated_from_dialogue(tmp_path):
+    from sims4_mcp.roleplay.systemone import SystemOneAnswer, SystemOneResponse
+
+    home = init_workspace(tmp_path / "st_jev_err")
+    cfg = load_config(home)
+    cfg.active_profile = "nanogpt_jev"
+    cfg.profiles["nanogpt_jev"].standard.model = "dialogue-prose-model"
+
+    world = MockWorldState()
+    bridge = BridgeRPCClient()
+    bridge.bind_local_handler(world.handle_rpc)
+
+    async def sys_decide(*, provider, tier, state, questions):
+        if "recommended_tier" in questions:
+            return SystemOneResponse(
+                model="jev-latest",
+                provider="typesafe",
+                answers={
+                    "interaction_type": SystemOneAnswer(type="choice", choice="physical_scene"),
+                    "recommended_tier": SystemOneAnswer(type="choice", choice="standard"),
+                    "needs_action": SystemOneAnswer(type="noul", noul=0.90),
+                    "needs_state_mutation": SystemOneAnswer(type="noul", noul=0.10),
+                },
+            )
+        raise RuntimeError("SystemOne HTTP 503: upstream busy")
+
+    class DialogueLLM:
+        async def chat(self, provider, tier, messages, tools=None, response_format=None):
+            return LLMResponse(content="Dialogue stays rock-solid.", model=tier.model, provider=tier.provider)
+
+    sys_client = SystemOneClient()
+    sys_client.decide = sys_decide  # type: ignore[method-assign]
+
+    harness = RoleplayHarness(cfg, bridge, home=home, llm=DialogueLLM(), systemone=sys_client)
+    res = asyncio.run(harness.process_turn("*waves*", suppress_game_reply=True))
+
+    assert res.reply_text == "Dialogue stays rock-solid."
+    assert res.model_used == "dialogue-prose-model"
+    assert res.action_model_used == "jev-latest"
+    assert "RuntimeError: SystemOne HTTP 503" in res.action_error
+    assert res.actions_dispatched == []

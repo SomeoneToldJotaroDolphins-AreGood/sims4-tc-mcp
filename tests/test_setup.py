@@ -269,7 +269,7 @@ def test_update_cli_flag_and_tui_menu(sandbox, monkeypatch, capsys):
     assert "Update server & TUI" in menu_text
     assert "Start Roleplay Daemon" in menu_text
     assert "Build & deploy mod" in menu_text
-    assert "Select NanoGPT models" in menu_text
+    assert "Select NanoGPT / Jev models" in menu_text
 
 
 def test_roleplay_env_file_roundtrip_and_daemon_profile(tmp_path, monkeypatch):
@@ -358,6 +358,20 @@ def test_run_roleplay_daemon_tui_key_save_and_dry_fallback(tmp_path, monkeypatch
     assert rc2 == 0
     assert not (rp_home_2 / ".env").exists()
     assert hud_invoked[-1] == ["--home", str(rp_home_2.resolve()), "--profile", "dry_run", "--dry-run"]
+
+    # Case 3: nanogpt_jev prompts for BOTH TYPESAFE_API_KEY and NANOGPT_API_KEY
+    rp_home_3 = tmp_path / "st_tui_3"
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    monkeypatch.delenv("NANOGPT_API_KEY", raising=False)
+    answers_3 = iter(["nanogpt_jev", "jv-test-key", "ng-test-key", "yes"])
+    monkeypatch.setattr("rich.prompt.Prompt.ask", lambda *a, **kw: next(answers_3))
+
+    rc3 = setup.run_roleplay_daemon_tui(Console(record=True), home=rp_home_3)
+    assert rc3 == 0
+    env_text_3 = (rp_home_3 / ".env").read_text(encoding="utf-8")
+    assert "TYPESAFE_API_KEY=jv-test-key" in env_text_3
+    assert "NANOGPT_API_KEY=ng-test-key" in env_text_3
+    assert hud_invoked[-1] == ["--home", str(rp_home_3.resolve()), "--profile", "nanogpt_jev"]
 
 
 def test_uv_binary_falls_back_to_local_bin(sandbox, monkeypatch):

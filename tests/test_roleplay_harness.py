@@ -298,3 +298,47 @@ def test_action_recognizer_failure_isolated_from_dialogue(tmp_path):
     assert res.action_model_used == "broken-action-model"
     assert "RuntimeError: tool endpoint offline" in res.action_error
     assert res.actions_dispatched == []
+
+
+def test_sit_at_bed_pre_resolve_sim_reconcile_and_dry_run_turn(tmp_path):
+    from sims4_mcp.live_bridge.mock_bridge import MockSim
+    from sims4_mcp.tuning import catalog
+
+    home = init_workspace(tmp_path / "st_bed")
+    cfg = load_config(home)
+    cfg.active_profile = "dry_run"
+
+    world = MockWorldState()
+    bridge = BridgeRPCClient()
+    bridge.bind_local_handler(world.handle_rpc)
+    harness = RoleplayHarness(cfg, bridge, home=home, llm=DryRunLLMClient())
+
+    # Ensure starter catalog includes seating_Sit_Bed_YAE even if a prior test populated DB
+    catalog.upsert_records([r for r in catalog._STARTER_RECORDS if r.get("instance") == 288609])
+
+    # 1. _pre_resolve_catalog combines intent + requires_object so "sit" is not lost
+    decision = heuristic_classify("*I sit at my bed*")
+    assert decision.action_cues and decision.action_cues[0].requires_object == "bed"
+    pre = harness._pre_resolve_catalog(decision)
+    assert "seating_Sit_Bed_YAE" in pre
+    assert "288609" in pre
+
+    # 2. End-to-end turn with DryRunLLMClient queues bed sit onto Comfy Bed
+    res = asyncio.run(harness.process_turn("*I sit at my bed*", suppress_game_reply=True))
+    assert any(
+        a.get("affordance_id") == 288609 and a.get("target_object") == "Comfy Bed"
+        for a in res.actions_dispatched
+    )
+
+    # 3. Sim ID reconciliation when live scene uses real TS4 IDs instead of 1001/2001
+    world.sims = {
+        618426439654506507: MockSim(sim_id=618426439654506507, name="Nova Curious"),
+        618426439654512662: MockSim(sim_id=618426439654512662, name="Nancy Landgraab"),
+    }
+    res_live_ids = asyncio.run(harness.process_turn("*I sit at my bed*", suppress_game_reply=True))
+    assert any(
+        a.get("sim_id") == 618426439654506507
+        and a.get("affordance_id") == 288609
+        and a.get("target_object") == "Comfy Bed"
+        for a in res_live_ids.actions_dispatched
+    )

@@ -745,3 +745,197 @@ def test_ts4_api_contracts_mocked(tmp_path, monkeypatch):
     assert len(created_spawns) == 1
     assert created_spawns[0][2] == "Sims4ST:generate_sim_from_card"
     assert spawned_coords == [(3001, sim_a.position)]
+
+
+def test_bridge_object_resolution_multipart_bed_and_live_adaptation(monkeypatch):
+    import enum
+    import types
+
+    from sims4_mcp.bridge_mod.sims4_st import context as ctx_mod
+    from sims4_mcp.bridge_mod.sims4_st import executor as exec_mod
+
+    class Age(enum.IntEnum):
+        CHILD = 4
+        YOUNGADULT = 16
+
+    class FakeTag:
+        value_to_name = {
+            2176: "Func_Bed",
+            424: "BuyCat_Bed",
+            1107: "BuildBuy_Color_Brown",
+            1929: "Fire_Flammable",
+        }
+
+    class FakeDefinition:
+        id = 49855
+        name = None
+        cls = type("object_bedDouble_01", (), {})
+
+        def __repr__(self):
+            return "<Definition: 49855>"
+
+    aff_sit_sofa = type("sit_On_Sofa", (), {"is_super": True, "guid64": 31564})
+    aff_sit_bed_ct = type("seating_Sit_Bed_CT", (), {"is_super": True, "guid64": 288608})
+    aff_sit_bed_yae = type("seating_Sit_Bed_YAE", (), {"is_super": True, "guid64": 288609})
+    aff_bed_nap = type("bed_Nap", (), {"is_super": True, "guid64": 13091})
+    aff_debug = type("debug_SetState", (), {"is_super": True, "guid64": 99999, "debug": True})
+    aff_smile = type("mixer_social_Smile", (), {"is_super": False, "guid64": 25824})
+
+    class FakePart:
+        def __init__(self, idx, in_use, supported):
+            self.part_group_index = idx
+            self.in_use = in_use
+            self._supported = supported
+
+        def is_disabled(self):
+            return False
+
+        def supports_affordance(self, aff):
+            return aff in self._supported
+
+    class FakeBed:
+        id = 777001
+        is_sim = False
+        definition = FakeDefinition()
+        position = types.SimpleNamespace(x=2.0, y=0.0, z=3.0)
+        routing_surface = "ground"
+        in_use = True
+
+        def __init__(self):
+            self.parts = [
+                FakePart(0, True, {aff_bed_nap}),
+                FakePart(1, False, {aff_sit_bed_ct, aff_sit_bed_yae}),
+            ]
+
+        def get_tags(self):
+            return [1929, 1107, 2176, 424]
+
+        def super_affordances(self):
+            return [aff_debug, aff_sit_bed_ct, aff_sit_bed_yae, aff_bed_nap]
+
+    class FakeWallDecor:
+        id = 777002
+        is_sim = False
+        definition = type("DefWall", (), {"id": 111, "name": "object_Painting_Wall", "cls": type("WallDecor", (), {})})()
+        position = types.SimpleNamespace(x=0.5, y=0.0, z=0.5)
+        routing_surface = "ground"
+        in_use = False
+
+        def get_tags(self):
+            return [1929]
+
+        def super_affordances(self):
+            return []
+
+    bed = FakeBed()
+    decor = FakeWallDecor()
+
+    class FakeSim:
+        sim_id = 1001
+        is_sim = True
+        position = types.SimpleNamespace(x=0.0, y=0.0, z=0.0)
+        routing_surface = "ground"
+        pushed = []
+
+        def get_all_running_and_queued_interactions(self):
+            return []
+
+        def push_super_affordance(self, aff, target, context):
+            self.pushed.append((aff, target, context.source))
+            if aff is aff_sit_bed_yae and isinstance(target, FakePart) and not target.in_use:
+                return types.SimpleNamespace(test_result=types.SimpleNamespace(reason="ok"))
+            return False
+
+    sim = FakeSim()
+    sim_info = types.SimpleNamespace(
+        sim_id=1001,
+        full_name="Nova Curious",
+        age=Age.YOUNGADULT,
+        gender="FEMALE",
+        get_sim_instance=lambda: sim,
+    )
+    sim.sim_info = sim_info
+
+    class FakeMgr:
+        def __init__(self, m):
+            self._m = m
+
+        def get(self, k):
+            return self._m.get(k)
+
+        def values(self):
+            return self._m.values()
+
+    services_mod = types.ModuleType("services")
+    services_mod.sim_info_manager = lambda: FakeMgr({1001: sim_info})
+    services_mod.object_manager = lambda: FakeMgr({bed.id: bed, decor.id: decor})
+    services_mod.get_instance_manager = lambda _t: FakeMgr({
+        31564: aff_sit_sofa,
+        288608: aff_sit_bed_ct,
+        288609: aff_sit_bed_yae,
+        13091: aff_bed_nap,
+        25824: aff_smile,
+    })
+
+    mods = {
+        "services": services_mod,
+        "tag": types.SimpleNamespace(Tag=FakeTag),
+        "sims4": types.ModuleType("sims4"),
+        "sims4.resources": types.SimpleNamespace(Types=types.SimpleNamespace(INTERACTION=1)),
+        "interactions": types.ModuleType("interactions"),
+        "interactions.context": types.SimpleNamespace(
+            InteractionContext=type(
+                "IC",
+                (),
+                {
+                    "SOURCE_SCRIPT": 4,
+                    "SOURCE_SCRIPT_WITH_USER_INTENT": 10,
+                    "__init__": lambda self, s, src, pri, insert_strategy=None: setattr(self, "source", src),
+                },
+            ),
+            QueueInsertStrategy=types.SimpleNamespace(NEXT=1, FIRST=2, LAST=0),
+        ),
+        "interactions.priority": types.SimpleNamespace(Priority=types.SimpleNamespace(Low=1, High=2, Critical=3)),
+    }
+    for k, v in mods.items():
+        monkeypatch.setitem(sys.modules, k, v)
+
+    assert ctx_mod._object_name(bed) == "object_bedDouble_01"
+    assert ctx_mod._resolve_tag_name(2176) == "func_bed"
+
+    nearby = ctx_mod._nearby_objects(sim, radius=16.0)
+    assert nearby[0]["name"] == "object_bedDouble_01"
+    assert "func_bed" in nearby[0]["tags"]
+    assert any(a["id"] == 288609 for a in nearby[0]["affordances"])
+
+    # 1. Requested sit_On_Sofa (31564) rejected on bed -> adapts to seating_Sit_Bed_YAE (288609) on free FakePart(1)
+    res = exec_mod.execute_sim_actions([{
+        "sim_id": 1001,
+        "affordance_id": 31564,
+        "target_object_tag": "bed",
+        "intent": "sit",
+    }])
+    assert len(res["results"]) == 1
+    item = res["results"][0]
+    assert item["status"] == "queued"
+    assert item["adapted"] is True
+    assert item["affordance_id"] == 288609
+    assert item["target_object"] == "object_bedDouble_01"
+    assert sim.pushed[-1][0] is aff_sit_bed_yae
+    assert sim.pushed[-1][1] is bed.parts[1]
+    assert sim.pushed[-1][2] == 10  # SOURCE_SCRIPT_WITH_USER_INTENT
+
+    # 2. Failed object action must NOT fall back to social smile onto the bed or self, and reports available_affordances
+    sim.pushed.clear()
+    fail_res = exec_mod.execute_sim_actions([{
+        "sim_id": 1001,
+        "affordance_id": 13091,
+        "target_object_tag": "bed",
+        "intent": "cook",
+    }])
+    fitem = fail_res["results"][0]
+    assert fitem["status"] == "failed"
+    assert fitem["fallback_used"] is False
+    assert fitem["target_object"] == "object_bedDouble_01"
+    assert any(a["id"] == 288609 for a in fitem["available_affordances"])
+    assert not any(aff is aff_smile for aff, _, _ in sim.pushed)

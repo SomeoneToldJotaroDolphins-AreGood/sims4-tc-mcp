@@ -69,6 +69,7 @@ class MockWorldState:
             {"object_id": 5003, "name": "Comfy Sofa", "tags": ["sofa", "sit", "chair"]},
             {"object_id": 5004, "name": "Coffee Table", "tags": ["table", "surface"]},
             {"object_id": 5005, "name": "Bar Counter", "tags": ["bar", "counter"]},
+            {"object_id": 5006, "name": "Comfy Bed", "tags": ["bed", "func_bed", "sit", "sleep"]},
         ]
         self.adapters: list[str] = ["wickedwhims"] if with_ww_mock else []
         self.allow_temp_props = allow_temp_props
@@ -112,6 +113,7 @@ class MockWorldState:
     def handle_rpc(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method == "get_scene_context":
             return {
+                "ok": True,
                 "lot": self.lot,
                 "sims": [s.as_dict() for s in self.sims.values()],
                 "nearby_objects": list(self.nearby_objects),
@@ -131,10 +133,16 @@ class MockWorldState:
                 tag = act.get("target_object_tag")
                 obj_id = act.get("target_object_id")
 
-                # Detect object requirement from explicit tag/object_id or known object affordances (e.g., drink_Water=13328, drink_Coffee=13319, sit_On_Sofa=31564)
+                # Detect object requirement from explicit tag/object_id or known object affordances (e.g., drink_Water=13328, drink_Coffee=13319, sit_On_Sofa=31564, seating_Sit_Bed_YAE=288609, bed_Nap=13091)
                 inferred_tag = tag
-                if inferred_tag is None and aff_id in (13328, 13319, 31564):
-                    inferred_tag = {13328: "water", 13319: "coffee", 31564: "sofa"}[int(aff_id)]
+                if inferred_tag is None and aff_id in (13328, 13319, 31564, 288609, 13091):
+                    inferred_tag = {
+                        13328: "water",
+                        13319: "coffee",
+                        31564: "sofa",
+                        288609: "bed",
+                        13091: "bed",
+                    }[int(aff_id)]
 
                 if inferred_tag is not None or obj_id is not None:
                     matched_obj = self._find_matching_object(obj_id, inferred_tag)

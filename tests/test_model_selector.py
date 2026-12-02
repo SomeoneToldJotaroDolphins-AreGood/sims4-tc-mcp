@@ -196,3 +196,47 @@ def test_setup_cli_models_flag(monkeypatch):
     rc = setup.main(["--models"])
     assert rc == 0
     assert called == ["ran"]
+
+
+def test_run_model_selector_jev_shortcut_persists_typesafe_and_key(tmp_path, monkeypatch):
+    rp_home = tmp_path / "st_jev_selector"
+    monkeypatch.setenv("NANOGPT_API_KEY", "ng-existing")
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+
+    catalog = [
+        ModelOption(
+            id="deepseek/deepseek-chat-v3",
+            name="DeepSeek V3",
+            context_length=128000,
+            prompt_price=0.27,
+            completion_price=1.10,
+            tool_calling=True,
+        ),
+    ]
+
+    # Prompt flow:
+    # 1. Action -> "j" (Use TypeSafe Jev for Router + Actions)
+    # 2. TypeSafe Jev model -> "jev-latest"
+    # 3. TYPESAFE_API_KEY -> "jv-secret-123"
+    # 4. Action -> "s" (save)
+    # 5. Make active? -> "yes"
+    answers = iter(["j", "jev-latest", "jv-secret-123", "s", "yes"])
+    monkeypatch.setattr("rich.prompt.Prompt.ask", lambda *a, **kw: next(answers))
+
+    rc = run_nanogpt_model_selector_tui(
+        Console(record=True),
+        home=rp_home,
+        fetcher=lambda **_kw: catalog,
+    )
+    assert rc == 0
+
+    env_file = rp_home / ".env"
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert "TYPESAFE_API_KEY=jv-secret-123" in env_file.read_text(encoding="utf-8")
+
+    reloaded = load_config(rp_home)
+    assert reloaded.providers["typesafe"].protocol == "systemone"
+    assert reloaded.profiles["nanogpt_balanced"].router.provider == "typesafe"
+    assert reloaded.profiles["nanogpt_balanced"].router.model == "jev-latest"
+    assert reloaded.profiles["nanogpt_balanced"].action_recognizer.provider == "typesafe"
+    assert reloaded.profiles["nanogpt_balanced"].action_recognizer.model == "jev-latest"
