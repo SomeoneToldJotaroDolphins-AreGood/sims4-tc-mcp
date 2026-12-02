@@ -324,14 +324,17 @@ def test_deploy_roleplay_mod(sandbox):
 def test_run_roleplay_daemon_tui_key_save_and_dry_fallback(tmp_path, monkeypatch):
     from rich.console import Console
     from sims4_mcp.roleplay import daemon as daemon_mod
+    from sims4_mcp.roleplay import hud as hud_mod
 
     rp_home = tmp_path / "st_tui"
-    invoked: list[list[str]] = []
-    monkeypatch.setattr(daemon_mod, "main", lambda argv=None: invoked.append(list(argv or [])) or 0)
+    daemon_invoked: list[list[str]] = []
+    hud_invoked: list[list[str]] = []
+    monkeypatch.setattr(daemon_mod, "main", lambda argv=None: daemon_invoked.append(list(argv or [])) or 0)
+    monkeypatch.setattr(hud_mod, "main", lambda argv=None: hud_invoked.append(list(argv or [])) or 0)
 
-    # Case 1: missing OPENROUTER_API_KEY -> prompt saves to .env (0600) and starts profile
+    # Case 1: missing OPENROUTER_API_KEY -> prompt saves to .env (0600) and starts headless daemon ("no" HUD)
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    answers_1 = iter(["openrouter_balanced", "sk-test-key"])
+    answers_1 = iter(["openrouter_balanced", "sk-test-key", "no"])
     monkeypatch.setattr("rich.prompt.Prompt.ask", lambda *a, **kw: next(answers_1))
 
     rc1 = setup.run_roleplay_daemon_tui(Console(record=True), home=rp_home)
@@ -339,18 +342,18 @@ def test_run_roleplay_daemon_tui_key_save_and_dry_fallback(tmp_path, monkeypatch
     env_file = rp_home / ".env"
     assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
     assert "OPENROUTER_API_KEY=sk-test-key" in env_file.read_text(encoding="utf-8")
-    assert invoked[-1] == ["--home", str(rp_home.resolve()), "--profile", "openrouter_balanced"]
+    assert daemon_invoked[-1] == ["--home", str(rp_home.resolve()), "--profile", "openrouter_balanced"]
 
-    # Case 2: blank key -> falls back cleanly to dry_run
+    # Case 2: blank key -> falls back cleanly to dry_run + launches HUD ("yes")
     rp_home_2 = tmp_path / "st_tui_2"
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    answers_2 = iter(["openrouter_balanced", ""])
+    answers_2 = iter(["openrouter_balanced", "", "yes"])
     monkeypatch.setattr("rich.prompt.Prompt.ask", lambda *a, **kw: next(answers_2))
 
     rc2 = setup.run_roleplay_daemon_tui(Console(record=True), home=rp_home_2)
     assert rc2 == 0
     assert not (rp_home_2 / ".env").exists()
-    assert invoked[-1] == ["--home", str(rp_home_2.resolve()), "--profile", "dry_run", "--dry-run"]
+    assert hud_invoked[-1] == ["--home", str(rp_home_2.resolve()), "--profile", "dry_run", "--dry-run"]
 
 
 def test_uv_binary_falls_back_to_local_bin(sandbox, monkeypatch):

@@ -75,6 +75,7 @@ class BridgeSessionHub:
         control_port: int | None = DEFAULT_CONTROL_PORT,
         token: str = "",
         on_event: Callable[[str, dict], Awaitable[None]] | None = None,
+        on_control: Callable[[str, dict], Awaitable[dict | None]] | None = None,
         ui_mode: str = "notification",
     ) -> None:
         self.host = host
@@ -82,6 +83,7 @@ class BridgeSessionHub:
         self.control_port = control_port
         self.token = token
         self.on_event = on_event
+        self.on_control = on_control
         self.ui_mode = ui_mode
 
         self._bridge_server: asyncio.AbstractServer | None = None
@@ -218,6 +220,11 @@ class BridgeSessionHub:
                 return
             method = str(req.get("method", ""))
             params = req.get("params") or {}
+            if self.on_control is not None:
+                handled = await self.on_control(method, params)
+                if handled is not None:
+                    await self._send_line(writer, handled)
+                    return
             res = await self.rpc(method, params, timeout=float(req.get("timeout", 15.0)))
             await self._send_line(writer, res)
         except Exception as exc:  # noqa: BLE001
@@ -314,6 +321,32 @@ class BridgeRPCClient:
                 "error": "no_bridge_connected",
                 "hint": "Start sims4-st-daemon + sims4-st-mock (or The Sims 4 bridge mod)",
             }
+
+
+def send_control_request(
+    method: str,
+    params: dict | None = None,
+    *,
+    host: str = DEFAULT_BRIDGE_HOST,
+    port: int = DEFAULT_CONTROL_PORT,
+    token: str = "",
+    timeout: float = 60.0,
+) -> dict:
+    """Send a JSON control request to the local daemon control socket."""
+    payload = json.dumps(
+        {"token": token, "method": method, "params": params or {}, "timeout": timeout}
+    ) + "\n"
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            sock.sendall(payload.encode("utf-8"))
+            fh = sock.makefile("rb")
+            line = fh.readline()
+        if not line:
+            return {"ok": False, "error": "empty_control_reply"}
+        return json.loads(line.decode("utf-8"))
+    except OSError:
+        return {"ok": False, "error": "daemon_not_running"}
 
 
 _ACTIVE_CLIENT = BridgeRPCClient()

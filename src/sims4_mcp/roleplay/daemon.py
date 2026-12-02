@@ -16,7 +16,7 @@ from ..tuning import catalog
 from .cards import build_cas_blueprint, find_character_card, list_characters, list_personas
 from .config import RoleplayConfig, init_workspace, load_config, load_env_file, resolve_home
 from .harness import RoleplayHarness
-from .llm_client import DryRunLLMClient, LLMClient
+from .llm_client import DryRunLLMClient, LLMClient, OpenAICompatClient
 from .memory import SessionStore
 from .worldbook import list_worldbooks
 
@@ -34,6 +34,7 @@ class RoleplayDaemon:
         port: int | None = None,
         control_port: int | None = None,
         profile: str | None = None,
+        ui_mode: str | None = None,
         dry_run: bool = False,
     ) -> None:
         self.home = init_workspace(home)
@@ -41,6 +42,8 @@ class RoleplayDaemon:
         self.config = config or load_config(self.home)
         if profile and profile in self.config.profiles:
             self.config.active_profile = profile
+        if ui_mode in ("hud", "notification", "modal"):
+            self.config.ui.reply_ui_mode = ui_mode  # type: ignore[assignment]
         if dry_run:
             self.config.active_profile = "dry_run"
         self.llm: LLMClient | None = DryRunLLMClient() if (dry_run or llm is None and self.config.active_profile == "dry_run") else llm
@@ -55,6 +58,7 @@ class RoleplayDaemon:
             control_port=cport,
             token=self.config.bridge.token,
             on_event=self.handle_event,
+            on_control=self.handle_control,
             ui_mode=self.config.ui.reply_ui_mode,
         )
         self.rpc_client = BridgeRPCClient(hub=self.hub, token=self.config.bridge.token)
@@ -73,16 +77,117 @@ class RoleplayDaemon:
         set_active_hub(None)
         await self.hub.stop()
 
+    def _status_payload(self) -> dict:
+        return {
+            "ok": True,
+            "connected": self.hub.is_connected,
+            "profile": self.config.active_profile,
+            "ui_mode": self.config.ui.reply_ui_mode,
+            "active_character": self.config.active_character,
+            "active_persona": self.config.active_persona,
+            "characters": [c.card_id for c in list_characters(self.home)],
+            "personas": [p.persona_id for p in list_personas(self.home)],
+            "profiles": list(self.config.profiles.keys()),
+            "adapters": self.hub.adapters,
+        }
+
+    async def handle_control(self, method: str, params: dict) -> dict | None:
+        """Handle local HUD/CLI control-plane requests (`daemon.*`)."""
+        if not method.startswith("daemon."):
+            return None
+
+        if method == "daemon.status":
+            return self._status_payload()
+
+        if method == "daemon.scene":
+            if self.hub.is_connected:
+                scene = await self.hub.rpc(
+                    "get_scene_context",
+                    {"radius": float(params.get("radius") or 16.0)},
+                )
+            else:
+                scene = {"ok": False, "sims": [], "lot": {}}
+            return {**self._status_payload(), "scene": scene}
+
+        if method == "daemon.chat":
+            text = str(params.get("text") or "").strip()
+            if not text:
+                return {"ok": False, "error": "empty_text"}
+            try:
+                result = await self.harness.process_turn(
+                    text,
+                    actor_sim_id=params.get("actor_sim_id"),
+                    target_sim_id=params.get("target_sim_id"),
+                    card_id=params.get("card_id"),
+                    persona_id=params.get("persona_id"),
+                    suppress_game_reply=(self.config.ui.reply_ui_mode == "hud"),
+                )
+                return {"ok": True, **result.model_dump()}
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+        if method == "daemon.spawn_card":
+            cid = str(params.get("card_id") or self.config.active_character)
+            try:
+                card = find_character_card(cid, self.home)
+                bp = build_cas_blueprint(card, mode=str(params.get("mode") or "spawn"))
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            return await self.hub.rpc("generate_sim_from_card", bp)
+
+        if method == "daemon.assign_card":
+            cid = str(params.get("card_id") or "")
+            try:
+                find_character_card(cid, self.home)
+            except FileNotFoundError as exc:
+                return {"ok": False, "error": str(exc)}
+            self.config.active_character = cid
+            return {"ok": True, "active_character": cid}
+
+        if method == "daemon.switch_profile":
+            prof = str(params.get("profile") or "")
+            if prof not in self.config.profiles:
+                return {"ok": False, "error": f"unknown profile {prof!r}"}
+            self.config.active_profile = prof
+            self.harness.llm = DryRunLLMClient() if prof == "dry_run" else OpenAICompatClient()
+            return {"ok": True, "profile": prof}
+
+        if method == "daemon.history":
+            cid = str(params.get("card_id") or self.config.active_character)
+            pid = str(params.get("persona_id") or self.config.active_persona)
+            limit = int(params.get("limit") or self.config.memory.history_window)
+            turns = SessionStore(f"{pid}__{cid}", self.home).recent_turns(limit)
+            return {
+                "ok": True,
+                "turns": [t.model_dump() for t in turns],
+                "character": cid,
+                "persona": pid,
+            }
+
+        if method == "daemon.end_scene":
+            cid = str(params.get("card_id") or self.config.active_character)
+            pid = str(params.get("persona_id") or self.config.active_persona)
+            SessionStore(f"{pid}__{cid}", self.home).clear()
+            if params.get("sim_id") and self.hub.is_connected:
+                await self.hub.rpc(
+                    "mutate_game_state",
+                    {"sim_id": int(params["sim_id"]), "hold_autonomy": False},
+                )
+            return {"ok": True}
+
+        return {"ok": False, "error": f"unknown control method {method!r}"}
+
     async def handle_event(self, event: str, data: dict) -> None:
         try:
             if event == "player_input":
                 text = str(data.get("text") or "").strip()
                 if not text:
                     return
-                await self.hub.rpc(
-                    "show_thinking",
-                    {"speaker_name": data.get("character_name") or self.config.active_character},
-                )
+                if self.config.ui.reply_ui_mode != "hud":
+                    await self.hub.rpc(
+                        "show_thinking",
+                        {"speaker_name": data.get("character_name") or self.config.active_character},
+                    )
                 await self.harness.process_turn(
                     text,
                     actor_sim_id=data.get("actor_sim_id"),
@@ -94,12 +199,11 @@ class RoleplayDaemon:
                 prof = str(data.get("profile") or "")
                 if prof in self.config.profiles:
                     self.config.active_profile = prof
-                    if prof == "dry_run":
-                        self.harness.llm = DryRunLLMClient()
+                    self.harness.llm = DryRunLLMClient() if prof == "dry_run" else OpenAICompatClient()
                     await self.hub.rpc("show_notification", {"title": "Sims 4-ST", "text": f"Profile: {prof}"})
             elif event == "set_ui_mode":
                 mode = str(data.get("ui_mode") or "notification")
-                if mode in ("notification", "modal"):
+                if mode in ("hud", "notification", "modal"):
                     self.config.ui.reply_ui_mode = mode  # type: ignore[assignment]
                     self.hub.ui_mode = mode
                     await self.hub.rpc("set_ui_mode", {"ui_mode": mode})
@@ -154,6 +258,7 @@ async def _serve(args: argparse.Namespace) -> None:
         port=args.port,
         control_port=args.control_port,
         profile=args.profile,
+        ui_mode=args.ui,
         dry_run=args.dry_run,
     )
     await daemon.start()
@@ -164,6 +269,7 @@ async def _serve(args: argparse.Namespace) -> None:
             "bridge": f"{daemon.hub.host}:{daemon.hub.actual_port}",
             "control": f"{daemon.hub.host}:{daemon.hub.actual_control_port}",
             "profile": daemon.config.active_profile,
+            "ui_mode": daemon.config.ui.reply_ui_mode,
         }),
         flush=True,
     )
@@ -183,6 +289,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=None)
     parser.add_argument("--control-port", type=int, default=None)
     parser.add_argument("--profile", type=str, default=None)
+    parser.add_argument("--ui", choices=("hud", "notification", "modal"), default=None)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     try:

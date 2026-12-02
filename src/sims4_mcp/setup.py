@@ -744,6 +744,7 @@ def run_roleplay_daemon_tui(console, home: Path | str | None = None) -> int:
     """Interactive prompt for profile + private .env API key, then start sims4-st-daemon."""
     from rich.prompt import Prompt
 
+    from .roleplay import hud as hud_mod
     from .roleplay.config import init_workspace, load_config, load_env_file, save_env_var
     from .roleplay.daemon import main as daemon_main
 
@@ -773,11 +774,15 @@ def run_roleplay_daemon_tui(console, home: Path | str | None = None) -> int:
             chosen = "dry_run"
             console.print("[yellow]No API key entered; starting in dry_run mode.[/yellow]")
 
-    console.print(f"[dim]Starting Sims 4-ST daemon (profile={chosen}) — press Ctrl+C to stop.[/dim]")
+    use_hud = Prompt.ask("Launch floating HUD chat bar?", choices=["yes", "no"], default="yes")
     argv = ["--home", str(rp_home), "--profile", chosen]
     if chosen == "dry_run":
         argv.append("--dry-run")
     try:
+        if use_hud == "yes":
+            console.print(f"[dim]Starting Sims 4-ST HUD + daemon (profile={chosen})…[/dim]")
+            return hud_mod.main(argv)
+        console.print(f"[dim]Starting Sims 4-ST daemon (profile={chosen}) — press Ctrl+C to stop.[/dim]")
         return daemon_main(argv)
     except KeyboardInterrupt:
         return 0

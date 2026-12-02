@@ -22,6 +22,7 @@ dependencies = [
     "lxml>=5.0",
     "pydantic>=2.5",
     "rich>=13.0",
+    "PySide6-Essentials>=6.7",
 ]
 
 [project.urls]
@@ -35,6 +36,7 @@ sims4-st-daemon = "sims4_mcp.roleplay.daemon:main"
 sims4-st-mock = "sims4_mcp.live_bridge.mock_bridge:main"
 sims4-st-index = "sims4_mcp.tuning.catalog:main"
 sims4-st-build = "sims4_mcp.bridge_builder:main"
+sims4-st-hud = "sims4_mcp.roleplay.hud:main"
 
 [dependency-groups]
 dev = [

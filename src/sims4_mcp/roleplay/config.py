@@ -36,7 +36,7 @@ class RoutingProfileConfig(BaseModel):
 
 
 class UIConfig(BaseModel):
-    reply_ui_mode: Literal["notification", "modal"] = "notification"
+    reply_ui_mode: Literal["hud", "notification", "modal"] = "notification"
     reply_delay_ms: int = 1500
     max_notification_chars: int = 420
     allow_temp_props: bool = True

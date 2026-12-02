@@ -281,6 +281,7 @@ class RoleplayHarness:
         target_sim_id: int | None = None,
         card_id: str | None = None,
         persona_id: str | None = None,
+        suppress_game_reply: bool = False,
     ) -> TurnResult:
         persona = self._load_persona(persona_id)
         card = self._load_card(card_id)
@@ -410,17 +411,18 @@ class RoleplayHarness:
             else [safe_text]
         )
 
-        await self.bridge.call_async(
-            "show_reply",
-            {
-                "speaker_name": card.name,
-                "speaker_sim_id": c_sim_id,
-                "text": safe_text,
-                "pages": pages,
-                "ui_mode": self.config.ui.reply_ui_mode,
-                "delay_ms": self.config.ui.reply_delay_ms,
-            },
-        )
+        if not suppress_game_reply and self.config.ui.reply_ui_mode != "hud":
+            await self.bridge.call_async(
+                "show_reply",
+                {
+                    "speaker_name": card.name,
+                    "speaker_sim_id": c_sim_id,
+                    "text": safe_text,
+                    "pages": pages,
+                    "ui_mode": self.config.ui.reply_ui_mode,
+                    "delay_ms": self.config.ui.reply_delay_ms,
+                },
+            )
 
         # Persist turn + Marinara memory
         user_turn = TurnRecord(role="user", speaker=persona.name, content=player_text)
