@@ -460,6 +460,8 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             if not res.get("ok"):
                 self._append_system(f"Error: {res.get('error', 'unknown')}")
                 return
+            if res.get("action_error"):
+                self._append_system(f"Action recognizer note: {res['action_error']}")
             badge = format_action_summary(
                 res.get("actions_dispatched") or [],
                 res.get("mutations_applied") or [],

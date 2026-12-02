@@ -9,10 +9,9 @@ import sys
 
 
 def initialize():
+    from .commands import register_commands
     from .runtime import get_runtime
-    from .ui.pie_menu import install_pie_menu_injection, register_commands
 
-    install_pie_menu_injection()
     register_commands()
     rt = get_runtime()
     rt.start()

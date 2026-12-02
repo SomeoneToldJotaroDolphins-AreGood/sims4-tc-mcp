@@ -25,10 +25,11 @@ from .config import (
 NANOGPT_DEFAULT_BASE_URL = "https://nano-gpt.com/api/v1"
 
 TIER_USE_CASES: tuple[tuple[str, str, str], ...] = (
-    ("router", "Router (intent)", "Fast tool-routing & Sim intent classification"),
-    ("cheap", "Cheap (chatter)", "Ambient Sim reactions, greetings & quick lines"),
-    ("standard", "Standard (dialogue)", "Main roleplay dialogue, actions & daily scenes"),
-    ("premium", "Premium (director)", "Dramatic turning points, plots & long replies"),
+    ("router", "Router (intent)", "Fast turn-complexity & tier classifier"),
+    ("action_recognizer", "Action Recognizer (tools)", "Parallel Sim action, animation & mood/state tool-caller"),
+    ("cheap", "Cheap (dialogue)", "Casual banter & lightweight dialogue prose"),
+    ("standard", "Standard (dialogue)", "Main roleplay dialogue & everyday scenes"),
+    ("premium", "Premium (dialogue)", "Dramatic turning points, plots & rich prose"),
     ("summarizer", "Summarizer (memory)", "Rolling scene summaries & episodic memory"),
 )
 
@@ -367,12 +368,12 @@ def run_nanogpt_model_selector_tui(
 
     console.print(f"[green]Loaded {len(models)} NanoGPT models.[/green]")
 
-    valid_choices = ["1", "2", "3", "4", "5", "a", "s", "q"]
+    valid_choices = [str(i) for i in range(1, len(TIER_USE_CASES) + 1)] + ["a", "s", "q"]
     while True:
         console.print()
         _render_assignments_table(console, profile)
         console.print(
-            "[dim][1-5] select tier model · [a] apply one model to all tiers · [s] save config.toml · [q] cancel[/dim]"
+            "[dim][1-6] select tier model · [a] apply one model to all tiers · [s] save config.toml · [q] cancel[/dim]"
         )
         action = Prompt.ask("Action", choices=valid_choices, default="s", console=console)
 
@@ -396,7 +397,7 @@ def run_nanogpt_model_selector_tui(
             return 0
 
         if action == "a":
-            chosen = _pick_model_from_catalog(console, models, "all 5 tiers")
+            chosen = _pick_model_from_catalog(console, models, "all 6 tiers")
             if chosen is not None:
                 for tier_key, _label, _desc in TIER_USE_CASES:
                     tier_cfg = getattr(profile, tier_key)
@@ -406,6 +407,8 @@ def run_nanogpt_model_selector_tui(
             continue
 
         tier_key, label, _desc = TIER_USE_CASES[int(action) - 1]
+        if tier_key == "action_recognizer":
+            console.print("[dim]Tip: type !tools to filter for tool-calling models.[/dim]")
         chosen = _pick_model_from_catalog(console, models, label)
         if chosen is not None:
             tier_cfg = getattr(profile, tier_key)

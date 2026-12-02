@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -21,7 +22,7 @@ from .cards import (
     find_character_card,
     find_persona,
 )
-from .config import RoleplayConfig, resolve_home
+from .config import ProviderConfig, RoleplayConfig, TierModelConfig, resolve_home
 from .llm_client import LLMClient, OpenAICompatClient
 from .memory import (
     SessionStore,
@@ -131,6 +132,9 @@ class TurnResult(BaseModel):
     router_decision: RouterDecision
     model_used: str
     provider_used: str
+    action_model_used: str = ""
+    action_provider_used: str = ""
+    action_error: str = ""
     actions_dispatched: list[dict[str, Any]] = Field(default_factory=list)
     mutations_applied: list[dict[str, Any]] = Field(default_factory=list)
     worldbook_hits: list[str] = Field(default_factory=list)
@@ -273,6 +277,146 @@ class RoleplayHarness:
         except Exception:  # noqa: BLE001 - non-critical background step
             pass
 
+    def _resolve_provider(self, provider_name: str) -> ProviderConfig:
+        provider_cfg = self.config.providers.get(provider_name)
+        if provider_cfg is not None:
+            return provider_cfg
+        fallback = next(iter(self.config.providers.values()), None)
+        return fallback if fallback is not None else ProviderConfig(base_url="http://localhost")
+
+    def _build_action_messages(
+        self,
+        *,
+        player_text: str,
+        scene: dict[str, Any],
+        p_sim_id: int,
+        c_sim_id: int,
+        decision: RouterDecision,
+        pre_resolved: str,
+        history: list[TurnRecord],
+        persona: PersonaProfile,
+        card: CharacterCard,
+    ) -> list[dict[str, Any]]:
+        cues_summary = ", ".join(
+            f"{c.actor}:{c.intent}" + (f"[{c.requires_object}]" if c.requires_object else "")
+            for c in decision.action_cues
+        ) or "none"
+        action_system = [
+            (
+                f"You are the Sims 4 Action Recognizer for {persona.name} (sim_id={p_sim_id}) "
+                f"and {card.name} (sim_id={c_sim_id}).\n"
+                "Your ONLY job is to recognize physical actions, animations, mood/relationship/buff updates, "
+                "or script-mod triggers implied by the player's message and call the game tools "
+                "(search_game_catalog, execute_sim_actions, mutate_game_state, invoke_mod_adapter).\n"
+                "NEVER write roleplay dialogue (a separate model writes dialogue in parallel). "
+                "After executing any needed tool calls, or if no game action is needed, reply with OK."
+            ),
+            f"[Live Sims 4 Scene]\n{self._compact_scene_brief(scene, p_sim_id, c_sim_id)}",
+            (
+                "[Router Hints]\n"
+                f"interaction_type={decision.interaction_type}\n"
+                f"action_cues={cues_summary}\n"
+                f"needs_state_mutation={decision.needs_state_mutation}\n"
+                f"mod_adapter_hint={decision.mod_adapter_hint or 'none'}"
+            ),
+        ]
+        if pre_resolved:
+            action_system.append(f"[Pre-resolved Catalog IDs]\n{pre_resolved}")
+
+        action_messages: list[dict[str, Any]] = [{"role": "system", "content": "\n\n".join(action_system)}]
+        for t in history[-4:]:
+            action_messages.append({"role": "user" if t.role == "user" else "assistant", "content": t.content})
+        action_messages.append({"role": "user", "content": player_text})
+        return action_messages
+
+    async def _run_dialogue_writer(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        tier_cfg: TierModelConfig,
+        provider_cfg: ProviderConfig,
+    ) -> tuple[str, str, str, dict[str, int]]:
+        resp = await self.llm.chat(
+            provider=provider_cfg,
+            tier=tier_cfg,
+            messages=messages,
+        )
+        text = resp.content.strip() or "*smiles softly and pauses*"
+        return (
+            text,
+            resp.model or tier_cfg.model,
+            tier_cfg.provider,
+            dict(resp.usage or {}),
+        )
+
+    async def _run_action_recognizer(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        tier_cfg: TierModelConfig,
+        provider_cfg: ProviderConfig,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str, str, dict[str, int], str]:
+        actions_dispatched: list[dict[str, Any]] = []
+        mutations_applied: list[dict[str, Any]] = []
+        prompt_tokens = 0
+        completion_tokens = 0
+        model_used = tier_cfg.model
+        action_error = ""
+        working_messages = list(messages)
+
+        try:
+            for _ in range(4):
+                resp = await self.llm.chat(
+                    provider=provider_cfg,
+                    tier=tier_cfg,
+                    messages=working_messages,
+                    tools=RP_TOOL_SCHEMAS,
+                )
+                model_used = resp.model or model_used
+                prompt_tokens += int((resp.usage or {}).get("prompt_tokens", 0))
+                completion_tokens += int((resp.usage or {}).get("completion_tokens", 0))
+
+                if not resp.tool_calls:
+                    break
+
+                assistant_tool_calls = [
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {"name": tc.name, "arguments": json.dumps(tc.arguments)},
+                    }
+                    for tc in resp.tool_calls
+                ]
+                working_messages.append(
+                    {"role": "assistant", "content": resp.content or "", "tool_calls": assistant_tool_calls}
+                )
+
+                for tc in resp.tool_calls:
+                    tool_out = await self._run_tool(tc.name, tc.arguments)
+                    if tc.name == "execute_sim_actions":
+                        actions_dispatched.extend(tool_out.get("results") or tc.arguments.get("actions") or [])
+                    elif tc.name == "mutate_game_state":
+                        mutations_applied.append(tool_out)
+                    working_messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "name": tc.name,
+                            "content": json.dumps(tool_out, ensure_ascii=False),
+                        }
+                    )
+        except Exception as exc:  # noqa: BLE001 - isolate action errors from dialogue stream
+            action_error = f"{type(exc).__name__}: {exc}"
+
+        return (
+            actions_dispatched,
+            mutations_applied,
+            model_used,
+            tier_cfg.provider,
+            {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens},
+            action_error,
+        )
+
     async def process_turn(
         self,
         player_text: str,
@@ -335,74 +479,55 @@ class RoleplayHarness:
         if mem.rolling_summary:
             system_parts.append(f"[Memory Summary]\n{mem.rolling_summary}")
         system_parts.append(f"[Live Sims 4 Scene]\n{self._compact_scene_brief(scene, p_sim_id, c_sim_id)}")
-        if pre_resolved:
-            system_parts.append(f"[Pre-resolved Catalog IDs]\n{pre_resolved}")
 
-        messages: list[dict[str, Any]] = [{"role": "system", "content": "\n\n".join(system_parts)}]
+        dialogue_messages: list[dict[str, Any]] = [{"role": "system", "content": "\n\n".join(system_parts)}]
         for t in history:
-            messages.append({"role": "user" if t.role == "user" else "assistant", "content": t.content})
+            dialogue_messages.append({"role": "user" if t.role == "user" else "assistant", "content": t.content})
         if card.post_history_instructions:
-            messages.append({"role": "system", "content": card.post_history_instructions})
-        messages.append({"role": "user", "content": player_text})
+            dialogue_messages.append({"role": "system", "content": card.post_history_instructions})
+        dialogue_messages.append({"role": "user", "content": player_text})
 
-        # Select model tier
+        action_messages = self._build_action_messages(
+            player_text=player_text,
+            scene=scene,
+            p_sim_id=p_sim_id,
+            c_sim_id=c_sim_id,
+            decision=decision,
+            pre_resolved=pre_resolved,
+            history=history,
+            persona=persona,
+            card=card,
+        )
+
+        # Select Dialogue Writer and Action Recognizer tiers and run them in parallel
         profile = self.config.current_profile()
-        tier_cfg = getattr(profile, decision.recommended_tier, profile.standard)
-        provider_cfg = self.config.providers.get(tier_cfg.provider)
-        if provider_cfg is None:
-            provider_cfg = next(iter(self.config.providers.values()), None)
-            if provider_cfg is None:
-                from .config import ProviderConfig
-                provider_cfg = ProviderConfig(base_url="http://localhost")
+        dialogue_tier = getattr(profile, decision.recommended_tier, profile.standard)
+        dialogue_provider = self._resolve_provider(dialogue_tier.provider)
+        action_tier = profile.action_recognizer
+        action_provider = self._resolve_provider(action_tier.provider)
 
-        actions_dispatched: list[dict[str, Any]] = []
-        mutations_applied: list[dict[str, Any]] = []
-        total_prompt = 0
-        total_completion = 0
-        final_text = ""
-        model_used = tier_cfg.model
+        (final_text, model_used, provider_used, dlg_usage), (
+            actions_dispatched,
+            mutations_applied,
+            action_model_used,
+            action_provider_used,
+            act_usage,
+            action_error,
+        ) = await asyncio.gather(
+            self._run_dialogue_writer(
+                messages=dialogue_messages,
+                tier_cfg=dialogue_tier,
+                provider_cfg=dialogue_provider,
+            ),
+            self._run_action_recognizer(
+                messages=action_messages,
+                tier_cfg=action_tier,
+                provider_cfg=action_provider,
+            ),
+        )
 
-        for _ in range(4):
-            resp = await self.llm.chat(
-                provider=provider_cfg,
-                tier=tier_cfg,
-                messages=messages,
-                tools=RP_TOOL_SCHEMAS,
-            )
-            model_used = resp.model or model_used
-            total_prompt += resp.usage.get("prompt_tokens", 0)
-            total_completion += resp.usage.get("completion_tokens", 0)
-
-            if not resp.tool_calls:
-                final_text = resp.content.strip()
-                break
-
-            assistant_tool_calls = [
-                {
-                    "id": tc.id,
-                    "type": "function",
-                    "function": {"name": tc.name, "arguments": json.dumps(tc.arguments)},
-                }
-                for tc in resp.tool_calls
-            ]
-            messages.append({"role": "assistant", "content": resp.content or "", "tool_calls": assistant_tool_calls})
-
-            for tc in resp.tool_calls:
-                tool_out = await self._run_tool(tc.name, tc.arguments)
-                if tc.name == "execute_sim_actions":
-                    actions_dispatched.extend(tool_out.get("results") or tc.arguments.get("actions") or [])
-                elif tc.name == "mutate_game_state":
-                    mutations_applied.append(tool_out)
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tc.id,
-                        "name": tc.name,
-                        "content": json.dumps(tool_out, ensure_ascii=False),
-                    }
-                )
-        else:
-            final_text = final_text or "*smiles softly and pauses*"
+        total_prompt = int(dlg_usage.get("prompt_tokens", 0)) + int(act_usage.get("prompt_tokens", 0))
+        total_completion = int(dlg_usage.get("completion_tokens", 0)) + int(act_usage.get("completion_tokens", 0))
 
         safe_text = escape_scaleform_text(final_text)
         pages = (
@@ -453,7 +578,10 @@ class RoleplayHarness:
             speaker_sim_id=c_sim_id,
             router_decision=decision,
             model_used=model_used,
-            provider_used=tier_cfg.provider,
+            provider_used=provider_used,
+            action_model_used=action_model_used,
+            action_provider_used=action_provider_used,
+            action_error=action_error,
             actions_dispatched=actions_dispatched,
             mutations_applied=mutations_applied,
             worldbook_hits=[e.comment or str(e.uid) for e in wb_entries],

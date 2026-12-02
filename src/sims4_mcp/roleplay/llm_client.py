@@ -208,9 +208,18 @@ class DryRunLLMClient:
                 usage={"prompt_tokens": 60, "completion_tokens": 45},
             )
 
-        # 3. Roleplay turn loop: if last message is a tool result, generate final reply.
-        if messages and messages[-1].get("role") == "tool":
+        # 3. Dialogue writer call (no tools provided)
+        if not tools:
             return self._final_reply(messages, tier)
+
+        # 4. Action recognizer tool loop: finish cleanly once tool results arrive
+        if messages and messages[-1].get("role") == "tool":
+            return LLMResponse(
+                content="OK",
+                model="dry-run-action-recognizer",
+                provider="dry_run",
+                usage={"prompt_tokens": 50, "completion_tokens": 5},
+            )
 
         # Otherwise extract pre-resolved IDs & Sim IDs from prompt context and emit tool calls
         system_and_context = "\n".join(str(m.get("content", "")) for m in messages)
@@ -298,15 +307,13 @@ class DryRunLLMClient:
                 )
             )
 
-        if tools:
-            return LLMResponse(
-                content="",
-                tool_calls=tool_calls,
-                model="dry-run-rp",
-                provider="dry_run",
-                usage={"prompt_tokens": 120, "completion_tokens": 55},
-            )
-        return self._final_reply(messages, tier)
+        return LLMResponse(
+            content="",
+            tool_calls=tool_calls,
+            model="dry-run-action-recognizer",
+            provider="dry_run",
+            usage={"prompt_tokens": 120, "completion_tokens": 55},
+        )
 
     def _final_reply(self, messages: list[dict[str, Any]], tier: TierModelConfig) -> LLMResponse:
         last_user = next(

@@ -749,9 +749,9 @@ def build_sims4_st_artifacts(
     host: str = "127.0.0.1",
     port: int = 45792,
     token: str = "",
-    reply_ui_mode: Literal["notification", "modal"] = "notification",
+    reply_ui_mode: Literal["hud", "notification", "modal"] = "hud",
 ) -> dict:
-    """Validate & build Sims4ST_Bridge.ts4script, Sims4ST_PieMenu.package, and sims4_st_bridge.json."""
+    """Validate & build Sims4ST_Bridge.ts4script and sims4_st_bridge.json (and remove any stale Sims4ST_PieMenu.package)."""
     dest = output_dir
     if not dest:
         mods = config.mods_dir()

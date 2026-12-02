@@ -717,7 +717,7 @@ def _required_api_key_env(rp_cfg, profile_name: str) -> str | None:
     profile = rp_cfg.profiles.get(profile_name)
     if profile is None:
         return None
-    for tier_name in ("router", "cheap", "standard", "premium", "summarizer"):
+    for tier_name in ("router", "action_recognizer", "cheap", "standard", "premium", "summarizer"):
         tier = getattr(profile, tier_name, None)
         if tier is None:
             continue
@@ -727,7 +727,7 @@ def _required_api_key_env(rp_cfg, profile_name: str) -> str | None:
     return None
 
 
-def deploy_roleplay_mod(config: dict, reply_ui_mode: str = "notification") -> dict:
+def deploy_roleplay_mod(config: dict, reply_ui_mode: str = "hud") -> dict:
     """Build and deploy Sims 4-ST artifacts directly into ``SIMS4_MODS_DIR/Sims4ST``."""
     mods_dir = (config.get("paths") or {}).get("SIMS4_MODS_DIR")
     if not mods_dir:
@@ -880,14 +880,15 @@ def tui(host: str = "0.0.0.0",
 
             run_nanogpt_model_selector_tui(console)
         elif choice == "b":
-            ui_mode = Prompt.ask("UI mode", choices=["notification", "modal"], default="notification")
+            ui_mode = Prompt.ask("UI mode", choices=["hud", "notification", "modal"], default="hud")
             res = deploy_roleplay_mod(config, reply_ui_mode=ui_mode)
             if res.get("ok"):
                 out_dir = res.get("output_dir", "")
                 console.print(f"[green]Deployed Sims 4-ST mod files to:[/green] {out_dir}")
                 console.print("  - Sims4ST_Bridge.ts4script")
-                console.print("  - Sims4ST_PieMenu.package")
                 console.print("  - sims4_st_bridge.json")
+                if res.get("removed_stale_pie_menu"):
+                    console.print("  [dim]- Removed legacy Sims4ST_PieMenu.package[/dim]")
             else:
                 console.print(f"[red]Deploy failed:[/red] {res.get('error', 'unknown error')}")
         elif choice == "9":

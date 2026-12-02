@@ -1,7 +1,6 @@
 """Packager for Sims 4-ST Phase 2 live game artifacts:
 1. ``Sims4ST_Bridge.ts4script`` (validated Python 3.7 script archive)
-2. ``Sims4ST_PieMenu.package`` (retail DBPF v7.3 + STBL v5 + PieMenu/Interaction XML)
-3. ``sims4_st_bridge.json`` (loopback IPC & UI configuration)
+2. ``sims4_st_bridge.json`` (loopback IPC & UI configuration)
 """
 
 from __future__ import annotations
@@ -11,105 +10,7 @@ import json
 from pathlib import Path
 from typing import Literal
 
-from .bridge_mod.sims4_st.ui import pie_menu
-from .crypto.fnv import fnv32, fnv64
-from .dbpf.retail import RetailResource, build_retail_stbl_v5, write_retail_package
-from .models import TYPE_INTERACTION, TYPE_STBL
 from .pyengine.packager import build_ts4script
-
-TYPE_PIE_MENU_CATEGORY = 0x03E9D964
-
-CAT_ROLEPLAY_ID = fnv64("sims4st:category_roleplay", high_bit=True)
-CAT_SETTINGS_ID = fnv64("sims4st:category_roleplay_settings", high_bit=True)
-
-
-def _stbl_key(tag: str) -> int:
-    return fnv32(tag, high_bit=True)
-
-
-def _pie_menu_category_xml(instance_id: int, name: str, display_key: int, priority: int = 50) -> bytes:
-    xml = (
-        '<?xml version="1.0" encoding="utf-8"?>\n'
-        f'<I c="PieMenuCategory" i="pie_menu_category" m="interactions.pie_menu_category" '
-        f'n="{name}" s="{instance_id}">\n'
-        f'  <T n="_display_name">0x{display_key:08X}</T>\n'
-        f'  <T n="_display_priority">{priority}</T>\n'
-        '</I>\n'
-    )
-    return xml.encode("utf-8")
-
-
-def _interaction_xml(
-    instance_id: int,
-    name: str,
-    py_class: str,
-    display_key: int,
-    category_id: int | None = None,
-) -> bytes:
-    cat_line = f'  <T n="category">{category_id}</T>\n' if category_id is not None else ""
-    xml = (
-        '<?xml version="1.0" encoding="utf-8"?>\n'
-        f'<I c="{py_class}" i="interaction" m="sims4_st.ui.pie_menu" '
-        f'n="{name}" s="{instance_id}">\n'
-        f'  <T n="display_name">0x{display_key:08X}</T>\n'
-        f"{cat_line}"
-        '  <T n="target_type">TARGET</T>\n'
-        '  <T n="pie_menu_priority">5</T>\n'
-        '  <T n="allow_user_directed">True</T>\n'
-        '  <T n="allow_from_world">True</T>\n'
-        '</I>\n'
-    )
-    return xml.encode("utf-8")
-
-
-def build_pie_menu_package(output_path: Path | str) -> dict:
-    """Build ``Sims4ST_PieMenu.package`` using the retail DBPF v7.3 & STBL v5 codecs."""
-    strings = {
-        _stbl_key("sims4st:act.converse"): "Roleplay: Converse...",
-        _stbl_key("sims4st:act.assign_card"): "Roleplay: Assign Card...",
-        _stbl_key("sims4st:act.view_memory"): "Roleplay: View Memory",
-        _stbl_key("sims4st:act.end_scene"): "Roleplay: End Scene",
-        _stbl_key("sims4st:act.settings"): "Roleplay: Settings...",
-    }
-
-    resources: list[RetailResource] = [
-        RetailResource(
-            type=TYPE_STBL,
-            group=0x80000000,
-            instance=(0x00 << 56) | fnv32("sims4st_en_us", high_bit=False),
-            data=build_retail_stbl_v5(strings),
-        ),
-    ]
-
-    interactions = [
-        (pie_menu.TUNING_ID_CONVERSE, "sims4st_SI_Converse", "RoleplayConverseInteraction",
-         _stbl_key("sims4st:act.converse"), None),
-        (pie_menu.TUNING_ID_ASSIGN_CARD, "sims4st_SI_AssignCard", "RoleplayAssignCardInteraction",
-         _stbl_key("sims4st:act.assign_card"), None),
-        (pie_menu.TUNING_ID_VIEW_MEMORY, "sims4st_SI_ViewMemory", "RoleplayMemoryInteraction",
-         _stbl_key("sims4st:act.view_memory"), None),
-        (pie_menu.TUNING_ID_END_SCENE, "sims4st_SI_EndScene", "RoleplayEndSceneInteraction",
-         _stbl_key("sims4st:act.end_scene"), None),
-        (pie_menu.TUNING_ID_SETTINGS, "sims4st_SI_Settings", "RoleplaySettingsInteraction",
-         _stbl_key("sims4st:act.settings"), None),
-    ]
-
-    for iid, name, cls_name, dkey, cat_id in interactions:
-        resources.append(
-            RetailResource(
-                type=TYPE_INTERACTION,
-                group=0x00000000,
-                instance=iid,
-                data=_interaction_xml(iid, name, cls_name, dkey, cat_id),
-            )
-        )
-
-    dest = write_retail_package(resources, output_path)
-    return {
-        "package_path": str(dest),
-        "resource_count": len(resources),
-        "bytes_written": dest.stat().st_size,
-    }
 
 
 def build_all(
@@ -118,15 +19,15 @@ def build_all(
     host: str = "127.0.0.1",
     port: int = 45792,
     token: str = "",
-    reply_ui_mode: Literal["notification", "modal"] = "notification",
+    reply_ui_mode: Literal["hud", "notification", "modal"] = "hud",
 ) -> dict:
-    """Validate & package ``Sims4ST_Bridge.ts4script``, ``Sims4ST_PieMenu.package``, and config."""
+    """Validate & package ``Sims4ST_Bridge.ts4script`` and ``sims4_st_bridge.json``."""
     out = Path(output_dir).expanduser().resolve()
     out.mkdir(parents=True, exist_ok=True)
 
     source_root = Path(__file__).resolve().parent / "bridge_mod"
     ts4script_path = out / "Sims4ST_Bridge.ts4script"
-    pkg_path = out / "Sims4ST_PieMenu.package"
+    stale_pie = out / "Sims4ST_PieMenu.package"
     cfg_path = out / "sims4_st_bridge.json"
 
     script_res = build_ts4script(
@@ -142,7 +43,11 @@ def build_all(
             "script": script_res.as_dict(),
         }
 
-    pkg_res = build_pie_menu_package(pkg_path)
+    removed_stale_pie = False
+    if stale_pie.exists():
+        stale_pie.unlink()
+        removed_stale_pie = True
+
     cfg_data = {
         "host": host,
         "port": port,
@@ -158,7 +63,7 @@ def build_all(
         "ok": True,
         "output_dir": str(out),
         "ts4script": script_res.as_dict(),
-        "package": pkg_res,
+        "removed_stale_pie_menu": removed_stale_pie,
         "config_path": str(cfg_path),
     }
 
@@ -166,13 +71,13 @@ def build_all(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="sims4-st-build",
-        description="Build Sims4ST_Bridge.ts4script, Sims4ST_PieMenu.package, and sims4_st_bridge.json.",
+        description="Build Sims4ST_Bridge.ts4script and sims4_st_bridge.json.",
     )
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--host", type=str, default="127.0.0.1")
     parser.add_argument("--port", type=int, default=45792)
     parser.add_argument("--token", type=str, default="")
-    parser.add_argument("--ui", choices=("notification", "modal"), default="notification")
+    parser.add_argument("--ui", choices=("hud", "notification", "modal"), default="hud")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
 

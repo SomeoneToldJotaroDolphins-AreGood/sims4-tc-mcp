@@ -29,6 +29,7 @@ class TierModelConfig(BaseModel):
 
 class RoutingProfileConfig(BaseModel):
     router: TierModelConfig = Field(default_factory=TierModelConfig)
+    action_recognizer: TierModelConfig = Field(default_factory=TierModelConfig)
     cheap: TierModelConfig = Field(default_factory=TierModelConfig)
     standard: TierModelConfig = Field(default_factory=TierModelConfig)
     premium: TierModelConfig = Field(default_factory=TierModelConfig)
@@ -106,6 +107,12 @@ def default_config() -> RoleplayConfig:
                     temperature=0.1,
                     max_tokens=256,
                 ),
+                action_recognizer=TierModelConfig(
+                    provider="openrouter",
+                    model="google/gemini-2.0-flash-001",
+                    temperature=0.1,
+                    max_tokens=512,
+                ),
                 cheap=TierModelConfig(
                     provider="openrouter",
                     model="google/gemini-2.0-flash-001",
@@ -137,6 +144,12 @@ def default_config() -> RoleplayConfig:
                     model="gpt-4o-mini",
                     temperature=0.1,
                     max_tokens=256,
+                ),
+                action_recognizer=TierModelConfig(
+                    provider="nanogpt",
+                    model="gpt-4o-mini",
+                    temperature=0.1,
+                    max_tokens=512,
                 ),
                 cheap=TierModelConfig(
                     provider="nanogpt",
@@ -296,7 +309,7 @@ def dump_config_toml(cfg: RoleplayConfig) -> str:
             lines.append(f"default_headers = {_toml_value(prov.default_headers)}")
 
     for prof_name, prof in cfg.profiles.items():
-        for tier in ("router", "cheap", "standard", "premium", "summarizer"):
+        for tier in ("router", "action_recognizer", "cheap", "standard", "premium", "summarizer"):
             tc: TierModelConfig = getattr(prof, tier)
             lines.extend([
                 "",

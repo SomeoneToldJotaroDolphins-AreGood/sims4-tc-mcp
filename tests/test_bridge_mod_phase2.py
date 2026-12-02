@@ -77,30 +77,29 @@ def test_retail_dbpf_and_stbl_roundtrip_and_build_all(tmp_path):
     assert len(read_back) == 2
     assert parse_retail_stbl_v5(read_back[0].data)[0x80000002] == "Converse..."
 
-    # Build full Phase 2 artifacts
+    # Build full Phase 2 artifacts and ensure stale Sims4ST_PieMenu.package is removed
     out_dir = tmp_path / "Mods" / "Sims4ST"
+    stale_pie = out_dir / "Sims4ST_PieMenu.package"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stale_pie.write_bytes(b"stale")
     res = bridge_builder.build_all(out_dir, port=45799, reply_ui_mode="modal")
     assert res["ok"] is True
+    assert res["removed_stale_pie_menu"] is True
 
     script_zip = out_dir / "Sims4ST_Bridge.ts4script"
-    pie_pkg = out_dir / "Sims4ST_PieMenu.package"
     cfg_json = out_dir / "sims4_st_bridge.json"
     assert script_zip.is_file()
-    assert pie_pkg.is_file()
+    assert not stale_pie.exists()
     assert cfg_json.is_file()
 
     with zipfile.ZipFile(script_zip) as zf:
         names = set(zf.namelist())
         assert "sims4_st/__init__.py" in names
         assert "sims4_st/ipc.py" in names
-        assert "sims4_st/ui/pie_menu.py" in names
+        assert "sims4_st/commands.py" in names
+        assert "sims4_st/ui/pie_menu.py" not in names
         assert "mod_version.py" in names
 
-    pie_resources = read_retail_package(pie_pkg)
-    assert len(pie_resources) == 6  # 1 STBL + 5 ImmediateSuperInteraction (no SimData-less PieMenuCategory)
-    stbl_res = [r for r in pie_resources if r.type == TYPE_STBL][0]
-    parsed_strings = parse_retail_stbl_v5(stbl_res.data)
-    assert "Roleplay: Converse..." in parsed_strings.values()
     assert json.loads(cfg_json.read_text())["reply_ui_mode"] == "modal"
 
 
@@ -216,13 +215,23 @@ def test_phase2_mcp_tools(tmp_path, monkeypatch):
     assert st["status"] == "done", st
     assert "tdesc" in st["result"]
 
-    # Filtered inspect_retail_package (type_filter + limit) & inspect_package filter
-    pkg_all = server.build_sims4_st_artifacts(output_dir=str(tmp_path / "dist_inspect"))["package"]["package_path"]
-    insp_filtered = server.inspect_retail_package(pkg_all, type_filter=f"0x{TYPE_STBL:08X}", limit=1)
+    # Filtered inspect_retail_package (type_filter + limit) & group filter
+    pkg_all = tmp_path / "inspect_sample.package"
+    write_retail_package(
+        [
+            RetailResource(type=TYPE_STBL, group=0x80000000, instance=1, data=build_retail_stbl_v5({0x1: "A"})),
+            *[
+                RetailResource(type=TYPE_INTERACTION, group=0, instance=10 + i, data=b"<I/>")
+                for i in range(5)
+            ],
+        ],
+        pkg_all,
+    )
+    insp_filtered = server.inspect_retail_package(str(pkg_all), type_filter=f"0x{TYPE_STBL:08X}", limit=1)
     assert insp_filtered["total_entries"] == 6
     assert insp_filtered["returned"] == 1
     assert insp_filtered["entries"][0]["type"] == "STBL"
-    insp_grp = server.inspect_retail_package(pkg_all, group_filter="0x80000000", limit=10)
+    insp_grp = server.inspect_retail_package(str(pkg_all), group_filter="0x80000000", limit=10)
     assert insp_grp["returned"] == 1
 
 
@@ -723,17 +732,7 @@ def test_ts4_api_contracts_mocked(tmp_path, monkeypatch):
     assert 6 not in pairs_out and 7 not in pairs_out
     assert fake_outfit_list.serialized is True and info_a.resend_calls == 2
 
-    # Check H: PieMenu XML emits target_type, pie_menu_priority, and allow_from_world
-    built = bridge_builder.build_all(tmp_path / "dist_xml")
-    assert built["ok"] is True
-    pkg_entries = read_retail_package(tmp_path / "dist_xml" / "Sims4ST_PieMenu.package")
-    inter_xml = [r.data.decode("utf-8") for r in pkg_entries if r.type == TYPE_INTERACTION][0]
-    assert '<T n="target_type">TARGET</T>' in inter_xml
-    assert '<T n="pie_menu_priority">5</T>' in inter_xml
-    assert '<T n="allow_from_world">True</T>' in inter_xml
-    assert '<T n="category">' not in inter_xml
-
-    # Check I: generate_sim_from_card calls SimSpawner.create_sim_infos without invalid 'is_npc' kwarg
+    # Check H: generate_sim_from_card calls SimSpawner.create_sim_infos without invalid 'is_npc' kwarg
     spawn_res = mut_mod.generate_sim_from_card({
         "first_name": "Jane",
         "last_name": "Doe",

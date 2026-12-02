@@ -314,11 +314,14 @@ def test_deploy_roleplay_mod(sandbox):
 
     docs = _make_steam_prefix(sandbox)
     mods_dir = docs / "Mods"
+    out = mods_dir / "Sims4ST"
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "Sims4ST_PieMenu.package").write_bytes(b"stale")
     res = setup.deploy_roleplay_mod({"paths": {"SIMS4_MODS_DIR": str(mods_dir)}}, reply_ui_mode="modal")
     assert res["ok"] is True
-    out = mods_dir / "Sims4ST"
+    assert res["removed_stale_pie_menu"] is True
     assert (out / "Sims4ST_Bridge.ts4script").is_file()
-    assert (out / "Sims4ST_PieMenu.package").is_file()
+    assert not (out / "Sims4ST_PieMenu.package").exists()
     assert json.loads((out / "sims4_st_bridge.json").read_text())["reply_ui_mode"] == "modal"
 
 

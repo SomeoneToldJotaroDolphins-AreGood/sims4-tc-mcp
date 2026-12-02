@@ -17,7 +17,7 @@ class DirectorPreset(BaseModel):
         "You are directing and embodying a character inside The Sims 4 in real time."
     )
     pacing_rules: str = (
-        "Keep dialogue concise and grounded in the room; use execute_sim_actions for physical cues."
+        "Keep dialogue concise, vivid, and grounded in the room; physical Sim animations and state updates are handled in parallel."
     )
 
 
@@ -52,11 +52,12 @@ def load_director_preset(preset_id: str, home: Path | str | None = None) -> Dire
 
 
 def format_director_block(preset: DirectorPreset, reply_ui_mode: str = "notification") -> str:
-    length_hint = (
-        "Target 1-3 crisp sentences (under ~380 chars) so the in-game notification toast reads cleanly."
-        if reply_ui_mode == "notification"
-        else "Target 2-5 rich sentences suitable for the focused in-game reading dialog."
-    )
+    if reply_ui_mode == "hud":
+        length_hint = "Target 2-4 vivid sentences suitable for the floating chat HUD."
+    elif reply_ui_mode == "notification":
+        length_hint = "Target 1-3 crisp sentences (under ~380 chars) so the in-game notification toast reads cleanly."
+    else:
+        length_hint = "Target 2-5 rich sentences suitable for the focused in-game reading dialog."
     return (
         f"[{preset.name}]\n"
         f"{preset.system_preamble.strip()}\n\n"

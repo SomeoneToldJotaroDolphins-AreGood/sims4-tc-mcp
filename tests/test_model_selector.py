@@ -105,6 +105,8 @@ def test_save_config_deep_merge_preserves_siblings(tmp_path):
     cfg.active_profile = "nanogpt_balanced"
     cfg.profiles["nanogpt_balanced"].router.provider = "nanogpt"
     cfg.profiles["nanogpt_balanced"].router.model = "openai/gpt-4o-mini"
+    cfg.profiles["nanogpt_balanced"].action_recognizer.provider = "nanogpt"
+    cfg.profiles["nanogpt_balanced"].action_recognizer.model = "deepseek/deepseek-chat-v3"
     cfg.profiles["nanogpt_balanced"].premium.provider = "nanogpt"
     cfg.profiles["nanogpt_balanced"].premium.model = "anthropic/claude-sonnet-4"
 
@@ -114,6 +116,7 @@ def test_save_config_deep_merge_preserves_siblings(tmp_path):
     reloaded = load_config(rp_home)
     assert reloaded.active_profile == "nanogpt_balanced"
     assert reloaded.profiles["nanogpt_balanced"].router.model == "openai/gpt-4o-mini"
+    assert reloaded.profiles["nanogpt_balanced"].action_recognizer.model == "deepseek/deepseek-chat-v3"
     assert reloaded.profiles["nanogpt_balanced"].premium.model == "anthropic/claude-sonnet-4"
     # Sibling profiles & tiers remain intact via _deep_merge
     assert "openrouter_balanced" in reloaded.profiles
@@ -153,15 +156,15 @@ def test_run_nanogpt_model_selector_tui_end_to_end(tmp_path, monkeypatch):
         ),
     ]
 
-    # Prompt flow:
+    # Prompt flow (6-tier menu):
     # 1. NANOGPT_API_KEY -> "ng-live-key"
-    # 2. Action -> "1" (router)
+    # 2. Action -> "2" (action_recognizer)
     # 3. Filter -> "!tools", then select index "2" (deepseek/deepseek-chat-v3)
-    # 4. Action -> "4" (premium)
+    # 4. Action -> "5" (premium)
     # 5. Search -> "claude", then select index "1" (anthropic/claude-sonnet-4)
     # 6. Action -> "s" (save)
     # 7. Make active? -> "yes"
-    answers = iter(["ng-live-key", "1", "!tools", "2", "4", "claude", "1", "s", "yes"])
+    answers = iter(["ng-live-key", "2", "!tools", "2", "5", "claude", "1", "s", "yes"])
     monkeypatch.setattr("rich.prompt.Prompt.ask", lambda *a, **kw: next(answers))
 
     rc = run_nanogpt_model_selector_tui(
@@ -178,8 +181,8 @@ def test_run_nanogpt_model_selector_tui_end_to_end(tmp_path, monkeypatch):
 
     reloaded = load_config(rp_home)
     assert reloaded.active_profile == "nanogpt_balanced"
-    assert reloaded.profiles["nanogpt_balanced"].router.provider == "nanogpt"
-    assert reloaded.profiles["nanogpt_balanced"].router.model == "deepseek/deepseek-chat-v3"
+    assert reloaded.profiles["nanogpt_balanced"].action_recognizer.provider == "nanogpt"
+    assert reloaded.profiles["nanogpt_balanced"].action_recognizer.model == "deepseek/deepseek-chat-v3"
     assert reloaded.profiles["nanogpt_balanced"].premium.provider == "nanogpt"
     assert reloaded.profiles["nanogpt_balanced"].premium.model == "anthropic/claude-sonnet-4"
 

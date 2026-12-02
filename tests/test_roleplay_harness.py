@@ -166,3 +166,135 @@ def test_full_harness_turn_dry_run_and_memory(tmp_path):
     mem = SessionStore("default__jane_doe", home).load_memory()
     assert mem.beat_count == 2
     assert mem.rolling_summary != ""
+
+
+def test_parallel_action_recognizer_and_dialogue_writer(tmp_path):
+    from sims4_mcp.roleplay.llm_client import LLMResponse, ToolCall
+
+    home = init_workspace(tmp_path / "st_parallel")
+    cfg = load_config(home)
+    cfg.active_profile = "dry_run"
+    prof = cfg.profiles["dry_run"]
+    prof.router.model = "router-model"
+    prof.standard.model = "dialogue-prose-model"
+    prof.action_recognizer.model = "action-tool-model"
+
+    world = MockWorldState()
+    bridge = BridgeRPCClient()
+    bridge.bind_local_handler(world.handle_rpc)
+
+    class ParallelSpyLLM:
+        def __init__(self) -> None:
+            self.in_flight = 0
+            self.max_in_flight = 0
+            self.calls: list[dict] = []
+            self.barrier = asyncio.Barrier(2)
+
+        async def chat(self, provider, tier, messages, tools=None, response_format=None):
+            self.calls.append({"model": tier.model, "has_tools": bool(tools), "is_router": bool(response_format)})
+            if response_format and response_format.get("type") == "json_object":
+                return LLMResponse(
+                    content=json.dumps({
+                        "interaction_type": "physical_scene",
+                        "recommended_tier": "standard",
+                        "needs_catalog_lookup": True,
+                        "action_cues": [{"actor": "persona", "intent": "smile", "requires_object": None}],
+                        "needs_state_mutation": False,
+                        "reasoning": "parallel test",
+                    }),
+                    model=tier.model,
+                    provider=tier.provider,
+                    usage={"prompt_tokens": 10, "completion_tokens": 10},
+                )
+
+            # On the initial parallel fan-out, both dialogue (no tools) and action round 1 wait at the barrier.
+            is_followup_tool_msg = bool(messages and messages[-1].get("role") == "tool")
+            if not is_followup_tool_msg:
+                self.in_flight += 1
+                self.max_in_flight = max(self.max_in_flight, self.in_flight)
+                try:
+                    await asyncio.wait_for(self.barrier.wait(), timeout=2.0)
+                finally:
+                    self.in_flight -= 1
+
+            if not tools:
+                return LLMResponse(
+                    content='*grins warmly* "Good to see you!"',
+                    model=tier.model,
+                    provider=tier.provider,
+                    usage={"prompt_tokens": 30, "completion_tokens": 12},
+                )
+
+            if is_followup_tool_msg:
+                return LLMResponse(
+                    content="OK",
+                    model=tier.model,
+                    provider=tier.provider,
+                    usage={"prompt_tokens": 15, "completion_tokens": 3},
+                )
+
+            return LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="act_1",
+                        name="execute_sim_actions",
+                        arguments={"actions": [{"sim_id": 1001, "affordance_id": 25824, "target_sim_id": 2001}]},
+                    )
+                ],
+                model=tier.model,
+                provider=tier.provider,
+                usage={"prompt_tokens": 25, "completion_tokens": 14},
+            )
+
+    spy = ParallelSpyLLM()
+    harness = RoleplayHarness(cfg, bridge, home=home, llm=spy)
+    res = asyncio.run(harness.process_turn('*smiles warmly* "Hey Jane!"', suppress_game_reply=True))
+
+    assert spy.max_in_flight == 2
+    assert res.model_used == "dialogue-prose-model"
+    assert res.action_model_used == "action-tool-model"
+    assert res.action_error == ""
+    assert res.reply_text == '*grins warmly* "Good to see you!"'
+    assert res.actions_dispatched
+    assert res.usage == {"prompt_tokens": 70, "completion_tokens": 29}
+
+
+def test_action_recognizer_failure_isolated_from_dialogue(tmp_path):
+    from sims4_mcp.roleplay.llm_client import LLMResponse
+
+    home = init_workspace(tmp_path / "st_isolated")
+    cfg = load_config(home)
+    cfg.active_profile = "dry_run"
+    cfg.profiles["dry_run"].standard.model = "dialogue-prose-model"
+    cfg.profiles["dry_run"].action_recognizer.model = "broken-action-model"
+
+    world = MockWorldState()
+    bridge = BridgeRPCClient()
+    bridge.bind_local_handler(world.handle_rpc)
+
+    class FailingActionLLM:
+        async def chat(self, provider, tier, messages, tools=None, response_format=None):
+            if response_format:
+                return LLMResponse(
+                    content=json.dumps({"interaction_type": "physical_scene", "recommended_tier": "standard"}),
+                    model=tier.model,
+                    provider=tier.provider,
+                )
+            if tools:
+                raise RuntimeError("tool endpoint offline")
+            return LLMResponse(
+                content="Dialogue still succeeds!",
+                model=tier.model,
+                provider=tier.provider,
+                usage={"prompt_tokens": 12, "completion_tokens": 6},
+            )
+
+    harness = RoleplayHarness(cfg, bridge, home=home, llm=FailingActionLLM())
+    res = asyncio.run(harness.process_turn("*waves*", suppress_game_reply=True))
+
+    assert res.reply_text == "Dialogue still succeeds!"
+    assert res.model_used == "dialogue-prose-model"
+    assert res.action_model_used == "broken-action-model"
+    assert "RuntimeError: tool endpoint offline" in res.action_error
+    assert res.actions_dispatched == []
