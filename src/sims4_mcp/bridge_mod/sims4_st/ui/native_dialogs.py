@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Patch-resilient native TS4 UI dialog implementation (Phase 1)."""
 
+from ..config import log_exception
 from .base import RoleplayUI
 
 RESPONSE_REPLY = 1001
@@ -117,6 +118,32 @@ def _build_text_input(max_length=400):
         return text_input
 
 
+class _TextInputMap(dict):
+    """Dict mapping exposing keys as attributes for TS4 UiDialogTextInput.on_text_input."""
+
+    def __getattr__(self, name):
+        try:
+            return self[name]
+        except KeyError:
+            raise AttributeError(name)
+
+
+def _wrap_text_inputs(text_input):
+    mapping = {"text_input": text_input}
+    try:
+        from sims4.collections import make_immutable_slots_class
+        slots_cls = make_immutable_slots_class(("text_input",))
+        wrapped = slots_cls(mapping)
+        if (
+            getattr(wrapped, "text_input", None) is text_input
+            and dict(wrapped.items()).get("text_input") is text_input
+        ):
+            return wrapped
+    except Exception:
+        pass
+    return _TextInputMap(mapping)
+
+
 class NativeRoleplayUI(RoleplayUI):
     """Renders Sims 4-ST conversations via native Python UiDialog classes."""
 
@@ -161,7 +188,7 @@ class NativeRoleplayUI(RoleplayUI):
             icon_info=target_info or actor_info,
             text=lambda *args, **kwargs: _raw_loc("Type dialogue and *inline actions* (e.g. \"Hi!\" *smiles*)"),
             title=lambda *args, **kwargs: _raw_loc("Speak to {}".format(target_name or "Sim")),
-            text_inputs={"text_input": text_input},
+            text_inputs=_wrap_text_inputs(text_input),
         )
 
         def _on_response(dlg):
@@ -169,6 +196,8 @@ class NativeRoleplayUI(RoleplayUI):
             if getattr(dlg, "accepted", False):
                 responses = getattr(dlg, "text_input_responses", None) or {}
                 raw = str(responses.get("text_input") or "").strip()
+                if not raw and responses:
+                    raw = str(next(iter(responses.values()), "") or "").strip()
                 if raw and on_submit is not None:
                     on_submit(raw)
 
@@ -318,8 +347,8 @@ class NativeRoleplayUI(RoleplayUI):
                 text=lambda *args, **kwargs: _raw_loc(text),
             )
             _show_with_icon(notif, icon_data)
-        except Exception:
-            pass
+        except Exception as exc:
+            log_exception("show_notification failed", exc)
 
     def show_error(self, error_text):
         self.show_notification("Sims 4-ST Error", str(error_text or "Unknown error"))

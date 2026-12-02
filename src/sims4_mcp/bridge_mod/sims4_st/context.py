@@ -11,11 +11,20 @@ BIT_HAS_MET = 15803
 def _safe_name(obj, fallback=""):
     if obj is None:
         return fallback
-    for attr in ("full_name", "__name__", "tuning_name"):
+    full = getattr(obj, "full_name", None)
+    if full:
+        return str(full)
+    first = getattr(obj, "first_name", None) or ""
+    last = getattr(obj, "last_name", None) or ""
+    combined = " ".join(p for p in (str(first).strip(), str(last).strip()) if p)
+    if combined:
+        return combined
+    for attr in ("__name__", "tuning_name"):
         val = getattr(obj, attr, None)
         if val:
             return str(val)
-    return str(obj)
+    rendered = str(obj).strip()
+    return rendered if rendered else fallback
 
 
 def _format_sim_time():

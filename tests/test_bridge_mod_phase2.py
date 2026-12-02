@@ -635,6 +635,9 @@ def test_ts4_api_contracts_mocked(tmp_path, monkeypatch):
     assert actor_entry["age"] == "YOUNGADULT"
     assert actor_entry["gender"] == "FEMALE"
     assert actor_entry["motives"]["hunger"] == -24
+    assert ctx_mod._safe_name(types.SimpleNamespace(full_name="", first_name="Nova", last_name="Curious")) == "Nova Curious"
+    empty_obj = type("EmptyName", (), {"full_name": "", "__str__": lambda _self: ""})()
+    assert ctx_mod._safe_name(empty_obj, fallback="Sim 1") == "Sim 1"
 
     # Check D: Timed buff removal passes weakrefable sim_info (not int) + callback removes buff
     mut_res = mut_mod.mutate_game_state({"sim_id": 1001, "add_buffs": [300], "buff_duration_minutes": 15})
@@ -644,16 +647,21 @@ def test_ts4_api_contracts_mocked(tmp_path, monkeypatch):
     alarm_calls[0][2](None)
     assert info_a.removed_buffs == [42]
 
-    # Check E: NativeRoleplayUI input dialog builds UiTextInput with _TextInputLengthFixed + callable icon + icon_override
+    # Check E: NativeRoleplayUI input dialog builds UiTextInput with _TextInputLengthFixed + attribute-accessible text_inputs + icon_override
     ui = NativeRoleplayUI()
     submitted = []
     ui.open_input_dialog(1001, 2001, "Jane Doe", lambda txt: submitted.append(txt))
     assert len(shown_dialogs) == 1
     dlg_inst, show_kw = shown_dialogs[0]
-    ti = dlg_inst.kwargs["text_inputs"]["text_input"]
+    ti_map = dlg_inst.kwargs["text_inputs"]
+    ti = ti_map["text_input"]
+    assert hasattr(ti_map, "text_input") and ti_map.text_input is ti
+    assert list(ti_map.items()) == [("text_input", ti)]
     assert ti.length_restriction.max_length == 400
     assert callable(dlg_inst.icon) and dlg_inst.icon(dlg_inst.resolver) == ("icon", info_b)
     assert show_kw["icon_override"] == ("icon", info_b)
+    dlg_inst.listeners[0](dlg_inst)
+    assert submitted == ["Hello!"]
 
     # Check F: WickedWhims adapter cancels with FinishingType.USER_CANCEL
     sim_a.host_si = FakeWWSimInteraction()
