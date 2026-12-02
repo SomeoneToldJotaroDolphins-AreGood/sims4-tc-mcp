@@ -633,7 +633,7 @@ def _menu(console) -> None:
         ("4", "Change port", "8", "Extract tuning + TDESC  (ts4-extract)"),
         ("9", "Update server & TUI", "d", "Decompile game scripts  (ts4-extract)"),
         ("r", "Start Roleplay Daemon", "b", "Build & deploy mod  (Mods/Sims4ST)"),
-        ("q", "Quit", "", ""),
+        ("m", "Select NanoGPT models", "q", "Quit"),
     ]
     table = Table.grid(padding=(0, 1))
     table.add_column(justify="right", style="bold cyan", width=1)
@@ -796,7 +796,7 @@ def tui(host: str = "0.0.0.0",
 
     console = Console()
     config = _load_or_build(host, overrides)
-    choices = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "d", "r", "b", "q"]
+    choices = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "d", "r", "b", "m", "q"]
 
     while True:
         if console.is_terminal:
@@ -875,6 +875,10 @@ def tui(host: str = "0.0.0.0",
                               f"(exit {code}).[/yellow]")
         elif choice == "r":
             run_roleplay_daemon_tui(console)
+        elif choice == "m":
+            from .roleplay.model_selector import run_nanogpt_model_selector_tui
+
+            run_nanogpt_model_selector_tui(console)
         elif choice == "b":
             ui_mode = Prompt.ask("UI mode", choices=["notification", "modal"], default="notification")
             res = deploy_roleplay_mod(config, reply_ui_mode=ui_mode)
@@ -969,6 +973,8 @@ def _parser() -> argparse.ArgumentParser:
                         help="git pull, uv sync, and restart background service")
     parser.add_argument("--roleplay", action="store_true",
                         help="prompt for API key if needed and start sims4-st-daemon")
+    parser.add_argument("--models", action="store_true",
+                        help="fetch NanoGPT models and configure routing tiers")
     parser.add_argument("--deploy-mod", action="store_true",
                         help="build and deploy Sims 4-ST bridge files into Mods/Sims4ST")
     parser.add_argument("--print-client-config", action="store_true",
@@ -1012,6 +1018,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.roleplay:
         from rich.console import Console
         return run_roleplay_daemon_tui(Console())
+    if args.models:
+        from rich.console import Console
+        from .roleplay.model_selector import run_nanogpt_model_selector_tui
+
+        return run_nanogpt_model_selector_tui(Console())
     if args.decompile:
         code = decompile_game_scripts()
         config = _load_or_build(args.host, overrides)

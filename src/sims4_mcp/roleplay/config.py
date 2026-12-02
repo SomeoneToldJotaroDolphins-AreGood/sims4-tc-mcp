@@ -227,19 +227,108 @@ def save_env_var(key: str, value: str, home: Path | str | None = None) -> Path:
     return env_path
 
 
+def _deep_merge(base: dict, override: dict) -> dict:
+    """Recursively merge TOML overrides into defaults without dropping sibling keys."""
+    merged = dict(base)
+    for key, val in override.items():
+        if isinstance(val, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], val)
+        else:
+            merged[key] = val
+    return merged
+
+
+def _toml_key(key: str) -> str:
+    if key and all(ch.isalnum() or ch in ("_", "-") for ch in key):
+        return key
+    return json.dumps(key)
+
+
+def _toml_value(val: object) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (int, float)):
+        return str(val)
+    if isinstance(val, list):
+        return "[" + ", ".join(_toml_value(item) for item in val) + "]"
+    if isinstance(val, dict):
+        pairs = [f"{json.dumps(str(k))} = {_toml_value(v)}" for k, v in val.items()]
+        return "{ " + ", ".join(pairs) + " }"
+    return json.dumps("" if val is None else str(val))
+
+
+def dump_config_toml(cfg: RoleplayConfig) -> str:
+    """Serialize a RoleplayConfig to valid TOML verified against tomllib."""
+    lines: list[str] = [
+        "# Sims 4-ST Headless Configuration (no web UI)",
+        f"active_profile = {_toml_value(cfg.active_profile)}",
+        f"active_persona = {_toml_value(cfg.active_persona)}",
+        f"active_character = {_toml_value(cfg.active_character)}",
+        f"active_worldbooks = {_toml_value(cfg.active_worldbooks)}",
+        f"director_preset = {_toml_value(cfg.director_preset)}",
+        "",
+        "[ui]",
+        f"reply_ui_mode = {_toml_value(cfg.ui.reply_ui_mode)}",
+        f"reply_delay_ms = {_toml_value(cfg.ui.reply_delay_ms)}",
+        f"max_notification_chars = {_toml_value(cfg.ui.max_notification_chars)}",
+        f"allow_temp_props = {_toml_value(cfg.ui.allow_temp_props)}",
+        "",
+        "[bridge]",
+        f"host = {_toml_value(cfg.bridge.host)}",
+        f"port = {_toml_value(cfg.bridge.port)}",
+        f"control_port = {_toml_value(cfg.bridge.control_port)}",
+        f"token = {_toml_value(cfg.bridge.token)}",
+        "",
+        "[memory]",
+        f"history_window = {_toml_value(cfg.memory.history_window)}",
+        f"summarize_every = {_toml_value(cfg.memory.summarize_every)}",
+        f"worldbook_token_budget = {_toml_value(cfg.memory.worldbook_token_budget)}",
+    ]
+
+    for prov_name, prov in cfg.providers.items():
+        lines.extend([
+            "",
+            f"[providers.{_toml_key(prov_name)}]",
+            f"base_url = {_toml_value(prov.base_url)}",
+            f"api_key_env = {_toml_value(prov.api_key_env)}",
+        ])
+        if prov.default_headers:
+            lines.append(f"default_headers = {_toml_value(prov.default_headers)}")
+
+    for prof_name, prof in cfg.profiles.items():
+        for tier in ("router", "cheap", "standard", "premium", "summarizer"):
+            tc: TierModelConfig = getattr(prof, tier)
+            lines.extend([
+                "",
+                f"[profiles.{_toml_key(prof_name)}.{_toml_key(tier)}]",
+                f"provider = {_toml_value(tc.provider)}",
+                f"model = {_toml_value(tc.model)}",
+                f"temperature = {_toml_value(tc.temperature)}",
+                f"max_tokens = {_toml_value(tc.max_tokens)}",
+                f"timeout_s = {_toml_value(tc.timeout_s)}",
+            ])
+
+    return "\n".join(lines) + "\n"
+
+
 def load_config(home: Path | str | None = None) -> RoleplayConfig:
     root = resolve_home(home)
     cfg_path = root / "config.toml"
     if not cfg_path.is_file():
         return default_config()
     raw = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
-    base = default_config().model_dump()
-    for key, val in raw.items():
-        if isinstance(val, dict) and isinstance(base.get(key), dict):
-            base[key] = {**base[key], **val}
-        else:
-            base[key] = val
+    base = _deep_merge(default_config().model_dump(), raw)
     return RoleplayConfig.model_validate(base)
+
+
+def save_config(cfg: RoleplayConfig, home: Path | str | None = None) -> Path:
+    """Persist RoleplayConfig cleanly to config.toml inside the sims4-st workspace."""
+    root = init_workspace(home)
+    cfg_path = root / "config.toml"
+    content = dump_config_toml(cfg)
+    tomllib.loads(content)
+    cfg_path.write_text(content, encoding="utf-8")
+    return cfg_path
 
 
 _STARTER_CONFIG_TOML = """# Sims 4-ST Headless Configuration (no web UI)

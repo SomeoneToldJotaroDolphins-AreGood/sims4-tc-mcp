@@ -269,6 +269,7 @@ def test_update_cli_flag_and_tui_menu(sandbox, monkeypatch, capsys):
     assert "Update server & TUI" in menu_text
     assert "Start Roleplay Daemon" in menu_text
     assert "Build & deploy mod" in menu_text
+    assert "Select NanoGPT models" in menu_text
 
 
 def test_roleplay_env_file_roundtrip_and_daemon_profile(tmp_path, monkeypatch):
