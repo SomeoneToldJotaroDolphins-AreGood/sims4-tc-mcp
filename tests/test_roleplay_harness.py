@@ -342,3 +342,519 @@ def test_sit_at_bed_pre_resolve_sim_reconcile_and_dry_run_turn(tmp_path):
         and a.get("target_object") == "Comfy Bed"
         for a in res_live_ids.actions_dispatched
     )
+
+
+def test_openai_compat_reasoning_model_bumps_tokens_and_strips_reasoning(monkeypatch):
+    from sims4_mcp.roleplay.config import ProviderConfig, TierModelConfig
+
+    monkeypatch.setenv("NANOGPT_API_KEY", "test-key")
+    seen: list[dict] = []
+
+    def fake_transport(url, headers, body, timeout_s):
+        seen.append({"body": body, "timeout_s": timeout_s})
+        return {
+            "model": body["model"],
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "content": '*grins warmly* "Hey there!"',
+                        "reasoning": "Let me respond warmly as Jane.",
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 45},
+        }
+
+    client = OpenAICompatClient(transport=fake_transport)
+    provider = ProviderConfig(base_url="https://nano-gpt.com/api/v1", api_key_env="NANOGPT_API_KEY")
+
+    for model_id in ("google/gemma-4-31b-it:thinking", "xiaomi/mimo-v2.6-pro"):
+        tier = TierModelConfig(provider="nanogpt", model=model_id, max_tokens=450, timeout_s=45.0)
+        resp = asyncio.run(client.chat(provider, tier, [{"role": "user", "content": "Hi"}]))
+        assert resp.content == '*grins warmly* "Hey there!"'
+        assert resp.reasoning == "Let me respond warmly as Jane."
+        assert resp.finish_reason == "stop"
+
+    assert len(seen) == 2
+    assert seen[0]["body"]["max_tokens"] == 2048
+    assert seen[0]["timeout_s"] == 60.0
+    assert seen[1]["body"]["max_tokens"] == 2048
+    assert seen[1]["timeout_s"] == 60.0
+    assert "reasoning_effort" not in seen[0]["body"]
+
+
+def test_openai_compat_unknown_reasoning_model_retries_and_caches(monkeypatch):
+    from sims4_mcp.roleplay.config import ProviderConfig, TierModelConfig
+
+    monkeypatch.setenv("NANOGPT_API_KEY", "test-key")
+    seen_max_tokens: list[int] = []
+
+    def fake_transport(url, headers, body, timeout_s):
+        seen_max_tokens.append(body["max_tokens"])
+        if body["max_tokens"] < 2048:
+            return {
+                "model": body["model"],
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {"content": "", "reasoning": "still thinking..."},
+                    }
+                ],
+                "usage": {"prompt_tokens": 15, "completion_tokens": 450},
+            }
+        return {
+            "model": body["model"],
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {"content": '"Sorry, I spaced out!"', "reasoning": "done thinking"},
+                }
+            ],
+            "usage": {"prompt_tokens": 15, "completion_tokens": 120},
+        }
+
+    client = OpenAICompatClient(transport=fake_transport)
+    provider = ProviderConfig(base_url="https://nano-gpt.com/api/v1", api_key_env="NANOGPT_API_KEY")
+    tier = TierModelConfig(provider="nanogpt", model="vendor/custom-mystery-model", max_tokens=450, timeout_s=45.0)
+
+    resp1 = asyncio.run(client.chat(provider, tier, [{"role": "user", "content": "Hi"}]))
+    assert resp1.content == '"Sorry, I spaced out!"'
+    assert resp1.reasoning == "done thinking"
+    assert resp1.usage == {"prompt_tokens": 30, "completion_tokens": 570}
+    assert seen_max_tokens == [450, 2048]
+
+    resp2 = asyncio.run(client.chat(provider, tier, [{"role": "user", "content": "Again"}]))
+    assert resp2.content == '"Sorry, I spaced out!"'
+    assert seen_max_tokens == [450, 2048, 2048]
+
+
+def test_openai_compat_strips_inline_and_block_thinking(monkeypatch):
+    from sims4_mcp.roleplay.config import ProviderConfig, TierModelConfig
+
+    monkeypatch.setenv("NANOGPT_API_KEY", "test-key")
+    responses = iter([
+        {
+            "model": "m1",
+            "choices": [{"finish_reason": "stop", "message": {"content": "<think>secret plan</think>Hello!"}}],
+        },
+        {
+            "model": "m2",
+            "choices": [{"finish_reason": "length", "message": {"content": "Hi <thought>truncated thoughts"}}],
+        },
+        {
+            "model": "m3",
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "content": [
+                            {"type": "thinking", "thinking": "pondering"},
+                            {"type": "text", "text": "Actual reply."},
+                        ]
+                    },
+                }
+            ],
+        },
+    ])
+
+    client = OpenAICompatClient(transport=lambda *_a, **_kw: next(responses))
+    provider = ProviderConfig(base_url="https://nano-gpt.com/api/v1", api_key_env="NANOGPT_API_KEY")
+    tier = TierModelConfig(provider="nanogpt", model="plain-model", max_tokens=256)
+
+    r1 = asyncio.run(client.chat(provider, tier, [{"role": "user", "content": "1"}]))
+    assert r1.content == "Hello!"
+    assert r1.reasoning == "secret plan"
+
+    r2 = asyncio.run(client.chat(provider, tier, [{"role": "user", "content": "2"}]))
+    assert r2.content == "Hi"
+    assert r2.reasoning == "truncated thoughts"
+
+    r3 = asyncio.run(client.chat(provider, tier, [{"role": "user", "content": "3"}]))
+    assert r3.content == "Actual reply."
+    assert r3.reasoning == "pondering"
+
+
+def test_harness_empty_dialogue_sets_warning_and_skips_history(tmp_path):
+    from sims4_mcp.roleplay.llm_client import LLMResponse
+
+    home = init_workspace(tmp_path / "st_empty_dlg")
+    cfg = load_config(home)
+    cfg.active_profile = "dry_run"
+
+    world = MockWorldState()
+    bridge = BridgeRPCClient()
+    bridge.bind_local_handler(world.handle_rpc)
+
+    class EmptyDialogueLLM:
+        async def chat(self, provider, tier, messages, tools=None, response_format=None):
+            if response_format:
+                return LLMResponse(
+                    content=json.dumps({"interaction_type": "casual_banter", "recommended_tier": "cheap"}),
+                    model="router-m",
+                    provider=tier.provider,
+                )
+            if tools:
+                return LLMResponse(content="OK", model="act-m", provider=tier.provider)
+            return LLMResponse(
+                content="",
+                reasoning="ran out of budget thinking",
+                finish_reason="length",
+                model="think-m",
+                provider=tier.provider,
+                usage={"prompt_tokens": 100, "completion_tokens": 450},
+            )
+
+    harness = RoleplayHarness(cfg, bridge, home=home, llm=EmptyDialogueLLM())
+    res = asyncio.run(harness.process_turn("Hello Jane", suppress_game_reply=True))
+
+    assert res.reply_text == "*smiles softly and pauses*"
+    assert "think-m" in res.dialogue_warning
+    assert "finish_reason=length" in res.dialogue_warning
+    assert "reasoning_chars=26" in res.dialogue_warning
+    assert "completion_tokens=450" in res.dialogue_warning
+
+    store = SessionStore("default__jane_doe", home)
+    assert store.recent_turns(10) == []
+    mem = store.load_memory()
+    assert mem.beat_count == 0
+    assert mem.total_completion_tokens == 450
+
+
+def test_init_workspace_upgrades_legacy_director_preset_only(tmp_path):
+    from sims4_mcp.roleplay.config import _LEGACY_STARTER_DIRECTOR_TOMLS, _STARTER_DIRECTOR_TOML
+
+    for idx, legacy_text in enumerate(_LEGACY_STARTER_DIRECTOR_TOMLS):
+        home1 = tmp_path / f"st_legacy_{idx}"
+        (home1 / "presets").mkdir(parents=True)
+        p1 = home1 / "presets" / "marinara_director.toml"
+        p1.write_text(legacy_text, encoding="utf-8")
+
+        init_workspace(home1)
+        assert p1.read_text(encoding="utf-8") == _STARTER_DIRECTOR_TOML
+        assert "execute_sim_actions" not in p1.read_text(encoding="utf-8")
+        assert "search_game_catalog" not in p1.read_text(encoding="utf-8")
+
+    home2 = tmp_path / "st_custom"
+    (home2 / "presets").mkdir(parents=True)
+    p2 = home2 / "presets" / "marinara_director.toml"
+    custom = 'name = "My Custom"\nsystem_preamble = "Custom."\npacing_rules = "Short."\n'
+    p2.write_text(custom, encoding="utf-8")
+
+    init_workspace(home2)
+    assert p2.read_text(encoding="utf-8") == custom
+
+
+def test_apply_sensible_tier_params_preserves_models_and_upgrades_legacy():
+    from sims4_mcp.roleplay.config import apply_sensible_tier_params, default_config
+
+    cfg = default_config()
+    prof = cfg.profiles["nanogpt_balanced"]
+    prof.router.model = "my/custom-router"
+    prof.router.temperature = 0.1
+    prof.router.max_tokens = 256
+    prof.router.timeout_s = 45.0
+    prof.cheap.model = "google/gemma-4-31b-it:thinking"
+    prof.cheap.temperature = 0.75
+    prof.cheap.max_tokens = 450
+    prof.cheap.timeout_s = 45.0
+    prof.cheap.top_p = None
+    prof.cheap.presence_penalty = None
+    prof.cheap.frequency_penalty = None
+    prof.standard.model = "xiaomi/mimo-v2.6-pro"
+    prof.standard.temperature = 0.8
+    prof.standard.max_tokens = 600
+    prof.standard.timeout_s = 45.0
+    prof.standard.top_p = None
+    prof.standard.presence_penalty = None
+    prof.standard.frequency_penalty = None
+    prof.premium.model = "vendor/custom-premium"
+    prof.premium.temperature = 0.85
+    prof.premium.max_tokens = 700
+    prof.premium.timeout_s = 45.0
+    prof.premium.top_p = None
+    prof.premium.presence_penalty = None
+    prof.premium.frequency_penalty = None
+    prof.summarizer.model = "vendor/custom-sum"
+    prof.summarizer.temperature = 0.2
+    prof.summarizer.max_tokens = 300
+    prof.summarizer.timeout_s = 45.0
+    prof.summarizer.top_p = None
+    prof.action_recognizer.provider = "nanogpt_decisions"
+    prof.action_recognizer.model = "typesafe/jev-latest"
+    prof.action_recognizer.temperature = 0.1
+    prof.action_recognizer.max_tokens = 512
+    prof.action_recognizer.timeout_s = 45.0
+
+    assert apply_sensible_tier_params(cfg) is True
+
+    # Models and providers untouched
+    assert prof.router.model == "my/custom-router"
+    assert prof.cheap.model == "google/gemma-4-31b-it:thinking"
+    assert prof.standard.model == "xiaomi/mimo-v2.6-pro"
+    assert prof.premium.model == "vendor/custom-premium"
+    assert prof.summarizer.model == "vendor/custom-sum"
+    assert prof.action_recognizer.model == "typesafe/jev-latest"
+    assert prof.action_recognizer.provider == "nanogpt_decisions"
+
+    # Legacy params upgraded + reasoning floors applied
+    assert prof.router.temperature == 0.0
+    assert prof.router.timeout_s == 20.0
+    assert prof.action_recognizer.temperature == 0.0
+    assert prof.action_recognizer.max_tokens == 1
+    assert prof.action_recognizer.timeout_s == 15.0
+    assert prof.cheap.temperature == 0.85
+    assert prof.cheap.top_p == 0.95
+    assert prof.cheap.presence_penalty == 0.15
+    assert prof.cheap.frequency_penalty == 0.1
+    assert prof.cheap.max_tokens == 2048
+    assert prof.cheap.timeout_s == 60.0
+    assert prof.cheap.reasoning_effort == "low"
+    assert prof.standard.temperature == 0.9
+    assert prof.standard.max_tokens == 2400
+    assert prof.standard.timeout_s == 75.0
+    assert prof.standard.reasoning_effort == "low"
+    assert prof.premium.temperature == 0.95
+    assert prof.premium.max_tokens == 2048
+    assert prof.premium.timeout_s == 75.0
+    assert prof.summarizer.max_tokens == 512
+    assert prof.summarizer.top_p == 0.9
+
+
+def test_openai_compat_optional_params_claude_omit_and_400_fallback(monkeypatch):
+    from sims4_mcp.roleplay.config import ProviderConfig, TierModelConfig
+
+    monkeypatch.setenv("NANOGPT_API_KEY", "test-key")
+    payloads: list[dict] = []
+
+    def fake_transport(url, headers, body, timeout_s):
+        payloads.append(dict(body))
+        if body["model"] == "vendor/strict-model" and any(
+            k in body for k in ("top_p", "presence_penalty", "frequency_penalty", "reasoning_effort")
+        ):
+            raise RuntimeError("LLM HTTP 400 from https://nano-gpt.com: unsupported parameter")
+        return {
+            "model": body["model"],
+            "choices": [{"finish_reason": "stop", "message": {"content": "Hello!"}}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+        }
+
+    client = OpenAICompatClient(transport=fake_transport)
+    provider = ProviderConfig(base_url="https://nano-gpt.com/api/v1", api_key_env="NANOGPT_API_KEY")
+
+    # 1. Normal model gets all optional params
+    t1 = TierModelConfig(
+        provider="nanogpt",
+        model="vendor/open-model",
+        temperature=0.9,
+        top_p=0.95,
+        presence_penalty=0.2,
+        frequency_penalty=0.1,
+        reasoning_effort="low",
+        max_tokens=1024,
+    )
+    asyncio.run(client.chat(provider, t1, [{"role": "user", "content": "hi"}]))
+    assert payloads[0]["top_p"] == 0.95
+    assert payloads[0]["presence_penalty"] == 0.2
+    assert payloads[0]["frequency_penalty"] == 0.1
+    assert payloads[0]["reasoning_effort"] == "low"
+
+    # 2. Claude omits top_p
+    t2 = t1.model_copy(update={"model": "anthropic/claude-3.7-sonnet"})
+    asyncio.run(client.chat(provider, t2, [{"role": "user", "content": "hi"}]))
+    assert "top_p" not in payloads[1]
+    assert payloads[1]["presence_penalty"] == 0.2
+
+    # 3. Strict model 400s -> retries minimal and caches
+    t3 = t1.model_copy(update={"model": "vendor/strict-model"})
+    r3 = asyncio.run(client.chat(provider, t3, [{"role": "user", "content": "hi"}]))
+    assert r3.content == "Hello!"
+    assert "top_p" in payloads[2]
+    assert "top_p" not in payloads[3]
+    assert "presence_penalty" not in payloads[3]
+    assert "frequency_penalty" not in payloads[3]
+    assert "reasoning_effort" not in payloads[3]
+
+    asyncio.run(client.chat(provider, t3, [{"role": "user", "content": "again"}]))
+    assert len(payloads) == 5
+    assert "top_p" not in payloads[4]
+
+
+def test_narrative_scene_brief_macros_and_card_examples(tmp_path):
+    from sims4_mcp.roleplay.llm_client import LLMResponse
+
+    home = init_workspace(tmp_path / "st_narrative")
+    cfg = load_config(home)
+    cfg.active_profile = "dry_run"
+
+    card_path = home / "characters" / "jane_doe.json"
+    card_data = json.loads(card_path.read_text(encoding="utf-8"))
+    card_data["data"]["description"] = "{{char}} greets {{user}} warmly."
+    card_data["data"]["first_mes"] = "{{char}} waves to {{user}} from the porch."
+    card_data["data"]["mes_example"] = "<START>\n{{user}}: Hey!\n{{char}}: *grins* Right on time."
+    card_path.write_text(json.dumps(card_data), encoding="utf-8")
+
+    scene = {
+        "ok": True,
+        "lot": {
+            "name": "Streamlet Single",
+            "venue": "venue_residential",
+            "time_of_day": "Evening",
+            "sim_time_hhmm": "19:15",
+            "weather": "Clear",
+        },
+        "sims": [
+            {
+                "sim_id": 618426439654506507,
+                "name": "Nova Curious",
+                "age": "YOUNGADULT",
+                "mood": "Mood_Stressed",
+                "posture": "posture_Sit",
+                "motives": {"energy": -40, "hunger": -50},
+                "friendship": 0.0,
+                "romance": 0.0,
+                "has_met": False,
+            }
+        ],
+        "nearby_objects": [
+            {
+                "object_id": 16434978009707970608,
+                "name": "object_sitDecoBenchCE3x1_01",
+                "tags": ["buycatss_outdoorbench", "func_ghostnap"],
+                "affordances": [{"id": 31564, "name": "seating_Sit"}],
+                "distance": 0.0,
+            },
+            {
+                "object_id": 629685533876355588,
+                "name": "default_jig",
+                "tags": ["func_jig"],
+                "affordances": [],
+                "distance": 0.0,
+            },
+            {
+                "object_id": 629685533842997257,
+                "name": "object_AttractorPoint",
+                "tags": ["func_spawner"],
+                "affordances": [],
+                "distance": 5.0,
+            },
+        ],
+        "adapters": [],
+    }
+
+    bridge = BridgeRPCClient()
+    bridge.bind_local_handler(lambda m, _p: scene if m == "get_scene_context" else {"ok": True})
+
+    captured: list[list[dict]] = []
+
+    class CaptureDialogueLLM:
+        async def chat(self, provider, tier, messages, tools=None, response_format=None):
+            if response_format:
+                return LLMResponse(content=json.dumps({"interaction_type": "casual_banter", "recommended_tier": "cheap"}))
+            if not tools:
+                captured.append(messages)
+                return LLMResponse(content='"Hey there."', model="dlg-m")
+            return LLMResponse(content="OK", model="act-m")
+
+    harness = RoleplayHarness(cfg, bridge, home=home, llm=CaptureDialogueLLM())
+    asyncio.run(harness.process_turn("Hello!", suppress_game_reply=True))
+
+    sys_msg = captured[0][0]["content"]
+    assert "{{char}}" not in sys_msg
+    assert "{{user}}" not in sys_msg
+    assert "Jane Doe greets Alex warmly." in sys_msg
+    assert "[Dialogue Voice Examples]" in sys_msg
+    assert "Right on time." in sys_msg
+    assert "[Opening Beat]" in sys_msg
+    assert "Jane Doe waves to Alex from the porch." in sys_msg
+    assert "618426439654506507" not in sys_msg
+    assert "16434978009707970608" not in sys_msg
+    assert "buycatss_outdoorbench" not in sys_msg
+    assert "default_jig" not in sys_msg.lower()
+    assert "attractorpoint" not in sys_msg.lower()
+    assert "Outdoor Bench" in sys_msg
+    assert "just met (strangers)" in sys_msg
+
+
+def test_jev_candidates_live_affordances_full_catalog_baseline_and_solo_guard(tmp_path, monkeypatch):
+    from sims4_mcp.roleplay.harness import _REAL_BUFF_BASELINE, _REAL_SOCIAL_BASELINE
+    from sims4_mcp.tuning import catalog
+
+    home = init_workspace(tmp_path / "st_jev_cand")
+    cfg = load_config(home)
+    bridge = BridgeRPCClient()
+    harness = RoleplayHarness(cfg, bridge, home=home)
+
+    monkeypatch.setattr(catalog, "catalog_status", lambda: {"indexed": True, "items": 5000})
+    monkeypatch.setattr(
+        catalog,
+        "search_catalog",
+        lambda *_a, **kw: {"count": 0, "results": []}
+        if kw.get("kind") == "buff"
+        else {
+            "count": 4,
+            "results": [
+                {"id": 122421, "kind": "interaction", "name": "clubInteractionGroup_Social_Hug", "display_name": "Club Hug", "class": "ClubInteractionGroup", "target_type": "sim"},
+                {"id": 999001, "kind": "interaction", "name": "simPicker_Chat", "display_name": "Picker Chat", "class": "SimPickerInteraction", "target_type": "sim"},
+                {"id": 345033, "kind": "interaction", "name": "super_Social_Infant_SmileAtPet", "display_name": "Infant Smile", "class": "SocialSuperInteraction", "target_type": "sim"},
+                {"id": 14562, "kind": "interaction", "name": "Wedding_BrideGroom_Flirt", "display_name": "Wedding Flirt", "class": "SocialMixerInteraction", "target_type": "sim"},
+            ],
+        },
+    )
+
+    scene = {
+        "nearby_objects": [
+            {
+                "object_id": 55555,
+                "name": "object_sitDecoBenchCE3x1_01",
+                "tags": ["buycatss_outdoorbench"],
+                "distance": 1.0,
+                "affordances": [
+                    {"id": 31564, "name": "seating_Sit"},
+                    {"id": 276516, "name": "infant_PlayIn_Generic"},
+                    {"id": 102633, "name": "Gardening_Ghost_Decay_Plants"},
+                ],
+            }
+        ],
+    }
+
+    interactions, buffs = harness._gather_jev_action_candidates(
+        player_text="*sits on the bench*",
+        scene=scene,
+        decision=heuristic_classify("*sits on the bench*"),
+        actor_age="YOUNGADULT",
+        has_partner=True,
+    )
+    inter_ids = {int(h["id"]) for h in interactions}
+    assert 31564 in inter_ids  # live scene affordance prioritized
+    assert interactions[0]["_target_object_id"] == 55555
+    assert 122421 not in inter_ids
+    assert 999001 not in inter_ids
+    assert 345033 not in inter_ids
+    assert 14562 not in inter_ids
+    assert 276516 not in inter_ids
+    assert 102633 not in inter_ids
+    assert all(b["id"] in {int(x["id"]) for x in _REAL_BUFF_BASELINE} for b in buffs)
+    assert any(h["id"] == _REAL_SOCIAL_BASELINE[0]["id"] for h in interactions)
+
+    # Object payload omits fake social fallback 25824 and keeps exact object_id + intent
+    obj_payload = harness._build_sim_action_payload(
+        interactions[0],
+        actor_sim_id=1001,
+        other_sim_id=2001,
+        scene=scene,
+        intent="sit on bench",
+    )
+    assert obj_payload["target_object_id"] == 55555
+    assert obj_payload["intent"] == "sit on bench"
+    assert "fallback_affordance_id" not in obj_payload
+
+    # Solo guard omits sim-targeted actions
+    solo_inters, _ = harness._gather_jev_action_candidates(
+        player_text="*sits on the bench*",
+        scene=scene,
+        decision=heuristic_classify("*sits on the bench*"),
+        actor_age="YOUNGADULT",
+        has_partner=False,
+    )
+    assert all(h["target_type"] != "sim" for h in solo_inters)

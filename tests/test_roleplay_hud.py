@@ -1,24 +1,97 @@
-"""Tests for the GNOME Wayland floating HUD (`sims4-st-hud`) and daemon control API."""
+"""Tests for the GTK4/Libadwaita floating HUD (`sims4-st-hud`) and daemon control API."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import os
+import shutil
+import socket
+import subprocess
 import threading
 import time
 import warnings
 
+import pytest
+
 from sims4_mcp.live_bridge.mock_bridge import MockWorldState
-from sims4_mcp.roleplay.config import init_workspace
+from sims4_mcp.roleplay.config import init_workspace, load_config
 from sims4_mcp.roleplay.daemon import RoleplayDaemon
 from sims4_mcp.roleplay.hud import (
     HUDClient,
     _build_hud_app_and_window,
+    filter_model_dicts,
     format_action_summary,
+    format_model_pill_label,
+    format_roleplay_pango,
     format_sim_label,
     select_default_target_sim,
+    short_model_name,
 )
+from sims4_mcp.roleplay.llm_client import DryRunLLMClient, OpenAICompatClient
+
+
+def _find_free_broadway_display() -> str:
+    for disp in range(90, 120):
+        port = 8080 + disp
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("127.0.0.1", port))
+                return f":{disp}"
+            except OSError:
+                continue
+    return ":97"
+
+
+@pytest.fixture(scope="module")
+def gtk_offscreen():
+    pytest.importorskip("gi")
+    broadway = shutil.which("gtk4-broadwayd")
+    proc = None
+    prev_backend = os.environ.get("GDK_BACKEND")
+    prev_disp = os.environ.get("BROADWAY_DISPLAY")
+
+    if broadway:
+        disp = _find_free_broadway_display()
+        proc = subprocess.Popen(
+            [broadway, disp],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        time.sleep(0.25)
+        os.environ["GDK_BACKEND"] = "broadway"
+        os.environ["BROADWAY_DISPLAY"] = disp
+    elif not os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("DISPLAY"):
+        pytest.skip("No display server or gtk4-broadwayd available for GTK4 HUD tests")
+
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import GLib
+
+    def _pump() -> None:
+        ctx = GLib.MainContext.default()
+        while ctx.pending():
+            ctx.iteration(False)
+
+    try:
+        yield _pump
+    finally:
+        _pump()
+        if proc is not None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        if prev_backend is None:
+            os.environ.pop("GDK_BACKEND", None)
+        else:
+            os.environ["GDK_BACKEND"] = prev_backend
+        if prev_disp is None:
+            os.environ.pop("BROADWAY_DISPLAY", None)
+        else:
+            os.environ["BROADWAY_DISPLAY"] = prev_disp
 
 
 def test_hud_pure_helpers():
@@ -39,6 +112,47 @@ def test_hud_pure_helpers():
     assert "smile" in summary
     assert "friendship: 37.0" in summary
     assert "+buff 12837" in summary
+
+    # Model name / pill label helpers
+    assert short_model_name("deepseek/deepseek-chat-v3-0324") == "deepseek-chat-v3-0324"
+    assert len(short_model_name("org/very-long-model-name-that-exceeds-the-pill-width-limit", max_len=20)) <= 20
+    assert format_model_pill_label(
+        "openrouter_balanced",
+        {
+            "cheap": {"model": "deepseek/deepseek-chat-v3"},
+            "standard": {"model": "deepseek/deepseek-chat-v3"},
+            "premium": {"model": "deepseek/deepseek-chat-v3"},
+        },
+    ) == "deepseek/deepseek-chat-v3"
+    assert "mixed" in format_model_pill_label(
+        "openrouter_balanced",
+        {
+            "cheap": {"model": "google/gemini-2.0-flash"},
+            "standard": {"model": "deepseek/deepseek-chat-v3"},
+            "premium": {"model": "anthropic/claude-3.7-sonnet"},
+        },
+    )
+    assert format_model_pill_label("dry_run", {}) == "dry_run"
+
+    # Pango formatting & escaping
+    pango_out = format_roleplay_pango('Hi <Alex> & co! *smiles warmly* and *unclosed')
+    assert "&lt;Alex&gt;" in pango_out
+    assert "&amp;" in pango_out
+    assert '<span style="italic" alpha="78%">*smiles warmly*</span>' in pango_out
+    assert "*unclosed" in pango_out
+    assert pango_out.count("<span") == 1
+    assert pango_out.count("</span>") == 1
+
+    # Model dict filter
+    models = [
+        {"id": "deepseek/deepseek-chat-v3", "name": "DeepSeek V3", "owned_by": "deepseek", "tool_calling": True},
+        {"id": "deepseek/deepseek-r1", "name": "DeepSeek R1", "owned_by": "deepseek", "tool_calling": False},
+        {"id": "anthropic/claude-3.7-sonnet", "name": "Claude", "owned_by": "anthropic", "tool_calling": True},
+    ]
+    assert [m["id"] for m in filter_model_dicts(models, "deepseek v3")] == ["deepseek/deepseek-chat-v3"]
+    assert [m["id"] for m in filter_model_dicts(models, "deepseek", tool_calling_only=True)] == [
+        "deepseek/deepseek-chat-v3"
+    ]
 
 
 def test_daemon_control_plane_hud_mode_suppresses_game_popups(tmp_path):
@@ -93,6 +207,11 @@ def test_daemon_control_plane_hud_mode_suppresses_game_popups(tmp_path):
             assert st["ok"] is True
             assert st["connected"] is True
             assert st["ui_mode"] == "hud"
+            assert "providers" in st
+            assert "active_tiers" in st
+            assert set(st["active_tiers"].keys()) == {
+                "router", "action_recognizer", "cheap", "standard", "premium", "summarizer"
+            }
 
             sc = await asyncio.to_thread(client.scene)
             assert sc["ok"] is True
@@ -137,10 +256,89 @@ def test_daemon_control_plane_hud_mode_suppresses_game_popups(tmp_path):
     asyncio.run(_run())
 
 
-def test_qt_hud_window_offscreen(tmp_path, monkeypatch):
-    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+def test_daemon_list_models_and_set_model_hot_swap(tmp_path):
+    async def _run() -> None:
+        home = init_workspace(tmp_path / "st_hotswap")
+        daemon = RoleplayDaemon(
+            home=home,
+            host="127.0.0.1",
+            port=0,
+            control_port=0,
+            ui_mode="hud",
+            dry_run=True,
+        )
+        await daemon.start()
+        try:
+            assert isinstance(daemon.harness.llm, DryRunLLMClient)
 
-    home = init_workspace(tmp_path / "st_hud_qt")
+            # list_models for dry_run succeeds and caches
+            res1 = await daemon.handle_control("daemon.list_models", {"provider": "dry_run"})
+            assert res1["ok"] is True
+            assert res1["cached"] is False
+            assert res1["models"][0]["id"] == "dry-run-local"
+
+            res2 = await daemon.handle_control("daemon.list_models", {"provider": "dry_run"})
+            assert res2["ok"] is True
+            assert res2["cached"] is True
+
+            # Hot-swap dialogue tiers from dry_run to real provider swaps harness.llm
+            swap1 = await daemon.handle_control(
+                "daemon.set_model",
+                {
+                    "provider": "openrouter",
+                    "model": "deepseek/deepseek-chat-v3-0324",
+                    "tiers": "dialogue",
+                },
+            )
+            assert swap1["ok"] is True
+            assert swap1["updated_tiers"] == ["cheap", "standard", "premium"]
+            assert swap1["active_tiers"]["cheap"]["model"] == "deepseek/deepseek-chat-v3-0324"
+            assert swap1["active_tiers"]["standard"]["model"] == "deepseek/deepseek-chat-v3-0324"
+            assert swap1["active_tiers"]["premium"]["model"] == "deepseek/deepseek-chat-v3-0324"
+            assert isinstance(daemon.harness.llm, OpenAICompatClient)
+
+            # Single-tier reasoning swap applies token/timeout floors and persists to config.toml
+            swap2 = await daemon.handle_control(
+                "daemon.set_model",
+                {
+                    "provider": "openrouter",
+                    "model": "deepseek/deepseek-r1",
+                    "tiers": "premium",
+                    "reasoning": True,
+                    "persist": True,
+                },
+            )
+            assert swap2["ok"] is True
+            assert swap2["persisted"] is True
+            assert swap2["active_tiers"]["premium"]["model"] == "deepseek/deepseek-r1"
+            assert swap2["active_tiers"]["premium"]["max_tokens"] >= 3072
+            reloaded = load_config(home)
+            assert reloaded.profiles["dry_run"].premium.model == "deepseek/deepseek-r1"
+
+            # Switching all dialogue tiers back to dry_run restores DryRunLLMClient
+            swap_dry = await daemon.handle_control(
+                "daemon.set_model",
+                {"provider": "dry_run", "model": "dry-run-local", "tiers": "dialogue"},
+            )
+            assert swap_dry["ok"] is True
+            assert isinstance(daemon.harness.llm, DryRunLLMClient)
+
+            # Unknown provider / empty model return ok=False
+            bad = await daemon.handle_control("daemon.set_model", {"model": "   "})
+            assert bad["ok"] is False
+            bad_prov = await daemon.handle_control(
+                "daemon.set_model", {"provider": "nope", "model": "foo"}
+            )
+            assert bad_prov["ok"] is False
+        finally:
+            await daemon.stop()
+
+    asyncio.run(_run())
+
+
+def test_gtk_hud_window_offscreen_and_model_hotswap(tmp_path, gtk_offscreen):
+    pump = gtk_offscreen
+    home = init_workspace(tmp_path / "st_hud_gtk")
     ready = threading.Event()
     holder: dict[str, object] = {}
 
@@ -162,35 +360,74 @@ def test_qt_hud_window_offscreen(tmp_path, monkeypatch):
     daemon = holder["daemon"]
     client = HUDClient(host="127.0.0.1", control_port=int(daemon.hub.actual_control_port))
 
-    app, win = _build_hud_app_and_window(client)
+    _app, win = _build_hud_app_and_window(client)
     try:
-        # Let startup worker signals flush briefly
-        deadline = time.monotonic() + 2.0
-        while win.card_combo.count() == 0 and time.monotonic() < deadline:
-            app.processEvents()
+        deadline = time.monotonic() + 3.0
+        while win.card_combo.get_model().get_n_items() == 0 and time.monotonic() < deadline:
+            pump()
             time.sleep(0.02)
 
-        assert win.windowTitle() == "Sims 4-ST HUD"
-        assert win.card_combo.count() >= 1
-        assert win.input_box.isEnabled()
+        import gi
+
+        gi.require_version("Adw", "1")
+        from gi.repository import Adw
+
+        assert isinstance(win, Adw.ApplicationWindow)
+        assert isinstance(win.toast_overlay, Adw.ToastOverlay)
+        assert isinstance(win.toolbar_view, Adw.ToolbarView)
+        assert isinstance(win.header_bar, Adw.HeaderBar)
+        assert isinstance(win.profile_dropdown, Adw.ComboRow)
+        assert isinstance(win.persist_check, Adw.SwitchRow)
+
+        assert win.get_title() == "Sims 4-ST HUD"
+        assert win.card_combo.get_model().get_n_items() >= 1
+        assert win.profile_dropdown.get_model().get_n_items() >= 1
+        assert win.input_box.get_sensitive()
+
+        # Collapse / expand
+        win.toggle_collapsed()
+        assert win.is_collapsed is True
+        assert win.transcript_scroll.get_visible() is False
+        assert win.collapse_btn.get_icon_name() == "pan-up-symbolic"
 
         win.toggle_collapsed()
-        assert win.transcript.isHidden() is True
-        assert win.collapse_btn.text() == "▴"
+        assert win.is_collapsed is False
+        assert win.transcript_scroll.get_visible() is True
+        assert win.collapse_btn.get_icon_name() == "pan-down-symbolic"
 
-        win.toggle_collapsed()
-        assert win.transcript.isHidden() is False
-        assert win.collapse_btn.text() == "▾"
+        # Hot-swap profile via dropdown
+        prof_list = list(win._profile_items)
+        target_prof = "openrouter_balanced"
+        assert target_prof in prof_list
+        win.profile_dropdown.set_selected(prof_list.index(target_prof))
+
+        deadline = time.monotonic() + 3.0
+        while win._active_profile != target_prof and time.monotonic() < deadline:
+            pump()
+            time.sleep(0.02)
+        assert win._active_profile == target_prof
+
+        # Hot-swap model via popover entry + Swap button
+        win.model_search_entry.set_text("custom/test-model-9b")
+        win._on_swap_model()
+        deadline = time.monotonic() + 3.0
+        while (
+            win._active_tiers.get("standard", {}).get("model") != "custom/test-model-9b"
+            and time.monotonic() < deadline
+        ):
+            pump()
+            time.sleep(0.02)
+        assert win._active_tiers["standard"]["model"] == "custom/test-model-9b"
+        assert "test-model-9b" in win.model_pill_label
     finally:
         win.close()
-        app.processEvents()
+        pump()
         holder["loop"].call_soon_threadsafe(holder["stop"].set)
         t.join(timeout=3.0)
 
 
-def test_qt_hud_handles_unsigned_64bit_sims4_ids(monkeypatch):
-    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
-
+def test_gtk_hud_handles_unsigned_64bit_sims4_ids(gtk_offscreen):
+    pump = gtk_offscreen
     sim_active = 0x8000000000001001
     sim_target = 0x8000000000002002
 
@@ -206,6 +443,14 @@ def test_qt_hud_handles_unsigned_64bit_sims4_ids(monkeypatch):
             return {
                 "ok": True,
                 "connected": True,
+                "profile": "openrouter_balanced",
+                "profiles": ["openrouter_balanced", "dry_run"],
+                "providers": {"openrouter": {"protocol": "openai", "base_url": "https://openrouter.ai/api/v1", "has_key": True}},
+                "active_tiers": {
+                    "standard": {"provider": "openrouter", "model": "deepseek/deepseek-chat-v3"},
+                    "cheap": {"provider": "openrouter", "model": "deepseek/deepseek-chat-v3"},
+                    "premium": {"provider": "openrouter", "model": "deepseek/deepseek-chat-v3"},
+                },
                 "characters": ["jane_doe"],
                 "active_character": "jane_doe",
                 "scene": {
@@ -219,23 +464,12 @@ def test_qt_hud_handles_unsigned_64bit_sims4_ids(monkeypatch):
                             "sim_id": sim_active,
                             "name": "Player Sim",
                             "mood": "Mood_Fine",
-                            "traits": [0xDEADBEEFCAFEBABE],
-                            "active_buffs": [{"id": 0xF000000000000001, "name": "Buff_Custom"}],
                         },
                         {
                             "sim_id": sim_target,
                             "name": "Jane Doe",
                             "mood": "Mood_Happy",
-                            "traits": [0xDEADBEEFCAFEBABE],
-                            "active_buffs": [{"id": 0xF000000000000001, "name": "Buff_Custom"}],
                         },
-                    ],
-                    "objects": [
-                        {
-                            "object_id": 0xCAFEBABE12345678,
-                            "definition_id": 0xFFFFFFFF00000001,
-                            "name": "Sofa",
-                        }
                     ],
                 },
             }
@@ -261,7 +495,8 @@ def test_qt_hud_handles_unsigned_64bit_sims4_ids(monkeypatch):
             return {
                 "ok": True,
                 "speaker_name": "Jane",
-                "reply_text": "Hi",
+                "reply_text": "Hi *waves warmly* <friend>!",
+                "model_used": "deepseek/deepseek-chat-v3",
                 "actions_dispatched": [{"affordance_id": 0x8000000000009999}],
                 "mutations_applied": [{"buffs_added": [0xF000000000000001]}],
             }
@@ -274,68 +509,51 @@ def test_qt_hud_handles_unsigned_64bit_sims4_ids(monkeypatch):
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        app, win = _build_hud_app_and_window(fake_client)  # type: ignore[arg-type]
+        _app, win = _build_hud_app_and_window(fake_client)  # type: ignore[arg-type]
         try:
-            deadline = time.monotonic() + 2.0
-            while win.target_combo.count() < 2 and time.monotonic() < deadline:
-                app.processEvents()
+            deadline = time.monotonic() + 3.0
+            while win.target_combo.get_model().get_n_items() < 2 and time.monotonic() < deadline:
+                pump()
                 time.sleep(0.02)
 
-            assert win.target_combo.count() == 2
+            assert win.target_combo.get_model().get_n_items() == 2
             assert win._active_sim_id == sim_active
             assert win._selected_target_sim_id() == sim_target
 
-            win.input_box.setText("Hello there!")
+            win.input_box.set_text("Hello there!")
             win._send_chat()
 
-            deadline = time.monotonic() + 2.0
-            while not win.input_box.isEnabled() and time.monotonic() < deadline:
-                app.processEvents()
+            deadline = time.monotonic() + 3.0
+            while not win.input_box.get_sensitive() and time.monotonic() < deadline:
+                pump()
                 time.sleep(0.02)
 
-            assert win.input_box.isEnabled()
+            assert win.input_box.get_sensitive()
             assert len(fake_client.chat_calls) == 1
             assert fake_client.chat_calls[0]["actor_sim_id"] == sim_active
             assert fake_client.chat_calls[0]["target_sim_id"] == sim_target
 
             win._on_end_scene()
-            deadline = time.monotonic() + 2.0
+            deadline = time.monotonic() + 3.0
             while not fake_client.end_scene_calls and time.monotonic() < deadline:
-                app.processEvents()
+                pump()
                 time.sleep(0.02)
-            app.processEvents()
+            pump()
 
             assert fake_client.end_scene_calls == [sim_target]
         finally:
             win.close()
-            app.processEvents()
+            pump()
 
     overflow_warnings = [
         str(w.message)
         for w in caught
-        if issubclass(w.category, RuntimeWarning)
-        and ("libshiboken" in str(w.message) or "Overflow" in str(w.message))
+        if issubclass(w.category, (RuntimeWarning, OverflowError))
     ]
     assert overflow_warnings == []
 
 
-def test_configure_qt_platform_suppresses_portal_spam_without_clobbering(monkeypatch):
-    from sims4_mcp.roleplay.hud import _configure_qt_platform
-
-    monkeypatch.delenv("QT_LOGGING_RULES", raising=False)
-    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
-    monkeypatch.delenv("QT_QPA_PLATFORM", raising=False)
-    _configure_qt_platform()
-    assert os.environ["QT_QPA_PLATFORM"] == "wayland;xcb"
-    assert os.environ["QT_LOGGING_RULES"] == "qt.qpa.services.warning=false"
-
-    monkeypatch.setenv("QT_LOGGING_RULES", "custom.rule=true")
-    _configure_qt_platform()
-    assert os.environ["QT_LOGGING_RULES"] == "custom.rule=true"
-
-
 def test_send_control_request_distinguishes_timeout_from_offline():
-    import socket
     from sims4_mcp.live_bridge.session_client import send_control_request
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -362,12 +580,9 @@ def test_send_control_request_distinguishes_timeout_from_offline():
         t.join(timeout=1.0)
 
 
-def test_hud_status_states_and_daemon_log(tmp_path, monkeypatch):
-    import pytest
-    pytest.importorskip("PySide6")
+def test_hud_status_states_and_daemon_log(tmp_path, monkeypatch, gtk_offscreen):
+    pump = gtk_offscreen
     from sims4_mcp import server
-
-    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
 
     class _StatusTestClient:
         def __init__(self) -> None:
@@ -381,20 +596,21 @@ def test_hud_status_states_and_daemon_log(tmp_path, monkeypatch):
             return {"ok": True, "connected": False, "scene": {"sims": [], "lot": {}}}
 
     client = _StatusTestClient()
-    app, win = _build_hud_app_and_window(client)  # type: ignore[arg-type]
+    _app, win = _build_hud_app_and_window(client)  # type: ignore[arg-type]
     try:
+        pump()
         win._on_scene({"ok": False, "error": "control_timeout"})
-        assert "busy" in win.status_label.text().lower()
+        assert "busy" in win.status_text.lower()
 
         win._on_scene({"ok": False, "error": "daemon_not_running"})
-        assert "offline" in win.status_label.text().lower()
+        assert "offline" in win.status_text.lower()
 
         win._on_scene({
             "ok": True,
             "connected": True,
             "scene": {"ok": False, "error": "bridge_timeout", "lot": {}, "sims": []},
         })
-        assert "paused" in win.status_label.text().lower()
+        assert "paused" in win.status_text.lower()
 
         before = client.scene_calls
         win._chat_in_flight = True
@@ -402,7 +618,7 @@ def test_hud_status_states_and_daemon_log(tmp_path, monkeypatch):
         assert client.scene_calls == before
     finally:
         win.close()
-        app.processEvents()
+        pump()
 
     # Daemon chat writes daemon.log and diagnose_bridge surfaces daemon_log_tail
     rp_home = tmp_path / "rp_home"

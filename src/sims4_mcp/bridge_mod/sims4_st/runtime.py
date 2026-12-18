@@ -18,7 +18,10 @@ class BridgeRuntime(object):
     def __init__(self, config=None, ui=None, adapters=None):
         self.config = config or load_bridge_config()
         self.adapters = adapters or AdapterRegistry()
-        self.autonomy_lock = SceneAutonomyLock(default_seconds=self.config.scene_lock_seconds)
+        self.autonomy_lock = SceneAutonomyLock(
+            default_seconds=self.config.scene_lock_seconds,
+            freeze_needs=self.config.freeze_needs_while_locked,
+        )
         self.ui = ui or NativeRoleplayUI(ui_mode=self.config.reply_ui_mode)
         self.ipc = BridgeIPCClient(
             host=self.config.host,
@@ -27,6 +30,7 @@ class BridgeRuntime(object):
             adapters_provider=self.adapters.available_names,
             rpc_dispatcher=self.handle_rpc,
             on_connected=self._on_connected,
+            on_tick=self.autonomy_lock.tick,
         )
         self.last_actor_sim_id = 0
         self.last_target_sim_id = 0
@@ -135,6 +139,10 @@ class BridgeRuntime(object):
 
         if method == "mutate_game_state":
             return mutate_game_state(params, autonomy_lock=self.autonomy_lock)
+
+        if method == "release_autonomy":
+            self.autonomy_lock.unlock_all()
+            return {"released": True}
 
         if method == "generate_sim_from_card":
             return generate_sim_from_card(params)

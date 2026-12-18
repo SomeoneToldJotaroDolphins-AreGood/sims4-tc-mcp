@@ -264,6 +264,7 @@ _DEPRIORITIZED_TAG_PREFIXES = (
 _IGNORED_AFFORDANCE_SUBSTRINGS = (
     "debug", "cheat", "setashead", "putdown", "moveaway", "destroy",
     "upgrade", "repair", "autonomous_only", "si_touching",
+    "infant_", "toddler_", "ghost_", "picker_", "collect_trash", "fire_replace",
 )
 _CORE_INTERACTIVE_VERBS = (
     "sit", "sleep", "nap", "relax", "drink", "eat", "cook", "read",
@@ -451,9 +452,11 @@ def get_scene_context(params=None, adapters=None, autonomy_lock=None, ui_mode="n
                 seen_ids.add(int(actor_info.sim_id))
                 sims_out.insert(0, _serialize_sim(actor_info, actor_info, autonomy_lock, adapters))
 
-        # Include other instanced Sims within radius
+        # Include other instanced Sims (preferring within radius, widening up to 50m so lot partners are visible)
         if actor_sim is not None:
             origin = actor_sim.position
+            max_sim_radius = max(radius, 50.0)
+            candidates = []
             for sinfo in list(sim_mgr.instanced_sims_gen() or ()):
                 sid = int(getattr(sinfo, "sim_id", 0) or 0)
                 if sid in seen_ids:
@@ -462,9 +465,14 @@ def get_scene_context(params=None, adapters=None, autonomy_lock=None, ui_mode="n
                 if pos is None:
                     continue
                 dist = math.sqrt((pos.x - origin.x) ** 2 + (pos.z - origin.z) ** 2)
-                if dist <= radius and len(sims_out) < 8:
-                    seen_ids.add(sid)
-                    sims_out.append(_serialize_sim(sinfo.sim_info, actor_info, autonomy_lock, adapters))
+                if dist <= max_sim_radius:
+                    candidates.append((dist > radius, dist, sid, sinfo))
+            candidates.sort(key=lambda item: (item[0], item[1]))
+            for _, _, sid, sinfo in candidates:
+                if len(sims_out) >= 8:
+                    break
+                seen_ids.add(sid)
+                sims_out.append(_serialize_sim(sinfo.sim_info, actor_info, autonomy_lock, adapters))
     except Exception:
         pass
 

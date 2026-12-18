@@ -20,7 +20,7 @@ class BridgeIPCClient(object):
 
     def __init__(self, host="127.0.0.1", port=45792, token="",
                  game_version="ts4-py37", adapters_provider=None,
-                 rpc_dispatcher=None, on_connected=None):
+                 rpc_dispatcher=None, on_connected=None, on_tick=None):
         self.host = host
         self.port = int(port)
         self.token = token
@@ -28,6 +28,7 @@ class BridgeIPCClient(object):
         self._adapters_provider = adapters_provider
         self._rpc_dispatcher = rpc_dispatcher
         self._on_connected = on_connected
+        self._on_tick = on_tick
 
         self._inbound_queue = queue.Queue()
         self._outbound_queue = queue.Queue()
@@ -226,6 +227,11 @@ class BridgeIPCClient(object):
                             "error": "{}: {}".format(type(exc).__name__, exc),
                         })
             processed += 1
+        if self._on_tick is not None:
+            try:
+                self._on_tick()
+            except Exception as exc:
+                log_exception("on_tick error", exc)
         return processed
 
     def install_zone_pump(self):

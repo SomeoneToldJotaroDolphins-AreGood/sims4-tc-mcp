@@ -125,6 +125,8 @@ def _classify_kind(class_name: str, tuning_type: str, name: str) -> str | None:
     cls = class_name.lower()
     ttype = tuning_type.lower()
     lname = name.lower()
+    if ttype == "club_interaction_group" or "clubinteractiongroup" in cls or "picker" in cls:
+        return None
     if ttype == "interaction" or (
         not ttype
         and "interaction" in cls
@@ -540,7 +542,11 @@ def _build_fts_sql(
         sql += " AND f.kind = ? AND c.kind = ?"
         params.extend([kind, kind])
         if kind == "interaction":
-            sql += " AND c.class_name NOT LIKE '%SituationGoal%'"
+            sql += (
+                " AND c.class_name NOT LIKE '%SituationGoal%'"
+                " AND c.class_name NOT LIKE '%ClubInteractionGroup%'"
+                " AND c.class_name NOT LIKE '%Picker%'"
+            )
     if target_type:
         sql += " AND c.target_type = ?"
         params.append(target_type)
@@ -623,7 +629,11 @@ def search_catalog(
                 like_sql += " AND kind = ?"
                 like_params.append(kind)
                 if kind == "interaction":
-                    like_sql += " AND class_name NOT LIKE '%SituationGoal%'"
+                    like_sql += (
+                        " AND class_name NOT LIKE '%SituationGoal%'"
+                        " AND class_name NOT LIKE '%ClubInteractionGroup%'"
+                        " AND class_name NOT LIKE '%Picker%'"
+                    )
             if target_type:
                 like_sql += " AND target_type = ?"
                 like_params.append(target_type)
@@ -646,6 +656,72 @@ def search_catalog(
         return {"count": len(formatted), "results": formatted}
     finally:
         conn.close()
+
+
+_NON_PLAYABLE_INTERACTION_TOKENS = (
+    "burglar",
+    "interrogation",
+    "wedding",
+    "bar_server",
+    "espressobar_serve",
+    "hospital",
+    "clone_",
+    "ghost_",
+    "stuffedanimal",
+    "potty",
+    "ftue_",
+    "tutorial",
+    "npc_",
+    "debug",
+    "cheat",
+    "carry_hug",
+    "smileatpet",
+    "pet_",
+    "dog_",
+    "cat_",
+    "horse_",
+)
+_YOUNG_AGE_RE = re.compile(r"(^|_)(infant|toddler|child|childonly|ct|teen)($|_)")
+_NON_PLAYABLE_BUFF_TOKENS = (
+    "trait_",
+    "careertone",
+    "cheating",
+    "wedding",
+    "badparty",
+    "hidden",
+    "toddler",
+    "child",
+    "infant",
+    "furious_confident",
+)
+
+
+def is_playable_interaction_hit(hit: dict, *, actor_age: str = "YOUNGADULT", query_text: str = "") -> bool:
+    """Filter out non-playable, debug, picker, pet, or age-mismatched interactions."""
+    cls = str(hit.get("class") or "").lower()
+    if any(bad in cls for bad in ("clubinteractiongroup", "picker", "situationgoal")):
+        return False
+    lname = str(hit.get("name") or "").lower()
+    qlow = (query_text or "").lower()
+    for tok in _NON_PLAYABLE_INTERACTION_TOKENS:
+        if tok in lname and tok.strip("_") not in qlow:
+            return False
+    age_up = (actor_age or "YOUNGADULT").upper()
+    if age_up in ("YOUNGADULT", "ADULT", "ELDER"):
+        m = _YOUNG_AGE_RE.search(lname)
+        if m and m.group(2) not in qlow:
+            return False
+    return True
+
+
+def is_playable_buff_hit(hit: dict, *, query_text: str = "") -> bool:
+    """Filter out hidden/trait/career/context-specific buffs unless explicitly queried."""
+    lname = str(hit.get("name") or "").lower()
+    qlow = (query_text or "").lower()
+    for tok in _NON_PLAYABLE_BUFF_TOKENS:
+        if tok in lname and tok.strip("_") not in qlow:
+            return False
+    return True
 
 
 # ---------------------------------------------------------------------------

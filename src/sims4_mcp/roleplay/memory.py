@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import tomllib
 from pathlib import Path
 
@@ -14,10 +15,20 @@ from .config import resolve_home
 class DirectorPreset(BaseModel):
     name: str = "Marinara Director"
     system_preamble: str = (
-        "You are directing and embodying a character inside The Sims 4 in real time."
+        "You are embodying {{char}} authentically inside a live The Sims 4 scene with {{user}}.\n"
+        "Write strictly from {{char}}'s perspective; NEVER write dialogue, thoughts, or actions for {{user}}.\n"
+        "Treat [Current Scene] (location, time, weather, moods, postures, and relationship stage) as physical reality: "
+        "react to whether {{char}} and {{user}} just met or know each other, whether someone looks stressed, tired, or flirty, "
+        "and what is actually in the room.\n"
+        "Prioritize distinct voice, subtext, wit, body language, and emotional continuity over generic small talk or therapy-speak.\n"
+        "Animations and game state run automatically in parallel — stay 100% in character and never output OOC notes, JSON, tool calls, or game IDs."
     )
     pacing_rules: str = (
-        "Keep dialogue concise, vivid, and grounded in the room; physical Sim animations and state updates are handled in parallel."
+        '- Blend crisp spoken dialogue in "quotes" with brief *physical beats* that feel natural and grounded.\n'
+        '- Avoid repetitive AI clichés ("smiles softly", "chuckles warmly", "a mix of...", "shivers down her spine"), '
+        "never echo {{user}}'s last sentence back verbatim, and don't force a question at the end of every turn.\n"
+        "- Match emotional escalation to actual friendship/romance and current mood; let quiet moments breathe and raise the stakes only when earned.\n"
+        "- React naturally to {{user}}'s *actions* and interruptions without hijacking their turn."
     )
 
 
@@ -51,19 +62,30 @@ def load_director_preset(preset_id: str, home: Path | str | None = None) -> Dire
     return DirectorPreset.model_validate(data)
 
 
-def format_director_block(preset: DirectorPreset, reply_ui_mode: str = "notification") -> str:
+def format_director_block(
+    preset: DirectorPreset,
+    reply_ui_mode: str = "notification",
+    *,
+    char_name: str = "",
+    user_name: str = "",
+) -> str:
     if reply_ui_mode == "hud":
-        length_hint = "Target 2-4 vivid sentences suitable for the floating chat HUD."
+        length_hint = "Target 1-2 crisp paragraphs (2-4 vivid sentences) suitable for the floating chat HUD."
     elif reply_ui_mode == "notification":
         length_hint = "Target 1-3 crisp sentences (under ~380 chars) so the in-game notification toast reads cleanly."
     else:
         length_hint = "Target 2-5 rich sentences suitable for the focused in-game reading dialog."
-    return (
+    block = (
         f"[{preset.name}]\n"
         f"{preset.system_preamble.strip()}\n\n"
         f"Pacing & Choreography:\n{preset.pacing_rules.strip()}\n"
         f"- {length_hint}"
     )
+    if char_name:
+        block = re.sub(r"\{\{char\}\}", char_name, block, flags=re.IGNORECASE)
+    if user_name:
+        block = re.sub(r"\{\{user\}\}", user_name, block, flags=re.IGNORECASE)
+    return block
 
 
 class SessionStore:

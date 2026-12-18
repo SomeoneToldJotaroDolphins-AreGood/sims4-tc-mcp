@@ -1,9 +1,10 @@
 """GNOME Wayland-compatible floating HUD chat bar (``sims4-st-hud``).
 
-Runs as an optional native Qt6 (``PySide6-Essentials``) desktop overlay bar
-talking to ``sims4-st-daemon`` over its loopback JSON control port. PySide6 is
-imported strictly lazily inside GUI launcher functions so importing this module
-in headless tests or MCP servers never requires Qt or a display server.
+Runs as a native GTK4 + Libadwaita desktop app following GNOME HIG and system
+light/dark/accent preferences, talking to ``sims4-st-daemon`` over its loopback
+JSON control port. ``gi`` / GTK4 / Libadwaita are imported strictly lazily
+inside GUI launcher functions so importing this module in headless tests or
+MCP servers never requires GTK or a display server.
 """
 
 from __future__ import annotations
@@ -11,10 +12,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import html
-import os
+import re
 import sys
 import threading
-import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -24,6 +24,40 @@ from ..live_bridge.session_client import (
     send_control_request,
 )
 from .config import load_config, load_env_file, resolve_home
+from .model_selector import format_context, format_price
+
+_TIER_ORDER: tuple[str, ...] = (
+    "router",
+    "action_recognizer",
+    "cheap",
+    "standard",
+    "premium",
+    "summarizer",
+)
+
+_DIALOGUE_TIERS: tuple[str, ...] = ("cheap", "standard", "premium")
+
+_TIER_LABELS: dict[str, str] = {
+    "router": "Router",
+    "action_recognizer": "Actions",
+    "cheap": "Cheap",
+    "standard": "Standard",
+    "premium": "Premium",
+    "summarizer": "Summary",
+}
+
+_SCOPE_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("dialogue", "Dialogue (cheap / standard / premium)"),
+    ("standard", "Standard (dialogue)"),
+    ("premium", "Premium (dialogue)"),
+    ("cheap", "Cheap (dialogue)"),
+    ("router", "Router (intent)"),
+    ("action_recognizer", "Action Recognizer"),
+    ("summarizer", "Summarizer"),
+    ("all", "All 6 tiers"),
+)
+
+_ACTION_SPAN_RE = re.compile(r"\*([^*\n]+)\*")
 
 
 class HUDClient:
@@ -39,7 +73,13 @@ class HUDClient:
         self.control_port = control_port
         self.token = token
 
-    def _call(self, method: str, params: dict[str, Any] | None = None, *, timeout: float = 15.0) -> dict[str, Any]:
+    def _call(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float = 15.0,
+    ) -> dict[str, Any]:
         return send_control_request(
             method,
             params or {},
@@ -81,10 +121,48 @@ class HUDClient:
     def assign_card(self, card_id: str) -> dict[str, Any]:
         return self._call("daemon.assign_card", {"card_id": card_id}, timeout=5.0)
 
-    def switch_profile(self, profile: str) -> dict[str, Any]:
-        return self._call("daemon.switch_profile", {"profile": profile}, timeout=5.0)
+    def switch_profile(self, profile: str, *, persist: bool = False) -> dict[str, Any]:
+        params: dict[str, Any] = {"profile": profile}
+        if persist:
+            params["persist"] = True
+        return self._call("daemon.switch_profile", params, timeout=5.0)
 
-    def history(self, *, card_id: str | None = None, persona_id: str | None = None, limit: int = 20) -> dict[str, Any]:
+    def list_models(self, *, provider: str | None = None, refresh: bool = False) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if provider:
+            params["provider"] = provider
+        if refresh:
+            params["refresh"] = True
+        return self._call("daemon.list_models", params, timeout=25.0)
+
+    def set_model(
+        self,
+        model: str,
+        *,
+        provider: str | None = None,
+        tiers: list[str] | str = "dialogue",
+        reasoning: bool = False,
+        persist: bool = False,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "model": model,
+            "tiers": tiers,
+        }
+        if provider:
+            params["provider"] = provider
+        if reasoning:
+            params["reasoning"] = True
+        if persist:
+            params["persist"] = True
+        return self._call("daemon.set_model", params, timeout=8.0)
+
+    def history(
+        self,
+        *,
+        card_id: str | None = None,
+        persona_id: str | None = None,
+        limit: int = 20,
+    ) -> dict[str, Any]:
         params: dict[str, Any] = {"limit": limit}
         if card_id:
             params["card_id"] = card_id
@@ -155,219 +233,852 @@ def format_action_summary(actions: list[dict[str, Any]], mutations: list[dict[st
     return " | ".join(chunks)
 
 
-def _configure_qt_platform() -> None:
-    if os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("QT_QPA_PLATFORM"):
-        os.environ["QT_QPA_PLATFORM"] = "wayland;xcb"
-    os.environ.setdefault("QT_LOGGING_RULES", "qt.qpa.services.warning=false")
+def short_model_name(model_id: str, max_len: int = 28) -> str:
+    """Shorten a provider/model identifier cleanly for pill badges."""
+    raw = str(model_id or "").strip()
+    if not raw:
+        return "Model"
+    short = raw.split("/", 1)[-1] if ("/" in raw and len(raw) > max_len) else raw
+    if len(short) > max_len:
+        return short[: max(1, max_len - 1)].rstrip("-_.") + "…"
+    return short
+
+
+def format_model_pill_label(profile: str, active_tiers: dict[str, Any] | None) -> str:
+    """Format the header model switcher pill label from active tier configs."""
+    tiers = active_tiers or {}
+    std = tiers.get("standard") or {}
+    std_model = str(std.get("model") or "").strip()
+    if not std_model:
+        return short_model_name(profile or "Model")
+    dlg_models = {
+        str((tiers.get(t) or {}).get("model") or "").strip()
+        for t in _DIALOGUE_TIERS
+        if (tiers.get(t) or {}).get("model")
+    }
+    base = short_model_name(std_model, max_len=24 if len(dlg_models) > 1 else 28)
+    if len(dlg_models) > 1:
+        return f"{base} · mixed"
+    return base
+
+
+def format_roleplay_pango(text: str) -> str:
+    """Safely convert roleplay text into theme-agnostic Pango markup."""
+    src = str(text or "")
+    out: list[str] = []
+    pos = 0
+    for match in _ACTION_SPAN_RE.finditer(src):
+        start, end = match.span()
+        inner = match.group(1)
+        if not inner.strip():
+            continue
+        if start > pos:
+            out.append(html.escape(src[pos:start], quote=False))
+        escaped_inner = html.escape(match.group(0), quote=False)
+        out.append(f'<span style="italic" alpha="78%">{escaped_inner}</span>')
+        pos = end
+    if pos < len(src):
+        out.append(html.escape(src[pos:], quote=False))
+    return "".join(out)
+
+
+def filter_model_dicts(
+    models: list[dict[str, Any]],
+    query: str = "",
+    *,
+    tool_calling_only: bool = False,
+) -> list[dict[str, Any]]:
+    """Filter serialized model catalog entries by token search and tool-calling capability."""
+    tokens = [tok.lower() for tok in query.strip().split() if tok.strip()]
+    out: list[dict[str, Any]] = []
+    for entry in models:
+        if tool_calling_only and not entry.get("tool_calling"):
+            continue
+        if tokens:
+            haystack = (
+                f"{entry.get('id') or ''} {entry.get('name') or ''} "
+                f"{entry.get('owned_by') or ''} {entry.get('provider') or ''}"
+            ).lower()
+            if not all(tok in haystack for tok in tokens):
+                continue
+        out.append(entry)
+    return out
+
+
+# Minimal semantic CSS — leaves all Libadwaita chrome, colors, and controls native.
+_HUD_CSS = """
+.bubble-user {
+    background-color: var(--accent-bg-color);
+    color: var(--accent-fg-color);
+    border-radius: 16px 16px 4px 16px;
+    padding: 10px 14px;
+}
+
+.bubble-char {
+    border-radius: 16px 16px 16px 4px;
+    padding: 10px 14px;
+}
+
+.chip-meta {
+    background-color: color-mix(in srgb, currentColor 10%, transparent);
+    border-radius: 999px;
+    padding: 2px 8px;
+}
+
+.system-pill {
+    background-color: color-mix(in srgb, currentColor 7%, transparent);
+    border-radius: 999px;
+    padding: 4px 12px;
+}
+
+.status-dot {
+    font-size: 10px;
+}
+"""
 
 
 def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None] | None = None):
-    _configure_qt_platform()
-    from PySide6.QtCore import QObject, Qt, QTimer, Signal
-    from PySide6.QtGui import QGuiApplication
-    from PySide6.QtWidgets import (
-        QApplication,
-        QComboBox,
-        QHBoxLayout,
-        QLabel,
-        QLineEdit,
-        QPushButton,
-        QTextEdit,
-        QVBoxLayout,
-        QWidget,
-    )
+    import gi
 
-    existing = QApplication.instance()
-    if existing is None:
-        QGuiApplication.setDesktopFileName("sims4-st-hud")
-        app = QApplication(sys.argv[:1])
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+
+    adw_mod = None
+    try:
+        gi.require_version("Adw", "1")
+        from gi.repository import Adw as _Adw
+
+        adw_mod = _Adw
+    except (ImportError, ValueError):
+        adw_mod = None
+
+    if adw_mod is not None:
+        adw_mod.init()
+        style_mgr = adw_mod.StyleManager.get_default()
+        if hasattr(style_mgr, "set_color_scheme"):
+            style_mgr.set_color_scheme(adw_mod.ColorScheme.DEFAULT)
+        app = adw_mod.Application(
+            application_id="io.sims4st.hud",
+            flags=Gio.ApplicationFlags.NON_UNIQUE,
+        )
+        window_cls = adw_mod.ApplicationWindow
     else:
-        app = existing
+        app = Gtk.Application(
+            application_id="io.sims4st.hud",
+            flags=Gio.ApplicationFlags.NON_UNIQUE,
+        )
+        window_cls = Gtk.ApplicationWindow
 
-    class _Signals(QObject):
-        scene_ready = Signal(object)
-        chat_ready = Signal(object, str)
-        action_ready = Signal(object, str)
-        history_ready = Signal(object)
+    display = Gdk.Display.get_default()
+    if display is not None:
+        provider = Gtk.CssProvider()
+        if hasattr(provider, "load_from_string"):
+            provider.load_from_string(_HUD_CSS)
+        else:
+            provider.load_from_data(_HUD_CSS.encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_display(
+            display,
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
 
-    class _HudWindow(QWidget):
+    def _make_spinner() -> Gtk.Widget:
+        if adw_mod is not None and hasattr(adw_mod, "Spinner"):
+            return adw_mod.Spinner()
+        sp = Gtk.Spinner()
+        sp.start()
+        return sp
+
+    class _HudWindow(window_cls):  # type: ignore[misc,valid-type]
         def __init__(self) -> None:
             super().__init__()
             self.client = client
             self._on_close = on_close
-            self._signals = _Signals()
             self._polling = False
             self._chat_in_flight = False
             self._collapsed = False
-            self._frameless = False
+            self._compact = False
+            self._closed = False
+            self._syncing_ui = False
+            self._suppress_search = False
             self._active_sim_id: int | None = None
-            self._expanded_height = 290
+            self._expanded_height = 520
+            self._poll_source_id: int | None = None
+            self._thinking_row: Gtk.Widget | None = None
 
-            self.setWindowTitle("Sims 4-ST HUD")
-            self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
-            self.setWindowOpacity(0.94)
-            self.resize(640, self._expanded_height)
-            self.setMinimumSize(460, 84)
-            self.setStyleSheet(
-                """
-                QWidget {
-                    background-color: #14161e;
-                    color: #eef1f7;
-                    font-family: sans-serif;
-                    font-size: 12px;
-                }
-                QComboBox, QLineEdit, QPushButton, QTextEdit {
-                    background-color: #1c202c;
-                    color: #eef1f7;
-                    border: 1px solid #30374a;
-                    border-radius: 5px;
-                    padding: 4px 7px;
-                }
-                QPushButton:hover {
-                    background-color: #272d3d;
-                    border-color: #4f8ef7;
-                }
-                QPushButton#SendButton {
-                    background-color: #2e67c9;
-                    border-color: #4f8ef7;
-                    font-weight: bold;
-                }
-                QPushButton#SendButton:hover {
-                    background-color: #3a78e0;
-                }
-                QLabel#StatusLabel {
-                    color: #aeb8cc;
-                    font-weight: bold;
-                }
-                """
-            )
+            self._target_items: list[tuple[int, str]] = []
+            self._card_items: list[str] = []
+            self._profile_items: list[str] = []
+            self._provider_items: list[str] = []
+            self._providers_meta: dict[str, dict[str, Any]] = {}
+            self._active_profile: str = ""
+            self._active_tiers: dict[str, dict[str, Any]] = {}
+            self._models_by_provider: dict[str, list[dict[str, Any]]] = {}
+            self._loading_providers: set[str] = set()
+            self._filtered_models: list[dict[str, Any]] = []
+            self._tier_rows: dict[str, Any] = {}
+            self._scope_keys: list[str] = [k for k, _lbl in _SCOPE_OPTIONS]
 
-            root = QVBoxLayout(self)
-            root.setContentsMargins(8, 6, 8, 8)
-            root.setSpacing(6)
+            self.set_title("Sims 4-ST HUD")
+            self.set_default_size(660, self._expanded_height)
 
-            header = QHBoxLayout()
-            header.setSpacing(5)
-            self.status_label = QLabel("● Waiting for Sims 4")
-            self.status_label.setObjectName("StatusLabel")
-            self.target_combo = QComboBox()
-            self.target_combo.setMinimumWidth(145)
-            self.target_combo.setToolTip("Character Sim to converse with")
-            self.card_combo = QComboBox()
-            self.card_combo.setMinimumWidth(110)
-            self.card_combo.setToolTip("Character Card")
-            self.spawn_btn = QPushButton("Spawn")
-            self.spawn_btn.setToolTip("Spawn selected Character Card onto lot")
-            self.end_btn = QPushButton("End")
-            self.end_btn.setToolTip("Clear scene memory & release Sim autonomy")
-            self.frameless_btn = QPushButton("Pin")
-            self.frameless_btn.setCheckable(True)
-            self.frameless_btn.setToolTip("Toggle compact borderless bar")
-            self.collapse_btn = QPushButton("▾")
-            self.collapse_btn.setFixedWidth(28)
-            self.collapse_btn.setToolTip("Collapse/expand chat feed")
+            if adw_mod is not None:
+                self.toast_overlay = adw_mod.ToastOverlay()
+                self.toolbar_view = adw_mod.ToolbarView()
+                if hasattr(adw_mod, "ToolbarStyle"):
+                    self.toolbar_view.set_top_bar_style(adw_mod.ToolbarStyle.RAISED_BORDER)
+                    self.toolbar_view.set_bottom_bar_style(adw_mod.ToolbarStyle.RAISED)
+                self.toast_overlay.set_child(self.toolbar_view)
+                self.set_content(self.toast_overlay)
 
-            header.addWidget(self.status_label, 1)
-            header.addWidget(self.target_combo)
-            header.addWidget(self.card_combo)
-            header.addWidget(self.spawn_btn)
-            header.addWidget(self.end_btn)
-            header.addWidget(self.frameless_btn)
-            header.addWidget(self.collapse_btn)
-            root.addLayout(header)
+                # ── Top Bar 1: Native Adw.HeaderBar ──
+                self.header_bar = adw_mod.HeaderBar()
+                self.window_title = adw_mod.WindowTitle(
+                    title="Sims 4-ST",
+                    subtitle="Waiting for Sims 4",
+                )
+                self.header_bar.set_title_widget(self.window_title)
+            else:
+                self.toast_overlay = None
+                self.toolbar_view = None
+                root_fallback = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+                self.set_child(root_fallback)
+                self.header_bar = Gtk.HeaderBar()
+                self.window_title = Gtk.Label(label="Sims 4-ST — Waiting for Sims 4")
+                self.header_bar.set_title_widget(self.window_title)
+                root_fallback.append(self.header_bar)
 
-            self.transcript = QTextEdit()
-            self.transcript.setReadOnly(True)
-            self.transcript.setMinimumHeight(80)
-            root.addWidget(self.transcript, 1)
+            # Status dot
+            self.status_dot = Gtk.Label(label="●")
+            self.status_dot.add_css_class("status-dot")
+            self.status_dot.add_css_class("warning")
+            self.status_dot.set_margin_start(6)
+            self.status_dot.set_tooltip_text("Waiting for Sims 4")
+            self.header_bar.pack_start(self.status_dot)
 
-            bottom = QHBoxLayout()
-            bottom.setSpacing(6)
-            self.input_box = QLineEdit()
-            self.input_box.setPlaceholderText("Type dialogue and *inline actions* — press Enter to send")
-            self.send_btn = QPushButton("Send")
-            self.send_btn.setObjectName("SendButton")
-            bottom.addWidget(self.input_box, 1)
-            bottom.addWidget(self.send_btn)
-            root.addLayout(bottom)
+            # Model Hot-Swap MenuButton + Popover
+            self.model_pill = Gtk.MenuButton()
+            self.model_pill.add_css_class("flat")
+            self.model_pill.set_tooltip_text("Hot-swap profile or LLM model")
+            if adw_mod is not None:
+                self.model_pill_content = adw_mod.ButtonContent(
+                    icon_name="applications-science-symbolic",
+                    label="Model",
+                )
+                self.model_pill.set_child(self.model_pill_content)
+            else:
+                self.model_pill_content = Gtk.Label(label="Model")
+                self.model_pill.set_child(self.model_pill_content)
+            self.model_popover = self._build_model_popover()
+            self.model_pill.set_popover(self.model_popover)
+            self.header_bar.pack_start(self.model_pill)
+
+            # Header end controls
+            self.pin_btn = Gtk.ToggleButton(icon_name="view-pin-symbolic")
+            self.pin_btn.add_css_class("flat")
+            self.pin_btn.set_tooltip_text("Toggle compact toolbar mode")
+
+            self.collapse_btn = Gtk.Button(icon_name="pan-down-symbolic")
+            self.collapse_btn.add_css_class("flat")
+            self.collapse_btn.set_tooltip_text("Collapse/expand chat feed")
+
+            self.header_bar.pack_end(self.collapse_btn)
+            self.header_bar.pack_end(self.pin_btn)
+
+            # ── Top Bar 2: Native Scene Toolbar ──
+            self.toolbar_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self.toolbar_box.set_margin_start(12)
+            self.toolbar_box.set_margin_end(12)
+            self.toolbar_box.set_margin_top(6)
+            self.toolbar_box.set_margin_bottom(6)
+
+            self.target_combo = Gtk.DropDown.new_from_strings([])
+            self.target_combo.set_hexpand(True)
+            self.target_combo.set_tooltip_text("Character Sim to converse with")
+
+            self.card_combo = Gtk.DropDown.new_from_strings([])
+            self.card_combo.set_tooltip_text("Active Character Card")
+
+            self.spawn_btn = Gtk.Button()
+            self.spawn_btn.set_tooltip_text("Spawn selected Character Card onto lot")
+            if adw_mod is not None:
+                self.spawn_btn.set_child(
+                    adw_mod.ButtonContent(icon_name="contact-new-symbolic", label="Spawn")
+                )
+            else:
+                self.spawn_btn.set_label("Spawn")
+
+            self.end_btn = Gtk.Button(icon_name="edit-clear-all-symbolic")
+            self.end_btn.add_css_class("flat")
+            self.end_btn.set_tooltip_text("Clear scene memory & release Sim autonomy")
+
+            self.toolbar_box.append(self.target_combo)
+            self.toolbar_box.append(self.card_combo)
+            self.toolbar_box.append(self.spawn_btn)
+            self.toolbar_box.append(self.end_btn)
+
+            if self.toolbar_view is not None:
+                self.toolbar_view.add_top_bar(self.header_bar)
+                self.toolbar_view.add_top_bar(self.toolbar_box)
+            else:
+                root_fallback.append(self.toolbar_box)
+
+            # ── Chat Transcript ──
+            self.transcript_scroll = Gtk.ScrolledWindow()
+            self.transcript_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            self.transcript_scroll.set_vexpand(True)
+            self.transcript_scroll.set_hexpand(True)
+
+            self.messages_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            self.messages_box.set_margin_start(16)
+            self.messages_box.set_margin_end(16)
+            self.messages_box.set_margin_top(14)
+            self.messages_box.set_margin_bottom(14)
+
+            if adw_mod is not None:
+                feed_clamp = adw_mod.Clamp(maximum_size=760, tightening_threshold=560)
+                feed_clamp.set_child(self.messages_box)
+                self.transcript_scroll.set_child(feed_clamp)
+            else:
+                self.transcript_scroll.set_child(self.messages_box)
+
+            if self.toolbar_view is not None:
+                self.toolbar_view.set_content(self.transcript_scroll)
+            else:
+                root_fallback.append(self.transcript_scroll)
+
+            # ── Bottom Composer Bar ──
+            composer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            composer.set_margin_start(12)
+            composer.set_margin_end(12)
+            composer.set_margin_top(8)
+            composer.set_margin_bottom(10)
+
+            self.input_box = Gtk.Entry()
+            self.input_box.set_hexpand(True)
+            self.input_box.set_placeholder_text("Message or *action* — press Enter to send")
+
+            self.send_btn = Gtk.Button(icon_name="go-up-symbolic")
+            self.send_btn.add_css_class("suggested-action")
+            self.send_btn.add_css_class("circular")
+            self.send_btn.set_tooltip_text("Send message")
+
+            composer.append(self.input_box)
+            composer.append(self.send_btn)
+
+            if adw_mod is not None:
+                composer_clamp = adw_mod.Clamp(maximum_size=760, tightening_threshold=560)
+                composer_clamp.set_child(composer)
+                self.toolbar_view.add_bottom_bar(composer_clamp)
+            else:
+                root_fallback.append(composer)
 
             self._append_system(
-                "Tip (GNOME Wayland): set Sims 4 to Windowed Fullscreen, then right-click "
-                "this bar (or press Alt+Space) -> Always on Top."
+                "Tip (GNOME Wayland): set Sims 4 to Windowed Fullscreen, then press "
+                "Alt+Space -> Always on Top. Use the header model button to hot-swap models."
             )
 
-            self._signals.scene_ready.connect(self._on_scene)
-            self._signals.chat_ready.connect(self._on_chat)
-            self._signals.action_ready.connect(self._on_action)
-            self._signals.history_ready.connect(self._on_history)
+            # Signals
+            self.model_popover.connect("show", self._on_model_popover_shown)
+            self.pin_btn.connect("toggled", self._on_pin_toggled)
+            self.collapse_btn.connect("clicked", lambda _btn: self.toggle_collapsed())
+            self.card_combo.connect("notify::selected", self._on_card_changed)
+            self.spawn_btn.connect("clicked", lambda _btn: self._on_spawn())
+            self.end_btn.connect("clicked", lambda _btn: self._on_end_scene())
+            self.input_box.connect("activate", lambda _entry: self._send_chat())
+            self.send_btn.connect("clicked", lambda _btn: self._send_chat())
+            self.connect("close-request", self._on_close_request)
 
-            self.input_box.returnPressed.connect(self._send_chat)
-            self.send_btn.clicked.connect(self._send_chat)
-            self.card_combo.currentIndexChanged.connect(self._on_card_changed)
-            self.spawn_btn.clicked.connect(self._on_spawn)
-            self.end_btn.clicked.connect(self._on_end_scene)
-            self.collapse_btn.clicked.connect(self.toggle_collapsed)
-            self.frameless_btn.toggled.connect(self._set_frameless)
-
-            self._poll_timer = QTimer(self)
-            self._poll_timer.setInterval(4000)
-            self._poll_timer.timeout.connect(self.refresh_scene)
-            self._poll_timer.start()
+            self._poll_source_id = GLib.timeout_add(4000, self._on_poll_tick)
 
             self._load_history()
             self.refresh_scene()
 
-        def mousePressEvent(self, event) -> None:  # noqa: N802
-            if self._frameless and event.button() == Qt.LeftButton:
-                handle = self.windowHandle()
-                if handle is not None and hasattr(handle, "startSystemMove"):
-                    handle.startSystemMove()
-            super().mousePressEvent(event)
+        @property
+        def status_text(self) -> str:
+            if adw_mod is not None:
+                return str(self.window_title.get_subtitle() or "")
+            return str(self.window_title.get_text() or "")
 
-        def closeEvent(self, event) -> None:  # noqa: N802
-            self._poll_timer.stop()
-            if self._on_close is not None:
-                self._on_close()
-            super().closeEvent(event)
+        @property
+        def model_pill_label(self) -> str:
+            return str(self.model_pill_content.get_label() or "")
 
-        def toggle_collapsed(self) -> None:
-            self._collapsed = not self._collapsed
-            if self._collapsed:
-                self._expanded_height = max(180, self.height())
-                self.transcript.hide()
-                self.collapse_btn.setText("▴")
-                self.setMaximumHeight(92)
-                self.resize(self.width(), 86)
+        @property
+        def is_collapsed(self) -> bool:
+            return self._collapsed
+
+        def _show_toast(self, message: str, *, timeout: int = 3) -> None:
+            if adw_mod is not None and self.toast_overlay is not None:
+                self.toast_overlay.add_toast(adw_mod.Toast(title=message, timeout=timeout))
+
+        def _build_model_popover(self) -> Gtk.Popover:
+            pop = Gtk.Popover()
+            pop.set_has_arrow(True)
+            pop.set_autohide(True)
+
+            root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            root.set_size_request(410, -1)
+            root.set_margin_start(6)
+            root.set_margin_end(6)
+            root.set_margin_top(6)
+            root.set_margin_bottom(6)
+            pop.set_child(root)
+
+            if adw_mod is not None:
+                self.popover_stack = adw_mod.ViewStack()
+                switcher = adw_mod.ViewSwitcher()
+                switcher.set_stack(self.popover_stack)
+                switcher.set_policy(adw_mod.ViewSwitcherPolicy.WIDE)
+                root.append(switcher)
+                root.append(self.popover_stack)
             else:
-                self.setMaximumHeight(16777215)
-                self.transcript.show()
-                self.collapse_btn.setText("▾")
-                self.resize(self.width(), self._expanded_height)
+                self.popover_stack = Gtk.Stack()
+                switcher = Gtk.StackSwitcher()
+                switcher.set_stack(self.popover_stack)
+                root.append(switcher)
+                root.append(self.popover_stack)
 
-        def _set_frameless(self, enabled: bool) -> None:
-            self._frameless = bool(enabled)
-            self.setWindowFlag(Qt.FramelessWindowHint, self._frameless)
-            self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
-            self.show()
+            # ── Page 1: Swap Model ──
+            swap_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            swap_page.set_margin_top(4)
 
-        def _append_html(self, line_html: str) -> None:
-            self.transcript.append(line_html)
+            controls_list = Gtk.ListBox()
+            controls_list.set_selection_mode(Gtk.SelectionMode.NONE)
+            controls_list.add_css_class("boxed-list")
 
-        def _append_system(self, msg: str) -> None:
-            self._append_html(f'<span style="color:#8f9bb3;"><i>{html.escape(msg)}</i></span>')
+            if adw_mod is not None:
+                self.profile_dropdown = adw_mod.ComboRow(title="Profile")
+                self.profile_dropdown.set_model(Gtk.StringList.new([]))
+                self.scope_dropdown = adw_mod.ComboRow(title="Apply to")
+                self.scope_dropdown.set_model(
+                    Gtk.StringList.new([lbl for _k, lbl in _SCOPE_OPTIONS])
+                )
+                self.provider_dropdown = adw_mod.ComboRow(title="Provider")
+                self.provider_dropdown.set_model(Gtk.StringList.new([]))
+                self.refresh_models_btn = Gtk.Button(icon_name="view-refresh-symbolic")
+                self.refresh_models_btn.add_css_class("flat")
+                self.refresh_models_btn.set_valign(Gtk.Align.CENTER)
+                self.refresh_models_btn.set_tooltip_text("Refresh model catalog from provider")
+                self.provider_dropdown.add_suffix(self.refresh_models_btn)
 
-        def _append_turn(self, speaker: str, text: str, *, is_user: bool, badge: str = "") -> None:
-            color = "#7cb7ff" if is_user else "#8de4a6"
-            body = f'<b style="color:{color};">{html.escape(speaker)}:</b> {html.escape(text)}'
-            if badge:
-                body += f' <span style="color:#95a1b8; font-size:11px;">[{html.escape(badge)}]</span>'
-            self._append_html(body)
+                controls_list.append(self.profile_dropdown)
+                controls_list.append(self.scope_dropdown)
+                controls_list.append(self.provider_dropdown)
+            else:
+                self.profile_dropdown = Gtk.DropDown.new_from_strings([])
+                self.scope_dropdown = Gtk.DropDown.new_from_strings(
+                    [lbl for _k, lbl in _SCOPE_OPTIONS]
+                )
+                self.provider_dropdown = Gtk.DropDown.new_from_strings([])
+                self.refresh_models_btn = Gtk.Button(icon_name="view-refresh-symbolic")
+                self.refresh_models_btn.add_css_class("flat")
+                controls_list.append(self.profile_dropdown)
+                controls_list.append(self.scope_dropdown)
+                prov_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                self.provider_dropdown.set_hexpand(True)
+                prov_row.append(self.provider_dropdown)
+                prov_row.append(self.refresh_models_btn)
+                controls_list.append(prov_row)
+            swap_page.append(controls_list)
+
+            # Search / custom model ID + Tools filter
+            search_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            self.model_search_entry = Gtk.SearchEntry()
+            self.model_search_entry.set_hexpand(True)
+            self.model_search_entry.set_placeholder_text("Search catalog or custom model ID…")
+            self.tools_filter_btn = Gtk.ToggleButton(label="Tools")
+            self.tools_filter_btn.add_css_class("flat")
+            self.tools_filter_btn.set_tooltip_text("Show tool-calling models only")
+            search_row.append(self.model_search_entry)
+            search_row.append(self.tools_filter_btn)
+            swap_page.append(search_row)
+
+            # Scrollable catalog list
+            cat_scroll = Gtk.ScrolledWindow()
+            cat_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            cat_scroll.set_min_content_height(180)
+            cat_scroll.set_max_content_height(210)
+            cat_scroll.set_propagate_natural_height(True)
+
+            self.model_listbox = Gtk.ListBox()
+            self.model_listbox.add_css_class("boxed-list")
+            self.model_listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+            cat_scroll.set_child(self.model_listbox)
+            swap_page.append(cat_scroll)
+
+            self.popover_status_label = Gtk.Label(label="")
+            self.popover_status_label.add_css_class("caption")
+            self.popover_status_label.add_css_class("dim-label")
+            self.popover_status_label.set_xalign(0.0)
+            self.popover_status_label.set_ellipsize(Pango.EllipsizeMode.END)
+            swap_page.append(self.popover_status_label)
+
+            # Persist SwitchRow
+            persist_list = Gtk.ListBox()
+            persist_list.set_selection_mode(Gtk.SelectionMode.NONE)
+            persist_list.add_css_class("boxed-list")
+            if adw_mod is not None:
+                self.persist_check = adw_mod.SwitchRow(title="Save to config.toml")
+            else:
+                self.persist_check = Gtk.CheckButton(label="Save to config.toml")
+            persist_list.append(self.persist_check)
+            swap_page.append(persist_list)
+
+            # Primary pill CTA
+            self.swap_btn = Gtk.Button(label="Swap Model")
+            self.swap_btn.add_css_class("suggested-action")
+            self.swap_btn.add_css_class("pill")
+            self.swap_btn.set_halign(Gtk.Align.FILL)
+            swap_page.append(self.swap_btn)
+
+            if adw_mod is not None:
+                page_swap = self.popover_stack.add_titled(swap_page, "swap", "Swap Model")
+                page_swap.set_icon_name("applications-science-symbolic")
+            else:
+                self.popover_stack.add_titled(swap_page, "swap", "Swap Model")
+
+            # ── Page 2: Active Tiers Overview ──
+            tiers_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            tiers_page.set_margin_top(4)
+
+            tiers_list = Gtk.ListBox()
+            tiers_list.set_selection_mode(Gtk.SelectionMode.NONE)
+            tiers_list.add_css_class("boxed-list")
+            for tier_key in _TIER_ORDER:
+                tier_label = _TIER_LABELS.get(tier_key, tier_key)
+                if adw_mod is not None:
+                    row = adw_mod.ActionRow(title=tier_label, subtitle="—")
+                    row.set_use_markup(False)
+                    row.set_activatable(True)
+                    arrow = Gtk.Image.new_from_icon_name("go-next-symbolic")
+                    arrow.add_css_class("dim-label")
+                    row.add_suffix(arrow)
+                    row.connect("activated", lambda _r, tk=tier_key: self._jump_to_tier(tk))
+                else:
+                    row = Gtk.Button(label=f"{tier_label}: —")
+                    row.connect("clicked", lambda _b, tk=tier_key: self._jump_to_tier(tk))
+                tiers_list.append(row)
+                self._tier_rows[tier_key] = row
+            tiers_page.append(tiers_list)
+
+            tiers_hint = Gtk.Label(label="Select a tier to edit its model and provider.")
+            tiers_hint.add_css_class("caption")
+            tiers_hint.add_css_class("dim-label")
+            tiers_hint.set_xalign(0.0)
+            tiers_page.append(tiers_hint)
+
+            if adw_mod is not None:
+                page_tiers = self.popover_stack.add_titled(tiers_page, "tiers", "Tiers")
+                page_tiers.set_icon_name("preferences-system-symbolic")
+            else:
+                self.popover_stack.add_titled(tiers_page, "tiers", "Tiers")
+
+            # Popover signals
+            self.profile_dropdown.connect("notify::selected", self._on_profile_dropdown_changed)
+            self.provider_dropdown.connect("notify::selected", self._on_provider_dropdown_changed)
+            self.refresh_models_btn.connect(
+                "clicked",
+                lambda _b: self._fetch_models_for_selected_provider(refresh=True),
+            )
+            self.model_search_entry.connect("search-changed", self._on_search_changed)
+            self.model_search_entry.connect("activate", lambda _e: self._on_swap_model())
+            self.tools_filter_btn.connect("toggled", lambda _b: self._render_model_list())
+            self.model_listbox.connect("row-selected", self._on_model_row_selected)
+            self.model_listbox.connect("row-activated", self._on_model_row_activated)
+            self.swap_btn.connect("clicked", lambda _b: self._on_swap_model())
+
+            return pop
+
+        def _jump_to_tier(self, tier_key: str) -> None:
+            if tier_key in self._scope_keys:
+                idx = self._scope_keys.index(tier_key)
+                prev_sync = self._syncing_ui
+                self._syncing_ui = True
+                try:
+                    self.scope_dropdown.set_selected(idx)
+                finally:
+                    self._syncing_ui = prev_sync
+            tier_prov = str((self._active_tiers.get(tier_key) or {}).get("provider") or "")
+            if tier_prov and tier_prov in self._provider_items:
+                pidx = self._provider_items.index(tier_prov)
+                prev_sync = self._syncing_ui
+                self._syncing_ui = True
+                try:
+                    self.provider_dropdown.set_selected(pidx)
+                finally:
+                    self._syncing_ui = prev_sync
+                if tier_prov in self._models_by_provider:
+                    self._render_model_list()
+                else:
+                    self._fetch_models_for_selected_provider(refresh=False)
+            self.popover_stack.set_visible_child_name("swap")
+
+        def _post_ui(self, fn: Callable[[], None]) -> None:
+            def _wrapper() -> bool:
+                if not self._closed:
+                    fn()
+                return GLib.SOURCE_REMOVE
+
+            GLib.idle_add(_wrapper)
 
         def _spawn_worker(self, fn: Callable[[], None]) -> None:
             threading.Thread(target=fn, daemon=True).start()
 
+        def _on_poll_tick(self) -> bool:
+            if self._closed:
+                return GLib.SOURCE_REMOVE
+            self.refresh_scene()
+            return GLib.SOURCE_CONTINUE
+
+        def _on_close_request(self, _win) -> bool:
+            self._closed = True
+            if self._poll_source_id is not None:
+                GLib.source_remove(self._poll_source_id)
+                self._poll_source_id = None
+            if self._on_close is not None:
+                self._on_close()
+            return False
+
+        def toggle_collapsed(self) -> None:
+            self._collapsed = not self._collapsed
+            if self._collapsed:
+                h = self.get_height()
+                if h >= 180:
+                    self._expanded_height = h
+                self.toolbar_box.set_visible(False)
+                self.transcript_scroll.set_visible(False)
+                self.collapse_btn.set_icon_name("pan-up-symbolic")
+                self.set_default_size(self.get_width() or 660, 112)
+            else:
+                self.toolbar_box.set_visible(not self._compact)
+                self.transcript_scroll.set_visible(True)
+                self.collapse_btn.set_icon_name("pan-down-symbolic")
+                self.set_default_size(self.get_width() or 660, self._expanded_height)
+
+        def _on_pin_toggled(self, btn: Gtk.ToggleButton) -> None:
+            self._compact = bool(btn.get_active())
+            if not self._collapsed:
+                self.toolbar_box.set_visible(not self._compact)
+
+        def _set_status(self, text: str, state: str = "warning") -> None:
+            css_state = {"live": "success", "warn": "warning", "offline": "error"}.get(state, state)
+            if adw_mod is not None:
+                self.window_title.set_subtitle(text)
+            else:
+                self.window_title.set_text(f"Sims 4-ST — {text}")
+            self.status_dot.set_tooltip_text(text)
+            for cls in ("success", "warning", "error"):
+                self.status_dot.remove_css_class(cls)
+            if css_state in ("success", "warning", "error"):
+                self.status_dot.add_css_class(css_state)
+
+        def _scroll_to_bottom(self) -> None:
+            def _do_scroll() -> bool:
+                if self._closed:
+                    return GLib.SOURCE_REMOVE
+                adj = self.transcript_scroll.get_vadjustment()
+                if adj is not None:
+                    adj.set_value(max(0.0, adj.get_upper() - adj.get_page_size()))
+                return GLib.SOURCE_REMOVE
+
+            GLib.idle_add(_do_scroll)
+
+        def _append_system(self, msg: str) -> None:
+            pill = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+            pill.set_halign(Gtk.Align.CENTER)
+            pill.add_css_class("system-pill")
+            lbl = Gtk.Label(label=msg)
+            lbl.add_css_class("caption")
+            lbl.add_css_class("dim-label")
+            lbl.set_wrap(True)
+            lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            lbl.set_max_width_chars(64)
+            lbl.set_justify(Gtk.Justification.CENTER)
+            pill.append(lbl)
+            self.messages_box.append(pill)
+            self._scroll_to_bottom()
+
+        def _append_turn(
+            self,
+            speaker: str,
+            text: str,
+            *,
+            is_user: bool,
+            badge: str = "",
+            model_used: str = "",
+        ) -> None:
+            bubble = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+
+            speaker_lbl = Gtk.Label(label=speaker)
+            speaker_lbl.add_css_class("caption-heading")
+            speaker_lbl.set_xalign(0.0)
+            if not is_user:
+                speaker_lbl.add_css_class("accent")
+            bubble.append(speaker_lbl)
+
+            body_lbl = Gtk.Label()
+            body_lbl.set_markup(format_roleplay_pango(text))
+            body_lbl.set_wrap(True)
+            body_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            body_lbl.set_max_width_chars(56)
+            body_lbl.set_xalign(0.0)
+            body_lbl.set_selectable(True)
+            bubble.append(body_lbl)
+
+            if is_user:
+                bubble.add_css_class("bubble-user")
+                bubble.set_halign(Gtk.Align.END)
+                self.messages_box.append(bubble)
+            else:
+                bubble.add_css_class("card")
+                bubble.add_css_class("bubble-char")
+                if model_used or badge:
+                    chips = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                    chips.set_margin_top(2)
+                    if model_used:
+                        mchip = Gtk.Label(label=short_model_name(model_used, max_len=24))
+                        mchip.add_css_class("chip-meta")
+                        mchip.add_css_class("caption")
+                        mchip.add_css_class("dim-label")
+                        mchip.set_tooltip_text(f"Model: {model_used}")
+                        chips.append(mchip)
+                    if badge:
+                        achip = Gtk.Label(label=badge)
+                        achip.add_css_class("chip-meta")
+                        achip.add_css_class("caption")
+                        achip.add_css_class("dim-label")
+                        achip.set_ellipsize(Pango.EllipsizeMode.END)
+                        achip.set_max_width_chars(44)
+                        chips.append(achip)
+                    bubble.append(chips)
+
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                row.set_halign(Gtk.Align.START)
+                if adw_mod is not None:
+                    avatar = adw_mod.Avatar(size=30, text=speaker, show_initials=True)
+                    avatar.set_valign(Gtk.Align.END)
+                    row.append(avatar)
+                row.append(bubble)
+                self.messages_box.append(row)
+
+            self._scroll_to_bottom()
+
+        def _show_thinking(self) -> None:
+            self._clear_thinking()
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            row.set_halign(Gtk.Align.START)
+            if adw_mod is not None:
+                avatar = adw_mod.Avatar(size=30, text="…", show_initials=False)
+                avatar.set_valign(Gtk.Align.END)
+                row.append(avatar)
+            bubble = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            bubble.add_css_class("card")
+            bubble.add_css_class("bubble-char")
+            bubble.append(_make_spinner())
+            lbl = Gtk.Label(label="Thinking…")
+            lbl.add_css_class("dim-label")
+            bubble.append(lbl)
+            row.append(bubble)
+            self._thinking_row = row
+            self.messages_box.append(row)
+            self._scroll_to_bottom()
+
+        def _clear_thinking(self) -> None:
+            if self._thinking_row is not None:
+                self.messages_box.remove(self._thinking_row)
+                self._thinking_row = None
+
+        def _set_dropdown_items(
+            self,
+            dropdown: Any,
+            labels: list[str],
+            selected_index: int = -1,
+        ) -> None:
+            prev_sync = self._syncing_ui
+            self._syncing_ui = True
+            try:
+                dropdown.set_model(Gtk.StringList.new(labels))
+                if 0 <= selected_index < len(labels):
+                    dropdown.set_selected(selected_index)
+            finally:
+                self._syncing_ui = prev_sync
+
+        def _selected_target_sim_id(self) -> int | None:
+            idx = int(self.target_combo.get_selected())
+            if 0 <= idx < len(self._target_items):
+                return self._target_items[idx][0]
+            return None
+
+        def _selected_card_id(self) -> str | None:
+            idx = int(self.card_combo.get_selected())
+            if 0 <= idx < len(self._card_items):
+                return self._card_items[idx]
+            return None
+
+        def _selected_scope_key(self) -> str:
+            idx = int(self.scope_dropdown.get_selected())
+            if 0 <= idx < len(self._scope_keys):
+                return self._scope_keys[idx]
+            return "dialogue"
+
+        def _selected_provider(self) -> str:
+            idx = int(self.provider_dropdown.get_selected())
+            if 0 <= idx < len(self._provider_items):
+                return self._provider_items[idx]
+            return ""
+
+        def _sync_model_state(self, data: dict[str, Any]) -> None:
+            if data.get("profile"):
+                self._active_profile = str(data["profile"])
+            if isinstance(data.get("active_tiers"), dict):
+                self._active_tiers = dict(data["active_tiers"])
+            if isinstance(data.get("providers"), dict):
+                self._providers_meta = dict(data["providers"])
+
+            pill_text = format_model_pill_label(self._active_profile, self._active_tiers)
+            self.model_pill_content.set_label(pill_text)
+
+            profiles = list(data.get("profiles") or [])
+            if profiles and profiles != self._profile_items:
+                self._profile_items = profiles
+                idx = profiles.index(self._active_profile) if self._active_profile in profiles else 0
+                self._set_dropdown_items(self.profile_dropdown, profiles, idx)
+            elif self._active_profile in self._profile_items:
+                idx = self._profile_items.index(self._active_profile)
+                prev_sync = self._syncing_ui
+                self._syncing_ui = True
+                try:
+                    self.profile_dropdown.set_selected(idx)
+                finally:
+                    self._syncing_ui = prev_sync
+
+            prov_names = list(self._providers_meta.keys())
+            if prov_names and prov_names != self._provider_items:
+                self._provider_items = prov_names
+                std_prov = str((self._active_tiers.get("standard") or {}).get("provider") or "")
+                idx = prov_names.index(std_prov) if std_prov in prov_names else 0
+                self._set_dropdown_items(self.provider_dropdown, prov_names, idx)
+
+            for tk in _TIER_ORDER:
+                tc = self._active_tiers.get(tk) or {}
+                prov = str(tc.get("provider") or "")
+                mod = str(tc.get("model") or "")
+                sub = f"{prov} / {mod}" if prov and mod else (mod or prov or "—")
+                row = self._tier_rows.get(tk)
+                if row is not None:
+                    if adw_mod is not None and hasattr(row, "set_subtitle"):
+                        row.set_subtitle(sub)
+                    else:
+                        row.set_label(f"{_TIER_LABELS.get(tk, tk)}: {sub}")
+
         def _load_history(self) -> None:
-            self._spawn_worker(lambda: self._signals.history_ready.emit(self.client.history(limit=12)))
+            def _work() -> None:
+                res = self.client.history(limit=12)
+                self._post_ui(lambda: self._on_history(res))
+
+            self._spawn_worker(_work)
 
         def _on_history(self, data: dict[str, Any]) -> None:
             if not data.get("ok"):
@@ -391,82 +1102,77 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
                     res = self.client.scene(radius=16.0)
                 finally:
                     self._polling = False
-                self._signals.scene_ready.emit(res)
+                self._post_ui(lambda: self._on_scene(res))
 
             self._spawn_worker(_work)
-
-        def _selected_target_sim_id(self) -> int | None:
-            raw = self.target_combo.currentData()
-            if raw is None or raw == "":
-                return None
-            try:
-                return int(raw)
-            except (TypeError, ValueError):
-                return None
 
         def _on_scene(self, data: dict[str, Any]) -> None:
             if not data.get("ok"):
                 if data.get("error") == "control_timeout":
-                    self.status_label.setText("● Daemon busy…")
+                    self._set_status("Daemon busy…", "warning")
                 else:
-                    self.status_label.setText("● Daemon offline")
+                    self._set_status("Daemon offline", "error")
                 return
+
             connected = bool(data.get("connected"))
             scene = data.get("scene") or {}
             lot = scene.get("lot") or {}
             lot_name = lot.get("name") or "Active Lot"
             hhmm = lot.get("sim_time_hhmm") or ""
             if connected and scene.get("error") == "bridge_timeout":
-                self.status_label.setText("● Live · Paused / Loading")
+                self._set_status("Live · Paused / Loading", "warning")
             elif connected:
-                self.status_label.setText(f"● Live · {lot_name} {hhmm}".strip())
+                self._set_status(f"Live · {lot_name} {hhmm}".strip(), "success")
             else:
-                self.status_label.setText("● Waiting for Sims 4")
+                self._set_status("Waiting for Sims 4", "warning")
 
-            # Sync cards combo without re-triggering assign_card
+            self._sync_model_state(data)
+
             cards = list(data.get("characters") or [])
             active_card = str(data.get("active_character") or "")
-            existing_cards = [self.card_combo.itemData(i) for i in range(self.card_combo.count())]
-            if cards and cards != existing_cards:
-                self.card_combo.blockSignals(True)
-                self.card_combo.clear()
-                for cid in cards:
-                    self.card_combo.addItem(cid, cid)
-                idx = self.card_combo.findData(active_card)
-                if idx >= 0:
-                    self.card_combo.setCurrentIndex(idx)
-                self.card_combo.blockSignals(False)
+            if cards and cards != self._card_items:
+                self._card_items = cards
+                idx = cards.index(active_card) if active_card in cards else 0
+                self._set_dropdown_items(self.card_combo, cards, idx)
 
             sims = list(scene.get("sims") or [])
             if sims:
                 if self._active_sim_id is None:
                     self._active_sim_id = int(sims[0].get("sim_id") or 0) or None
                 prev_target = self._selected_target_sim_id()
-                self.target_combo.blockSignals(True)
-                self.target_combo.clear()
+                new_items: list[tuple[int, str]] = []
                 for s in sims:
                     sid = int(s.get("sim_id") or 0)
                     label = format_sim_label(s, is_active=(self._active_sim_id == sid))
-                    self.target_combo.addItem(label, str(sid))
-                desired = prev_target if prev_target is not None else select_default_target_sim(sims, self._active_sim_id)
-                idx = self.target_combo.findData(str(desired)) if desired is not None else -1
-                if idx >= 0:
-                    self.target_combo.setCurrentIndex(idx)
-                self.target_combo.blockSignals(False)
+                    new_items.append((sid, label))
+                desired = (
+                    prev_target
+                    if prev_target is not None
+                    else select_default_target_sim(sims, self._active_sim_id)
+                )
+                sel_idx = 0
+                if desired is not None:
+                    for i, (sid, _lbl) in enumerate(new_items):
+                        if sid == desired:
+                            sel_idx = i
+                            break
+                self._target_items = new_items
+                self._set_dropdown_items(self.target_combo, [lbl for _sid, lbl in new_items], sel_idx)
 
         def _send_chat(self) -> None:
-            text = self.input_box.text().strip()
-            if not text:
+            text = self.input_box.get_text().strip()
+            if not text or self._chat_in_flight:
                 return
             self._chat_in_flight = True
-            self.input_box.clear()
-            self.input_box.setEnabled(False)
-            self.send_btn.setEnabled(False)
-            self.send_btn.setText("...")
+            self.input_box.set_text("")
+            self.input_box.set_sensitive(False)
+            self.send_btn.set_sensitive(False)
+            self.send_btn.set_child(_make_spinner())
             self._append_turn("You", text, is_user=True)
+            self._show_thinking()
 
             target_sim_id = self._selected_target_sim_id()
-            card_id = self.card_combo.currentData()
+            card_id = self._selected_card_id()
             actor_sim_id = self._active_sim_id
 
             def _work() -> None:
@@ -476,22 +1182,28 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
                     target_sim_id=target_sim_id,
                     card_id=card_id,
                 )
-                self._signals.chat_ready.emit(res, text)
+                self._post_ui(lambda: self._on_chat(res, text))
 
             self._spawn_worker(_work)
 
+        def send_chat(self) -> None:
+            self._send_chat()
+
         def _on_chat(self, res: dict[str, Any], _raw_text: str) -> None:
             self._chat_in_flight = False
-            self.input_box.setEnabled(True)
-            self.send_btn.setEnabled(True)
-            self.send_btn.setText("Send")
-            self.input_box.setFocus()
+            self._clear_thinking()
+            self.input_box.set_sensitive(True)
+            self.send_btn.set_sensitive(True)
+            self.send_btn.set_icon_name("go-up-symbolic")
+            self.input_box.grab_focus()
             if not res.get("ok"):
                 self._append_system(f"Error: {res.get('error', 'unknown')}")
                 self.refresh_scene()
                 return
             if res.get("action_error"):
                 self._append_system(f"Action recognizer note: {res['action_error']}")
+            if res.get("dialogue_warning"):
+                self._append_system(f"Dialogue note: {res['dialogue_warning']}")
             badge = format_action_summary(
                 res.get("actions_dispatched") or [],
                 res.get("mutations_applied") or [],
@@ -501,50 +1213,287 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
                 str(res.get("reply_text") or ""),
                 is_user=False,
                 badge=badge,
+                model_used=str(res.get("model_used") or ""),
             )
             self.refresh_scene()
 
-        def _on_card_changed(self) -> None:
-            cid = self.card_combo.currentData()
+        def _on_card_changed(self, _dd: Any, _pspec: Any) -> None:
+            if self._syncing_ui:
+                return
+            cid = self._selected_card_id()
             if cid:
-                self._spawn_worker(
-                    lambda: self._signals.action_ready.emit(self.client.assign_card(str(cid)), f"Card -> {cid}")
-                )
+                def _work() -> None:
+                    res = self.client.assign_card(str(cid))
+                    self._post_ui(lambda: self._on_action(res, f"Card -> {cid}"))
+
+                self._spawn_worker(_work)
 
         def _on_spawn(self) -> None:
-            cid = self.card_combo.currentData()
-            self._spawn_worker(
-                lambda: self._signals.action_ready.emit(
-                    self.client.spawn_card(str(cid) if cid else None),
-                    f"Spawned {cid or 'character'}",
-                )
-            )
+            cid = self._selected_card_id()
+
+            def _work() -> None:
+                res = self.client.spawn_card(str(cid) if cid else None)
+                self._post_ui(lambda: self._on_action(res, f"Spawned {cid or 'character'}"))
+
+            self._spawn_worker(_work)
 
         def _on_end_scene(self) -> None:
             sid = self._selected_target_sim_id() or self._active_sim_id
-            self._spawn_worker(
-                lambda: self._signals.action_ready.emit(
-                    self.client.end_scene(sim_id=int(sid) if sid else None),
-                    "Scene memory cleared & autonomy restored.",
-                )
-            )
+
+            def _work() -> None:
+                res = self.client.end_scene(sim_id=int(sid) if sid else None)
+                self._post_ui(lambda: self._on_action(res, "Scene cleared & autonomy restored"))
+
+            self._spawn_worker(_work)
 
         def _on_action(self, res: dict[str, Any], ok_msg: str) -> None:
             if res.get("ok") or res.get("spawned") or res.get("sim_id"):
+                self._show_toast(ok_msg)
                 self._append_system(ok_msg)
                 self.refresh_scene()
             else:
-                self._append_system(f"Action failed: {res.get('error', 'unknown')}")
+                err_msg = f"Action failed: {res.get('error', 'unknown')}"
+                self._show_toast(err_msg)
+                self._append_system(err_msg)
+
+        # ── Model Hot-Swap Popover logic ──
+        def _on_model_popover_shown(self, _pop: Gtk.Popover) -> None:
+            prov = self._selected_provider()
+            if prov and prov not in self._models_by_provider:
+                self._fetch_models_for_selected_provider(refresh=False)
+            elif prov:
+                self._render_model_list()
+
+        def _on_search_changed(self, _entry: Gtk.SearchEntry) -> None:
+            if not self._suppress_search:
+                self._render_model_list()
+
+        def _on_profile_dropdown_changed(self, _dd: Any, _pspec: Any) -> None:
+            if self._syncing_ui:
+                return
+            idx = int(self.profile_dropdown.get_selected())
+            if not (0 <= idx < len(self._profile_items)):
+                return
+            prof = self._profile_items[idx]
+            persist = bool(self.persist_check.get_active())
+
+            def _work() -> None:
+                res = self.client.switch_profile(prof, persist=persist)
+                self._post_ui(lambda: self._on_profile_switched(res, prof))
+
+            self._spawn_worker(_work)
+
+        def _on_profile_switched(self, res: dict[str, Any], prof: str) -> None:
+            if not res.get("ok"):
+                self.popover_status_label.set_text(f"Switch failed: {res.get('error', 'unknown')}")
+                return
+            self._sync_model_state(res)
+            saved_note = " (saved)" if res.get("persisted") else ""
+            msg = f"Profile -> {prof}{saved_note}"
+            self.popover_status_label.set_text(msg)
+            self._show_toast(msg)
+
+        def _on_provider_dropdown_changed(self, _dd: Any, _pspec: Any) -> None:
+            if self._syncing_ui:
+                return
+            prov = self._selected_provider()
+            if not prov:
+                return
+            if prov in self._models_by_provider:
+                self._render_model_list()
+            else:
+                self._fetch_models_for_selected_provider(refresh=False)
+
+        def _fetch_models_for_selected_provider(self, *, refresh: bool = False) -> None:
+            prov = self._selected_provider()
+            if not prov or prov in self._loading_providers:
+                return
+            self._loading_providers.add(prov)
+            self.popover_status_label.set_text(f"Loading models from {prov}…")
+
+            def _work() -> None:
+                try:
+                    res = self.client.list_models(provider=prov, refresh=refresh)
+                finally:
+                    self._loading_providers.discard(prov)
+                self._post_ui(lambda: self._on_models_loaded(prov, res))
+
+            self._spawn_worker(_work)
+
+        def _on_models_loaded(self, prov: str, res: dict[str, Any]) -> None:
+            models = list(res.get("models") or [])
+            self._models_by_provider[prov] = models
+            if res.get("ok"):
+                cached_note = " (cached)" if res.get("cached") else ""
+                self.popover_status_label.set_text(f"{len(models)} models from {prov}{cached_note}")
+            else:
+                err = str(res.get("error") or "fetch failed")
+                self.popover_status_label.set_text(f"Fallback ({len(models)}): {err}")
+            if self._selected_provider() == prov:
+                self._render_model_list()
+
+        def _render_model_list(self) -> None:
+            while True:
+                child = self.model_listbox.get_first_child()
+                if child is None:
+                    break
+                self.model_listbox.remove(child)
+
+            prov = self._selected_provider()
+            pool = self._models_by_provider.get(prov) or []
+            query = self.model_search_entry.get_text().strip()
+            tools_only = bool(self.tools_filter_btn.get_active())
+            filtered = filter_model_dicts(pool, query, tool_calling_only=tools_only)[:120]
+            self._filtered_models = filtered
+
+            if not filtered:
+                if adw_mod is not None:
+                    empty_row = adw_mod.ActionRow(
+                        title="No matching models",
+                        subtitle="Type a custom model ID above and click Swap Model",
+                    )
+                    empty_row.set_use_markup(False)
+                    empty_row.set_selectable(False)
+                    empty_row.set_activatable(False)
+                else:
+                    empty_row = Gtk.ListBoxRow()
+                    empty_row.set_selectable(False)
+                    empty_lbl = Gtk.Label(
+                        label="No matching models — type a custom ID above to apply"
+                    )
+                    empty_lbl.add_css_class("dim-label")
+                    empty_lbl.set_xalign(0.0)
+                    empty_row.set_child(empty_lbl)
+                self.model_listbox.append(empty_row)
+                return
+
+            for entry in filtered:
+                mid = str(entry.get("id") or "")
+                meta_parts: list[str] = []
+                ctx_str = format_context(entry.get("context_length"))
+                if ctx_str != "-":
+                    meta_parts.append(f"ctx {ctx_str}")
+                unit = str(entry.get("unit") or "1M")
+                price_str = format_price(
+                    entry.get("prompt_price"),
+                    entry.get("completion_price"),
+                    unit,
+                )
+                if price_str != "-":
+                    if unit in ("", "1M", "per_million_tokens"):
+                        meta_parts.append(f"{price_str}/1M")
+                    else:
+                        meta_parts.append(price_str)
+                subtitle = " · ".join(meta_parts)
+
+                if adw_mod is not None:
+                    row = adw_mod.ActionRow(title=mid, subtitle=subtitle)
+                    row.set_use_markup(False)
+                    row.set_activatable(True)
+                    if entry.get("tool_calling"):
+                        tbadge = Gtk.Label(label="Tools")
+                        tbadge.add_css_class("chip-meta")
+                        tbadge.add_css_class("caption")
+                        tbadge.set_valign(Gtk.Align.CENTER)
+                        row.add_suffix(tbadge)
+                    if entry.get("reasoning"):
+                        rb = Gtk.Label(label="Think")
+                        rb.add_css_class("chip-meta")
+                        rb.add_css_class("caption")
+                        rb.set_valign(Gtk.Align.CENTER)
+                        row.add_suffix(rb)
+                else:
+                    row = Gtk.ListBoxRow()
+                    lbl = Gtk.Label(label=f"{mid}  {subtitle}".strip())
+                    lbl.set_xalign(0.0)
+                    row.set_child(lbl)
+
+                self.model_listbox.append(row)
+
+        def _on_model_row_selected(self, _listbox: Gtk.ListBox, row: Gtk.ListBoxRow | None) -> None:
+            if row is None:
+                return
+            idx = row.get_index()
+            if 0 <= idx < len(self._filtered_models):
+                mid = str(self._filtered_models[idx].get("id") or "")
+                if mid:
+                    self._suppress_search = True
+                    try:
+                        self.model_search_entry.set_text(mid)
+                    finally:
+                        self._suppress_search = False
+
+        def _on_model_row_activated(self, _listbox: Gtk.ListBox, row: Gtk.ListBoxRow) -> None:
+            idx = row.get_index()
+            if 0 <= idx < len(self._filtered_models):
+                entry = self._filtered_models[idx]
+                mid = str(entry.get("id") or "").strip()
+                if mid:
+                    self._apply_model_swap(mid, reasoning=bool(entry.get("reasoning")))
+
+        def _on_swap_model(self) -> None:
+            mid = self.model_search_entry.get_text().strip()
+            if not mid:
+                sel = self.model_listbox.get_selected_row()
+                if sel is not None and 0 <= sel.get_index() < len(self._filtered_models):
+                    mid = str(self._filtered_models[sel.get_index()].get("id") or "").strip()
+            if not mid:
+                self.popover_status_label.set_text("Select a model or enter a custom model ID.")
+                return
+            reasoning = False
+            prov = self._selected_provider()
+            for item in self._models_by_provider.get(prov) or []:
+                if item.get("id") == mid:
+                    reasoning = bool(item.get("reasoning"))
+                    break
+            self._apply_model_swap(mid, reasoning=reasoning)
+
+        def _apply_model_swap(self, model_id: str, *, reasoning: bool = False) -> None:
+            prov = self._selected_provider() or None
+            scope = self._selected_scope_key()
+            persist = bool(self.persist_check.get_active())
+            self.swap_btn.set_sensitive(False)
+            self.popover_status_label.set_text(f"Swapping -> {model_id}…")
+
+            def _work() -> None:
+                res = self.client.set_model(
+                    model_id,
+                    provider=prov,
+                    tiers=scope,
+                    reasoning=reasoning,
+                    persist=persist,
+                )
+                self._post_ui(lambda: self._on_model_swapped(res, model_id, scope))
+
+            self._spawn_worker(_work)
+
+        def _on_model_swapped(self, res: dict[str, Any], model_id: str, scope: str) -> None:
+            self.swap_btn.set_sensitive(True)
+            if not res.get("ok"):
+                self.popover_status_label.set_text(f"Swap failed: {res.get('error', 'unknown')}")
+                return
+            self._sync_model_state(res)
+            saved_note = " (saved)" if res.get("persisted") else ""
+            tiers_str = ", ".join(res.get("updated_tiers") or [scope])
+            msg = f"Swapped [{tiers_str}] -> {model_id}{saved_note}"
+            self.popover_status_label.set_text(msg)
+            self._show_toast(msg)
+            self._append_system(f"Model [{tiers_str}] -> {res.get('provider', '')}/{model_id}{saved_note}")
 
     win = _HudWindow()
     return app, win
 
 
 def launch_hud(client: HUDClient, *, on_close: Callable[[], None] | None = None) -> int:
-    """Create and run the Qt6 floating HUD event loop."""
+    """Create and run the GTK4 + Libadwaita floating HUD event loop."""
     app, win = _build_hud_app_and_window(client, on_close=on_close)
-    win.show()
-    return int(app.exec())
+
+    def _on_activate(_app) -> None:
+        win.set_application(app)
+        win.present()
+
+    app.connect("activate", _on_activate)
+    return int(app.run([]))
 
 
 def run_daemon_and_hud(

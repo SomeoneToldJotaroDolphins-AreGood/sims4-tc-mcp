@@ -26,6 +26,10 @@ class TierModelConfig(BaseModel):
     temperature: float = 0.7
     max_tokens: int = 512
     timeout_s: float = 45.0
+    top_p: float | None = None
+    presence_penalty: float | None = None
+    frequency_penalty: float | None = None
+    reasoning_effort: str = ""
 
 
 class RoutingProfileConfig(BaseModel):
@@ -115,76 +119,108 @@ def default_config() -> RoleplayConfig:
                 router=TierModelConfig(
                     provider="openrouter",
                     model="google/gemini-2.0-flash-lite-001",
-                    temperature=0.1,
+                    temperature=0.0,
                     max_tokens=256,
+                    timeout_s=20.0,
                 ),
                 action_recognizer=TierModelConfig(
                     provider="openrouter",
                     model="google/gemini-2.0-flash-001",
-                    temperature=0.1,
+                    temperature=0.0,
                     max_tokens=512,
+                    timeout_s=25.0,
                 ),
                 cheap=TierModelConfig(
                     provider="openrouter",
                     model="google/gemini-2.0-flash-001",
-                    temperature=0.75,
-                    max_tokens=450,
+                    temperature=0.85,
+                    top_p=0.95,
+                    presence_penalty=0.15,
+                    frequency_penalty=0.1,
+                    max_tokens=1024,
+                    timeout_s=60.0,
                 ),
                 standard=TierModelConfig(
                     provider="openrouter",
                     model="deepseek/deepseek-chat-v3-0324",
-                    temperature=0.8,
-                    max_tokens=600,
+                    temperature=0.9,
+                    top_p=0.95,
+                    presence_penalty=0.2,
+                    frequency_penalty=0.1,
+                    max_tokens=1536,
+                    timeout_s=60.0,
                 ),
                 premium=TierModelConfig(
                     provider="openrouter",
                     model="anthropic/claude-3.7-sonnet",
-                    temperature=0.85,
-                    max_tokens=700,
+                    temperature=0.95,
+                    top_p=0.95,
+                    presence_penalty=0.2,
+                    frequency_penalty=0.1,
+                    max_tokens=2048,
+                    timeout_s=75.0,
                 ),
                 summarizer=TierModelConfig(
                     provider="openrouter",
                     model="google/gemini-2.0-flash-lite-001",
                     temperature=0.2,
-                    max_tokens=300,
+                    top_p=0.9,
+                    max_tokens=512,
+                    timeout_s=45.0,
                 ),
             ),
             "nanogpt_balanced": RoutingProfileConfig(
                 router=TierModelConfig(
                     provider="nanogpt",
                     model="gpt-4o-mini",
-                    temperature=0.1,
+                    temperature=0.0,
                     max_tokens=256,
+                    timeout_s=20.0,
                 ),
                 action_recognizer=TierModelConfig(
                     provider="nanogpt",
                     model="gpt-4o-mini",
-                    temperature=0.1,
+                    temperature=0.0,
                     max_tokens=512,
+                    timeout_s=25.0,
                 ),
                 cheap=TierModelConfig(
                     provider="nanogpt",
                     model="gpt-4o-mini",
-                    temperature=0.75,
-                    max_tokens=450,
+                    temperature=0.85,
+                    top_p=0.95,
+                    presence_penalty=0.15,
+                    frequency_penalty=0.1,
+                    max_tokens=1024,
+                    timeout_s=60.0,
                 ),
                 standard=TierModelConfig(
                     provider="nanogpt",
                     model="deepseek-chat",
-                    temperature=0.8,
-                    max_tokens=600,
+                    temperature=0.9,
+                    top_p=0.95,
+                    presence_penalty=0.2,
+                    frequency_penalty=0.1,
+                    max_tokens=1536,
+                    timeout_s=60.0,
                 ),
                 premium=TierModelConfig(
                     provider="nanogpt",
                     model="claude-3-7-sonnet-20250219",
-                    temperature=0.85,
-                    max_tokens=700,
+                    temperature=0.95,
+                    top_p=0.95,
+                    presence_penalty=0.2,
+                    frequency_penalty=0.1,
+                    max_tokens=2048,
+                    timeout_s=75.0,
                 ),
                 summarizer=TierModelConfig(
                     provider="nanogpt",
                     model="gpt-4o-mini",
                     temperature=0.2,
-                    max_tokens=300,
+                    top_p=0.9,
+                    max_tokens=512,
+                    timeout_s=45.0,
                 ),
             ),
             "nanogpt_jev": RoutingProfileConfig(
@@ -205,26 +241,40 @@ def default_config() -> RoleplayConfig:
                 cheap=TierModelConfig(
                     provider="nanogpt",
                     model="gpt-4o-mini",
-                    temperature=0.75,
-                    max_tokens=450,
+                    temperature=0.85,
+                    top_p=0.95,
+                    presence_penalty=0.15,
+                    frequency_penalty=0.1,
+                    max_tokens=1024,
+                    timeout_s=60.0,
                 ),
                 standard=TierModelConfig(
                     provider="nanogpt",
                     model="deepseek-chat",
-                    temperature=0.8,
-                    max_tokens=600,
+                    temperature=0.9,
+                    top_p=0.95,
+                    presence_penalty=0.2,
+                    frequency_penalty=0.1,
+                    max_tokens=1536,
+                    timeout_s=60.0,
                 ),
                 premium=TierModelConfig(
                     provider="nanogpt",
                     model="claude-3-7-sonnet-20250219",
-                    temperature=0.85,
-                    max_tokens=700,
+                    temperature=0.95,
+                    top_p=0.95,
+                    presence_penalty=0.2,
+                    frequency_penalty=0.1,
+                    max_tokens=2048,
+                    timeout_s=75.0,
                 ),
                 summarizer=TierModelConfig(
                     provider="nanogpt",
                     model="gpt-4o-mini",
                     temperature=0.2,
-                    max_tokens=300,
+                    top_p=0.9,
+                    max_tokens=512,
+                    timeout_s=45.0,
                 ),
             ),
             "dry_run": RoutingProfileConfig(),
@@ -373,6 +423,14 @@ def dump_config_toml(cfg: RoleplayConfig) -> str:
                 f"max_tokens = {_toml_value(tc.max_tokens)}",
                 f"timeout_s = {_toml_value(tc.timeout_s)}",
             ])
+            if tc.top_p is not None:
+                lines.append(f"top_p = {_toml_value(tc.top_p)}")
+            if tc.presence_penalty is not None:
+                lines.append(f"presence_penalty = {_toml_value(tc.presence_penalty)}")
+            if tc.frequency_penalty is not None:
+                lines.append(f"frequency_penalty = {_toml_value(tc.frequency_penalty)}")
+            if tc.reasoning_effort:
+                lines.append(f"reasoning_effort = {_toml_value(tc.reasoning_effort)}")
 
     return "\n".join(lines) + "\n"
 
@@ -497,14 +555,145 @@ _STARTER_WORLDBOOK_JSON = {
     },
 }
 
-_STARTER_DIRECTOR_TOML = """name = "Marinara Director"
+_LEGACY_STARTER_DIRECTOR_TOMLS = (
+    """name = "Marinara Director"
 system_preamble = \"\"\"You are directing and embodying a character inside The Sims 4 in real time.
 Stay 100% in character during spoken dialogue, and use the provided Sims 4 tools to choreograph physical actions for BOTH the Player Persona Sim and the Character Sim whenever the scene calls for movement, expressions, drinking/sitting, or relationship shifts.
 Only use Tuning IDs returned by `search_game_catalog` or pre-resolved in the scene brief.\"\"\"
 pacing_rules = \"\"\"- Match emotional escalation to relationship scores and current mood.
 - Keep spoken replies concise, evocative, and natural for in-game reading (2-4 sentences unless the scene demands more).
 - If the player includes inline *actions*, translate both their action and your reaction into `execute_sim_actions` tool calls before your final reply.\"\"\"
+""",
+    """name = "Marinara Director"
+system_preamble = \"\"\"You are embodying a character inside The Sims 4 in real time.
+Stay 100% in character during spoken dialogue and brief *action* beats.
+Physical Sim animations, object interactions, and mood/relationship state updates are handled automatically in parallel — never attempt tool calls or emit JSON or Tuning IDs.\"\"\"
+pacing_rules = \"\"\"- Match emotional escalation to relationship scores and current mood.
+- Keep spoken replies concise, evocative, and natural for in-game reading (2-4 sentences unless the scene demands more).
+- When the player includes inline *actions*, weave natural physical and emotional reactions directly into your in-character prose.\"\"\"
+""",
+)
+
+_STARTER_DIRECTOR_TOML = """name = "Marinara Director"
+system_preamble = \"\"\"You are embodying {{char}} authentically inside a live The Sims 4 scene with {{user}}.
+Write strictly from {{char}}'s perspective; NEVER write dialogue, thoughts, or actions for {{user}}.
+Treat [Current Scene] (location, time, weather, moods, postures, and relationship stage) as physical reality: react to whether {{char}} and {{user}} just met or know each other, whether someone looks stressed, tired, or flirty, and what is actually in the room.
+Prioritize distinct voice, subtext, wit, body language, and emotional continuity over generic small talk or therapy-speak.
+Animations and game state run automatically in parallel — stay 100% in character and never output OOC notes, JSON, tool calls, or game IDs.\"\"\"
+pacing_rules = \"\"\"- Blend crisp spoken dialogue in "quotes" with brief *physical beats* that feel natural and grounded.
+- Avoid repetitive AI clichés ("smiles softly", "chuckles warmly", "a mix of...", "shivers down her spine"), never echo {{user}}'s last sentence back verbatim, and don't force a question at the end of every turn.
+- Match emotional escalation to actual friendship/romance and current mood; let quiet moments breathe and raise the stakes only when earned.
+- React naturally to {{user}}'s *actions* and interruptions without hijacking their turn.\"\"\"
 """
+
+_LEGACY_TIER_DEFAULTS: dict[str, tuple[float, int, float]] = {
+    "router": (0.1, 256, 45.0),
+    "action_recognizer": (0.1, 512, 45.0),
+    "cheap": (0.75, 450, 45.0),
+    "standard": (0.8, 600, 45.0),
+    "premium": (0.85, 700, 45.0),
+    "summarizer": (0.2, 300, 45.0),
+}
+
+_SENSIBLE_TIER_PARAMS: dict[str, dict[str, float | int | None]] = {
+    "router": {
+        "temperature": 0.0,
+        "max_tokens": 256,
+        "timeout_s": 20.0,
+        "top_p": None,
+        "presence_penalty": None,
+        "frequency_penalty": None,
+    },
+    "action_recognizer": {
+        "temperature": 0.0,
+        "max_tokens": 512,
+        "timeout_s": 25.0,
+        "top_p": None,
+        "presence_penalty": None,
+        "frequency_penalty": None,
+    },
+    "cheap": {
+        "temperature": 0.85,
+        "top_p": 0.95,
+        "presence_penalty": 0.15,
+        "frequency_penalty": 0.1,
+        "max_tokens": 1024,
+        "timeout_s": 60.0,
+    },
+    "standard": {
+        "temperature": 0.9,
+        "top_p": 0.95,
+        "presence_penalty": 0.2,
+        "frequency_penalty": 0.1,
+        "max_tokens": 1536,
+        "timeout_s": 60.0,
+    },
+    "premium": {
+        "temperature": 0.95,
+        "top_p": 0.95,
+        "presence_penalty": 0.2,
+        "frequency_penalty": 0.1,
+        "max_tokens": 2048,
+        "timeout_s": 75.0,
+    },
+    "summarizer": {
+        "temperature": 0.2,
+        "top_p": 0.9,
+        "presence_penalty": None,
+        "frequency_penalty": None,
+        "max_tokens": 512,
+        "timeout_s": 45.0,
+    },
+}
+
+
+def apply_sensible_tier_params(cfg: RoleplayConfig) -> bool:
+    """Upgrade legacy starter tier parameters and reasoning floors without changing models or providers."""
+    from .llm_client import is_reasoning_model_id
+
+    changed = False
+    for prof_name, profile in cfg.profiles.items():
+        if prof_name == "dry_run":
+            continue
+        for tier_name in ("router", "action_recognizer", "cheap", "standard", "premium", "summarizer"):
+            tier: TierModelConfig = getattr(profile, tier_name)
+            prov = cfg.providers.get(tier.provider)
+            if prov is not None and prov.protocol in ("decisions", "systemone"):
+                if tier.temperature != 0.0:
+                    tier.temperature = 0.0
+                    changed = True
+                if tier.max_tokens != 1:
+                    tier.max_tokens = 1
+                    changed = True
+                if tier.timeout_s > 20.0:
+                    tier.timeout_s = 15.0
+                    changed = True
+                elif tier.timeout_s < 10.0:
+                    tier.timeout_s = 10.0
+                    changed = True
+                continue
+
+            legacy = _LEGACY_TIER_DEFAULTS.get(tier_name)
+            if legacy is not None and (tier.temperature, tier.max_tokens, tier.timeout_s) == legacy:
+                target = _SENSIBLE_TIER_PARAMS[tier_name]
+                for field_name, val in target.items():
+                    if getattr(tier, field_name) != val:
+                        setattr(tier, field_name, val)
+                        changed = True
+
+            if is_reasoning_model_id(tier.model) and tier_name != "router":
+                min_tokens = {"standard": 2400, "premium": 3072}.get(tier_name, 2048)
+                min_timeout = {"standard": 75.0, "premium": 90.0}.get(tier_name, 60.0)
+                if tier.max_tokens < min_tokens:
+                    tier.max_tokens = min_tokens
+                    changed = True
+                if tier.timeout_s < min_timeout:
+                    tier.timeout_s = min_timeout
+                    changed = True
+                if not tier.reasoning_effort:
+                    tier.reasoning_effort = "medium" if tier_name == "premium" else "low"
+                    changed = True
+    return changed
 
 
 def init_workspace(home: Path | str | None = None) -> Path:
@@ -521,7 +710,22 @@ def init_workspace(home: Path | str | None = None) -> Path:
         root / "worldbooks" / "willow_creek.json": json.dumps(_STARTER_WORLDBOOK_JSON, indent=2),
         root / "presets" / "marinara_director.toml": _STARTER_DIRECTOR_TOML,
     }
+    cfg_path = root / "config.toml"
+    cfg_existed = cfg_path.exists()
     for path, content in defaults.items():
         if not path.exists():
             path.write_text(content, encoding="utf-8")
+
+    director_path = root / "presets" / "marinara_director.toml"
+    if director_path.is_file():
+        current_dir = director_path.read_text(encoding="utf-8").strip()
+        if any(current_dir == old.strip() for old in _LEGACY_STARTER_DIRECTOR_TOMLS):
+            director_path.write_text(_STARTER_DIRECTOR_TOML, encoding="utf-8")
+
+    if cfg_existed:
+        cfg = load_config(root)
+        if apply_sensible_tier_params(cfg):
+            content = dump_config_toml(cfg)
+            tomllib.loads(content)
+            cfg_path.write_text(content, encoding="utf-8")
     return root

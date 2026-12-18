@@ -15,6 +15,76 @@ from pydantic import BaseModel, Field
 from .config import ProviderConfig, TierModelConfig
 
 
+REASONING_MIN_MAX_TOKENS = 2048
+REASONING_RETRY_CAP_TOKENS = 4096
+REASONING_MIN_TIMEOUT_S = 60.0
+
+_REASONING_MODEL_TOKENS = (
+    ":thinking",
+    "-thinking",
+    "/thinking",
+    "deepseek-r1",
+    "deepseek-reasoner",
+    "qwq",
+    "mimo-v2",
+)
+_OPENAI_REASONING_RE = re.compile(r"(^|/)o[134](-|$)")
+_CLOSED_THINK_RE = re.compile(r"<(think|thought)>(.*?)</\1>", re.DOTALL | re.IGNORECASE)
+_UNCLOSED_THINK_RE = re.compile(r"<(think|thought)>(.*)$", re.DOTALL | re.IGNORECASE)
+
+
+def is_reasoning_model_id(model_id: str) -> bool:
+    """Heuristically identify reasoning/thinking model IDs."""
+    low = (model_id or "").lower()
+    return any(tok in low for tok in _REASONING_MODEL_TOKENS) or bool(_OPENAI_REASONING_RE.search(low))
+
+
+def _coerce_text_and_thinking(raw: Any) -> tuple[str, str]:
+    if raw is None:
+        return "", ""
+    if isinstance(raw, str):
+        return raw, ""
+    if isinstance(raw, list):
+        text_parts: list[str] = []
+        thinking_parts: list[str] = []
+        for block in raw:
+            if isinstance(block, str):
+                text_parts.append(block)
+            elif isinstance(block, dict):
+                btype = str(block.get("type") or "").lower()
+                if btype in ("thinking", "reasoning", "thought"):
+                    val = block.get("thinking") or block.get("reasoning") or block.get("text") or ""
+                    if val:
+                        thinking_parts.append(str(val))
+                else:
+                    val = block.get("text") or block.get("content") or ""
+                    if val:
+                        text_parts.append(str(val))
+        return "".join(text_parts), "\n".join(thinking_parts)
+    return str(raw), ""
+
+
+def _strip_inline_thinking(text: str) -> tuple[str, str]:
+    extracted: list[str] = []
+
+    def _collect_closed(match: re.Match[str]) -> str:
+        inner = match.group(2).strip()
+        if inner:
+            extracted.append(inner)
+        return ""
+
+    cleaned = _CLOSED_THINK_RE.sub(_collect_closed, text)
+
+    unclosed = _UNCLOSED_THINK_RE.search(cleaned)
+    if unclosed:
+        inner = unclosed.group(2).strip()
+        if inner:
+            extracted.append(inner)
+        cleaned = cleaned[: unclosed.start()]
+
+    return cleaned.strip(), "\n".join(extracted).strip()
+
+
 class ToolCall(BaseModel):
     id: str
     name: str
@@ -23,6 +93,8 @@ class ToolCall(BaseModel):
 
 class LLMResponse(BaseModel):
     content: str = ""
+    reasoning: str = ""
+    finish_reason: str = ""
     tool_calls: list[ToolCall] = Field(default_factory=list)
     model: str = ""
     provider: str = ""
@@ -59,47 +131,30 @@ class OpenAICompatClient:
         transport: Callable[[str, dict[str, str], dict, float], dict] | None = None,
     ) -> None:
         self._transport = transport or _default_http_transport
+        self._reasoning_models: set[tuple[str, str]] = set()
+        self._minimal_param_models: set[tuple[str, str]] = set()
 
-    async def chat(
-        self,
-        provider: ProviderConfig,
-        tier: TierModelConfig,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None = None,
-        response_format: dict[str, Any] | None = None,
-    ) -> LLMResponse:
-        url = f"{provider.base_url.rstrip('/')}/chat/completions"
-        headers: dict[str, str] = {
-            "Content-Type": "application/json",
-            **provider.default_headers,
-        }
-        if provider.api_key_env:
-            api_key = os.environ.get(provider.api_key_env, "").strip()
-            if not api_key:
-                raise RuntimeError(
-                    f"Missing API key environment variable {provider.api_key_env!r} "
-                    f"for provider {tier.provider!r}"
-                )
-            headers["Authorization"] = f"Bearer {api_key}"
-
-        payload: dict[str, Any] = {
-            "model": tier.model,
-            "messages": messages,
-            "temperature": tier.temperature,
-            "max_tokens": tier.max_tokens,
-        }
-        if tools:
-            payload["tools"] = tools
-            payload["tool_choice"] = "auto"
-        if response_format:
-            payload["response_format"] = response_format
-
-        raw = await asyncio.to_thread(self._transport, url, headers, payload, tier.timeout_s)
+    def _parse_response(self, raw: dict[str, Any], tier: TierModelConfig) -> LLMResponse:
         choices = raw.get("choices") or []
         if not choices:
             raise RuntimeError(f"Empty choices in LLM response: {raw}")
-        msg = choices[0].get("message") or {}
-        content = msg.get("content") or ""
+        first = choices[0]
+        finish_reason = str(first.get("finish_reason") or "")
+        msg = first.get("message") or {}
+
+        raw_text, block_thinking = _coerce_text_and_thinking(msg.get("content"))
+        cleaned_content, inline_thinking = _strip_inline_thinking(raw_text)
+
+        explicit_raw = msg.get("reasoning") or msg.get("reasoning_content") or msg.get("thought")
+        explicit_text, explicit_block = _coerce_text_and_thinking(explicit_raw)
+
+        reasoning_parts = [
+            part.strip()
+            for part in (explicit_text, explicit_block, block_thinking, inline_thinking)
+            if part and part.strip()
+        ]
+        reasoning = "\n".join(reasoning_parts)
+
         parsed_calls: list[ToolCall] = []
         for idx, tc in enumerate(msg.get("tool_calls") or []):
             fn = tc.get("function") or {}
@@ -121,12 +176,119 @@ class OpenAICompatClient:
             "completion_tokens": int(usage_raw.get("completion_tokens") or 0),
         }
         return LLMResponse(
-            content=content,
+            content=cleaned_content,
+            reasoning=reasoning,
+            finish_reason=finish_reason,
             tool_calls=parsed_calls,
             model=str(raw.get("model") or tier.model),
             provider=tier.provider,
             usage=usage,
         )
+
+    async def chat(
+        self,
+        provider: ProviderConfig,
+        tier: TierModelConfig,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        response_format: dict[str, Any] | None = None,
+    ) -> LLMResponse:
+        base_url = provider.base_url.rstrip("/")
+        url = f"{base_url}/chat/completions"
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            **provider.default_headers,
+        }
+        if provider.api_key_env:
+            api_key = os.environ.get(provider.api_key_env, "").strip()
+            if not api_key:
+                raise RuntimeError(
+                    f"Missing API key environment variable {provider.api_key_env!r} "
+                    f"for provider {tier.provider!r}"
+                )
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        model_key = (base_url, tier.model)
+        effective_max_tokens = tier.max_tokens
+        effective_timeout = tier.timeout_s
+        if tier.max_tokens >= 64 and (
+            model_key in self._reasoning_models or is_reasoning_model_id(tier.model)
+        ):
+            effective_max_tokens = max(tier.max_tokens, REASONING_MIN_MAX_TOKENS)
+            effective_timeout = max(tier.timeout_s, REASONING_MIN_TIMEOUT_S)
+
+        payload: dict[str, Any] = {
+            "model": tier.model,
+            "messages": messages,
+            "temperature": tier.temperature,
+            "max_tokens": effective_max_tokens,
+        }
+        if model_key not in self._minimal_param_models:
+            top_p = getattr(tier, "top_p", None)
+            if top_p is not None and "claude" not in tier.model.lower():
+                payload["top_p"] = top_p
+            presence_penalty = getattr(tier, "presence_penalty", None)
+            if presence_penalty is not None:
+                payload["presence_penalty"] = presence_penalty
+            frequency_penalty = getattr(tier, "frequency_penalty", None)
+            if frequency_penalty is not None:
+                payload["frequency_penalty"] = frequency_penalty
+            reasoning_effort = getattr(tier, "reasoning_effort", "").strip()
+            if reasoning_effort:
+                payload["reasoning_effort"] = reasoning_effort
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+        if response_format:
+            payload["response_format"] = response_format
+
+        optional_keys = [
+            k for k in ("top_p", "presence_penalty", "frequency_penalty", "reasoning_effort")
+            if k in payload
+        ]
+        try:
+            raw = await asyncio.to_thread(self._transport, url, headers, payload, effective_timeout)
+        except RuntimeError as exc:
+            if "HTTP 400" in str(exc) and optional_keys:
+                self._minimal_param_models.add(model_key)
+                for key in optional_keys:
+                    payload.pop(key, None)
+                raw = await asyncio.to_thread(self._transport, url, headers, payload, effective_timeout)
+            else:
+                raise
+        resp = self._parse_response(raw, tier)
+        if resp.reasoning.strip():
+            self._reasoning_models.add(model_key)
+
+        if (
+            not resp.content.strip()
+            and not resp.tool_calls
+            and tier.max_tokens >= 64
+            and (bool(resp.reasoning.strip()) or resp.finish_reason == "length")
+        ):
+            self._reasoning_models.add(model_key)
+            retry_max_tokens = min(
+                max(effective_max_tokens * 4, REASONING_MIN_MAX_TOKENS),
+                REASONING_RETRY_CAP_TOKENS,
+            )
+            if retry_max_tokens > effective_max_tokens:
+                retry_payload = {**payload, "max_tokens": retry_max_tokens}
+                retry_timeout = max(effective_timeout, REASONING_MIN_TIMEOUT_S)
+                raw2 = await asyncio.to_thread(
+                    self._transport, url, headers, retry_payload, retry_timeout
+                )
+                resp2 = self._parse_response(raw2, tier)
+                if resp2.reasoning.strip():
+                    self._reasoning_models.add(model_key)
+                resp2.usage = {
+                    "prompt_tokens": int(resp.usage.get("prompt_tokens", 0))
+                    + int(resp2.usage.get("prompt_tokens", 0)),
+                    "completion_tokens": int(resp.usage.get("completion_tokens", 0))
+                    + int(resp2.usage.get("completion_tokens", 0)),
+                }
+                return resp2
+
+        return resp
 
 
 _ACTION_CUE_RE = re.compile(r"\*([^*]+)\*")

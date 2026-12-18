@@ -59,7 +59,11 @@ def extract_action_cues(player_text: str) -> list[ActionCue]:
     for raw in _CUE_RE.findall(player_text):
         rl = raw.lower()
         req_obj = None
-        for obj in ("water", "coffee", "tea", "sofa", "chair", "bed", "bar", "book"):
+        for obj in (
+            "water", "coffee", "tea", "bench", "sofa", "couch", "chair", "seat",
+            "bed", "table", "desk", "sink", "fridge", "bar", "book", "tv",
+            "computer", "shower", "toilet", "plant", "garden",
+        ):
             if obj in rl:
                 req_obj = obj
                 break

@@ -113,3 +113,42 @@ def test_batch_overrides_bad_type(tmp_path):
             resource_type="nope", filter_query="", disable_random_spawn=True,
             output_package=str(tmp_path / "x.package"),
             source_packages=["/does/not/exist.package"])
+
+
+def test_catalog_excludes_club_groups_and_pickers(tmp_path, monkeypatch):
+    from sims4_mcp.tuning import catalog
+
+    monkeypatch.setattr(catalog, "_db_path", lambda: tmp_path / "cat.db")
+    catalog.upsert_records([
+        {
+            "record": "tuning",
+            "kind": "interaction",
+            "instance": 122421,
+            "name": "clubInteractionGroup_Social_Hug",
+            "class_name": "ClubInteractionGroup",
+            "target_type": "sim",
+            "tags": ["SOCIAL"],
+        },
+        {
+            "record": "tuning",
+            "kind": "interaction",
+            "instance": 502984,
+            "name": "simPicker_SocialObservation_Chat",
+            "class_name": "SimPickerInteraction",
+            "target_type": "sim",
+            "tags": ["Chat"],
+        },
+        {
+            "record": "tuning",
+            "kind": "interaction",
+            "instance": 13998,
+            "name": "sim_Chat",
+            "class_name": "SocialSuperInteraction",
+            "target_type": "sim",
+            "tags": ["Chat"],
+        },
+    ])
+    hits = catalog.search_catalog("hug chat", kind="interaction", limit=10)["results"]
+    assert [h["id"] for h in hits] == [13998]
+    assert catalog._classify_kind("ClubInteractionGroup", "club_interaction_group", "club_Hug") is None
+    assert catalog._classify_kind("SimPickerInteraction", "interaction", "simPicker_Chat") is None

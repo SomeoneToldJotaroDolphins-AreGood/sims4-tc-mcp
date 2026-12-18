@@ -22,7 +22,7 @@ dependencies = [
     "lxml>=5.0",
     "pydantic>=2.5",
     "rich>=13.0",
-    "PySide6-Essentials>=6.7",
+    "PyGObject>=3.48",
 ]
 
 [project.urls]

@@ -7,7 +7,7 @@ import math
 import os
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -15,12 +15,18 @@ from .config import (
     ProviderConfig,
     RoleplayConfig,
     RoutingProfileConfig,
+    TierModelConfig,
     default_config,
     init_workspace,
     load_config,
     load_env_file,
     save_config,
     save_env_var,
+)
+from .llm_client import (
+    REASONING_MIN_MAX_TOKENS,
+    REASONING_MIN_TIMEOUT_S,
+    is_reasoning_model_id,
 )
 from .systemone import JEV_MODELS
 
@@ -145,18 +151,46 @@ def _parse_model_entry(
     caps = entry.get("capabilities")
     if not isinstance(caps, dict):
         caps = {}
+    supported_raw = entry.get("supported_parameters")
+    supported = (
+        {str(p).strip().lower() for p in supported_raw if p is not None}
+        if isinstance(supported_raw, list)
+        else set()
+    )
+
+    prompt_price = _safe_float(pricing.get("prompt"))
+    completion_price = _safe_float(pricing.get("completion"))
+    raw_unit = pricing.get("unit")
+    unit = str(raw_unit).strip() if raw_unit else "1M"
+    if provider == "openrouter" and not raw_unit:
+        if prompt_price is not None and 0 < prompt_price < 0.01:
+            prompt_price = prompt_price * 1_000_000
+        if completion_price is not None and 0 < completion_price < 0.01:
+            completion_price = completion_price * 1_000_000
+        unit = "1M"
+
+    tool_calling = (
+        True
+        if is_decision
+        else bool(caps.get("tool_calling") or ("tools" in supported))
+    )
+    reasoning = bool(
+        caps.get("reasoning")
+        or ("reasoning" in supported)
+        or ("include_reasoning" in supported)
+    )
 
     return ModelOption(
         id=model_id,
         name=str(entry.get("name") or model_id),
         owned_by=str(entry.get("owned_by") or ""),
         context_length=_safe_int(entry.get("context_length")),
-        prompt_price=_safe_float(pricing.get("prompt")),
-        completion_price=_safe_float(pricing.get("completion")),
+        prompt_price=prompt_price,
+        completion_price=completion_price,
         currency=str(pricing.get("currency") or "USD"),
-        unit=str(pricing.get("unit") or "1M"),
-        tool_calling=True if is_decision else bool(caps.get("tool_calling")),
-        reasoning=bool(caps.get("reasoning")),
+        unit=unit,
+        tool_calling=tool_calling,
+        reasoning=reasoning,
         vision=bool(caps.get("vision")),
         available=True,
         provider=provider,
@@ -334,6 +368,7 @@ def _pick_model_from_catalog(
         table.add_column("#", justify="right", style="cyan", no_wrap=True)
         table.add_column("Model ID", style="bold")
         table.add_column("Tools", justify="center", no_wrap=True)
+        table.add_column("Think", justify="center", no_wrap=True)
         table.add_column("Ctx", justify="right", no_wrap=True)
         table.add_column("$/1M in/out", justify="right", no_wrap=True)
 
@@ -342,11 +377,12 @@ def _pick_model_from_catalog(
                 str(offset),
                 model.id,
                 "yes" if model.tool_calling else "-",
+                "yes" if (model.reasoning or is_reasoning_model_id(model.id)) else "-",
                 format_context(model.context_length),
                 format_price(model.prompt_price, model.completion_price, model.unit),
             )
         if not filtered:
-            table.add_row("-", "No matching models", "-", "-", "-")
+            table.add_row("-", "No matching models", "-", "-", "-", "-")
 
         console.print()
         console.print(table)
@@ -394,6 +430,111 @@ def _pick_model_from_catalog(
             continue
         query = raw
         page = 0
+
+
+def fetch_provider_models(
+    provider_name: str,
+    provider_cfg: ProviderConfig,
+    *,
+    api_key: str = "",
+    timeout_s: float = 15.0,
+    transport: Callable[[str, dict[str, str], float], Any] | None = None,
+) -> list[ModelOption]:
+    """Fetch available models for any configured provider using its protocol."""
+    if provider_name == "dry_run":
+        return [
+            ModelOption(
+                id="dry-run-local",
+                name="Dry Run (Offline Mock)",
+                tool_calling=True,
+                provider="dry_run",
+            )
+        ]
+
+    if provider_cfg.protocol == "decisions" or provider_name == "nanogpt_decisions":
+        try:
+            options = fetch_nanogpt_decision_models(
+                api_key=api_key,
+                base_url=provider_cfg.base_url,
+                timeout_s=timeout_s,
+                transport=transport,
+            )
+        except Exception:
+            options = []
+        if not options:
+            options = _fallback_decision_options()
+        return [replace(opt, provider=provider_name) for opt in options]
+
+    if provider_cfg.protocol == "systemone":
+        return [
+            ModelOption(
+                id=model_id,
+                name=desc,
+                owned_by="typesafe",
+                tool_calling=True,
+                provider=provider_name,
+            )
+            for model_id, desc in JEV_MODELS
+        ]
+
+    if provider_name == "nanogpt" or "nano-gpt.com" in (provider_cfg.base_url or ""):
+        options = fetch_nanogpt_models(
+            api_key=api_key,
+            base_url=provider_cfg.base_url,
+            timeout_s=timeout_s,
+            transport=transport,
+        )
+        if provider_name != "nanogpt":
+            return [replace(opt, provider=provider_name) for opt in options]
+        return options
+
+    base = (provider_cfg.base_url or "").rstrip("/")
+    return _fetch_catalog_urls(
+        (f"{base}/models",),
+        api_key=api_key,
+        timeout_s=timeout_s,
+        transport=transport,
+        provider=provider_name,
+        is_decision=False,
+    )
+
+
+def apply_model_to_tier(
+    tier_cfg: TierModelConfig,
+    *,
+    provider: str,
+    model: str,
+    tier_key: str,
+    reasoning: bool = False,
+    protocol: str = "openai",
+) -> None:
+    """Assign provider/model to a tier while applying protocol and reasoning floors."""
+    tier_cfg.provider = provider
+    tier_cfg.model = model
+    if protocol in ("decisions", "systemone"):
+        tier_cfg.temperature = 0.0
+        tier_cfg.max_tokens = 1
+        tier_cfg.timeout_s = min(max(tier_cfg.timeout_s, 10.0), 20.0)
+        return
+    if (reasoning or is_reasoning_model_id(model)) and tier_key != "router":
+        min_tokens = {"standard": 2400, "premium": 3072}.get(tier_key, REASONING_MIN_MAX_TOKENS)
+        min_timeout = {"standard": 75.0, "premium": 90.0}.get(tier_key, REASONING_MIN_TIMEOUT_S)
+        tier_cfg.max_tokens = max(tier_cfg.max_tokens, min_tokens)
+        tier_cfg.timeout_s = max(tier_cfg.timeout_s, min_timeout)
+        if not tier_cfg.reasoning_effort:
+            tier_cfg.reasoning_effort = "medium" if tier_key == "premium" else "low"
+
+
+def _apply_chosen_model(tier_cfg: TierModelConfig, chosen: ModelOption, tier_key: str) -> None:
+    protocol = "decisions" if chosen.provider == "nanogpt_decisions" else "openai"
+    apply_model_to_tier(
+        tier_cfg,
+        provider=chosen.provider,
+        model=chosen.id,
+        tier_key=tier_key,
+        reasoning=chosen.reasoning,
+        protocol=protocol,
+    )
 
 
 def _ensure_typesafe_key(console: Any, cfg: RoleplayConfig, rp_home: Path) -> None:
@@ -548,8 +689,7 @@ def run_nanogpt_model_selector_tui(
             if chosen is not None:
                 for tier_key, _label, _desc in TIER_USE_CASES:
                     tier_cfg = getattr(profile, tier_key)
-                    tier_cfg.provider = chosen.provider
-                    tier_cfg.model = chosen.id
+                    _apply_chosen_model(tier_cfg, chosen, tier_key)
                 console.print(f"[green]Assigned {chosen.id} to all tiers.[/green]")
             continue
 
@@ -567,6 +707,5 @@ def run_nanogpt_model_selector_tui(
         )
         if chosen is not None:
             tier_cfg = getattr(profile, tier_key)
-            tier_cfg.provider = chosen.provider
-            tier_cfg.model = chosen.id
+            _apply_chosen_model(tier_cfg, chosen, tier_key)
             console.print(f"[green]{label} -> {chosen.provider}/{chosen.id}[/green]")

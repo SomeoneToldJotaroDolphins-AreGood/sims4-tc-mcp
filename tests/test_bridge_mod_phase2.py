@@ -953,3 +953,371 @@ def test_bridge_object_resolution_multipart_bed_and_live_adaptation(monkeypatch)
     assert fitem["target_object"] == "object_bedDouble_01"
     assert any(a["id"] == 288609 for a in fitem["available_affordances"])
     assert not any(aff is aff_smile for aff, _, _ in sim.pushed)
+
+
+def test_executor_has_met_self_target_and_sim_chat_fallback(monkeypatch):
+    import sys
+    import types
+
+    from sims4_mcp.bridge_mod.sims4_st import context as ctx_mod
+    from sims4_mcp.bridge_mod.sims4_st import executor as exec_mod
+
+    class FakeTracker:
+        def __init__(self):
+            self.bits = set()
+
+        def has_bit(self, other_id, bit):
+            return (other_id, bit) in self.bits
+
+        def add_relationship_bit(self, other_id, bit):
+            self.bits.add((other_id, bit))
+
+    has_met_bit = object()
+
+    class FakeSimObj:
+        def __init__(self, sim_id, x=0.0):
+            self.sim_id = sim_id
+            self.is_sim = True
+            self.position = types.SimpleNamespace(x=x, z=0.0)
+            self.routing_surface = 0
+            self.pushed = []
+            self.sim_info = None
+
+        def get_all_running_and_queued_interactions(self):
+            return []
+
+        def push_super_affordance(self, aff, target, _ctx):
+            self.pushed.append((aff, target))
+            return types.SimpleNamespace(interaction=None)
+
+    class FakeSimInfo:
+        def __init__(self, sim_id, inst, name):
+            self.sim_id = sim_id
+            self.full_name = name
+            self._inst = inst
+            self.relationship_tracker = FakeTracker()
+            inst.sim_info = self
+
+        def get_sim_instance(self):
+            return self._inst
+
+        def get_mood(self):
+            return None
+
+        def get_mood_intensity(self):
+            return 0
+
+        def get_current_outfit(self):
+            return ("EVERYDAY", 0)
+
+    sim_a = FakeSimObj(1001, x=0.0)
+    sim_b = FakeSimObj(2001, x=25.0)
+    info_a = FakeSimInfo(1001, sim_a, "Nova")
+    info_b = FakeSimInfo(2001, sim_b, "Summer")
+    aff_chat = type("sim_Chat", (), {"is_super": True, "guid64": 13998})
+
+    class FakeMgr:
+        def __init__(self, m):
+            self._m = m
+
+        def get(self, k):
+            return self._m.get(k)
+
+        def values(self):
+            return self._m.values()
+
+        def instanced_sims_gen(self):
+            return list(self._m.values())
+
+    sim_mgr = FakeMgr({1001: info_a, 2001: info_b})
+    sim_mgr.instanced_sims_gen = lambda: [sim_a, sim_b]
+
+    services_mod = types.ModuleType("services")
+    services_mod.sim_info_manager = lambda: sim_mgr
+    services_mod.active_sim_info = lambda: info_a
+    services_mod.object_manager = lambda: FakeMgr({})
+    services_mod.get_instance_manager = lambda t: (
+        FakeMgr({13998: aff_chat}) if t == 1 else FakeMgr({ctx_mod.BIT_HAS_MET: has_met_bit})
+    )
+    services_mod.current_zone = lambda: None
+    services_mod.venue_service = lambda: None
+    services_mod.weather_service = lambda: None
+    services_mod.time_service = lambda: None
+
+    mods = {
+        "services": services_mod,
+        "sims4": types.ModuleType("sims4"),
+        "sims4.resources": types.SimpleNamespace(Types=types.SimpleNamespace(INTERACTION=1, RELATIONSHIP_BIT=2)),
+        "interactions": types.ModuleType("interactions"),
+        "interactions.context": types.SimpleNamespace(
+            InteractionContext=type(
+                "IC",
+                (),
+                {
+                    "SOURCE_SCRIPT": 4,
+                    "SOURCE_SCRIPT_WITH_USER_INTENT": 10,
+                    "__init__": lambda self, s, src, pri, insert_strategy=None: setattr(self, "source", src),
+                },
+            ),
+            QueueInsertStrategy=types.SimpleNamespace(NEXT=1, FIRST=2, LAST=0),
+        ),
+        "interactions.priority": types.SimpleNamespace(Priority=types.SimpleNamespace(Low=1, High=2, Critical=3)),
+    }
+    for k, v in mods.items():
+        monkeypatch.setitem(sys.modules, k, v)
+
+    # 1. Self-target social rejected cleanly
+    self_res = exec_mod.execute_sim_actions([{"sim_id": 1001, "affordance_id": 13998, "target_sim_id": 1001}])
+    assert self_res["results"][0]["reason"] == "self_target_social"
+
+    # 2. Unacquainted pair gets BIT_HAS_MET added and falls back from missing 25824 to sim_Chat (13998)
+    res = exec_mod.execute_sim_actions([{"sim_id": 1001, "affordance_id": 999999, "target_sim_id": 2001}])
+    assert res["results"][0]["status"] == "fallback_queued"
+    assert res["results"][0]["fallback_affordance_id"] == 13998
+    assert info_a.relationship_tracker.has_bit(2001, has_met_bit)
+    assert info_b.relationship_tracker.has_bit(1001, has_met_bit)
+
+    # 3. get_scene_context widens sim search up to 50m so partner at x=25 is included with radius=12
+    sc = ctx_mod.get_scene_context({"actor_sim_id": 1001, "radius": 12.0})
+    assert [s["sim_id"] for s in sc["sims"]] == [1001, 2001]
+
+    # 4. _sample_object_affordances skips infant_/ghost_/picker_ noise
+    noisy_obj = types.SimpleNamespace(
+        super_affordances=lambda: [
+            type("infant_PlayIn_Generic", (), {"guid64": 1, "cheat": False, "debug": False}),
+            type("Gardening_Ghost_Decay_Plants", (), {"guid64": 2, "cheat": False, "debug": False}),
+            type("simPicker_Chat", (), {"guid64": 3, "cheat": False, "debug": False}),
+            type("seating_Sit", (), {"guid64": 31564, "cheat": False, "debug": False}),
+        ]
+    )
+    sampled = ctx_mod._sample_object_affordances(noisy_obj, limit=6)
+    assert [a["id"] for a in sampled] == [31564]
+
+
+def test_autonomy_lock_fills_and_freezes_needs(monkeypatch):
+    import enum
+    import sys
+    import types
+
+    from sims4_mcp.bridge_mod.sims4_st.config import BridgeConfig
+    from sims4_mcp.bridge_mod.sims4_st.ipc import BridgeIPCClient
+    from sims4_mcp.bridge_mod.sims4_st.runtime import BridgeRuntime
+
+    class AutonomyState(enum.IntEnum):
+        DISABLED = 0
+        LIMITED_ONLY = 1
+        FULL = 3
+
+    class FakeAutonomySettings:
+        def __init__(self):
+            self.values = {0: AutonomyState.FULL}
+
+        def get_setting(self, _setting_cls, group):
+            return self.values[group]
+
+        def set_setting(self, val, group):
+            self.values[group] = val
+
+    class FakeAutonomyComp:
+        def __init__(self):
+            self.settings = FakeAutonomySettings()
+
+        def get_autonomy_settings(self):
+            return self.settings
+
+        def get_autonomy_settings_group(self):
+            return 0
+
+    class FakeMotive:
+        def __init__(self, name, value, visible=True, best_value=100.0, initial_modifiers=()):
+            self.stat_type = type(name, (), {"__name__": name})
+            self.value = value
+            self._visible = visible
+            self.best_value = best_value
+            self.max_value = 100.0
+            self.modifiers = list(initial_modifiers)
+            self.progress_calls = 0
+
+        def is_visible(self):
+            return self._visible
+
+        def get_value(self):
+            return self.value
+
+        def set_value(self, val):
+            self.value = val
+
+        def has_decay_rate_modifier(self, val):
+            return val in self.modifiers
+
+        def get_decay_rate_modifier(self):
+            return 0 if 0 in self.modifiers else 1.0
+
+        def add_decay_rate_modifier(self, val):
+            self.modifiers.append(val)
+
+        def remove_decay_rate_modifier(self, val):
+            self.modifiers.remove(val)
+
+        def send_commodity_progress_msg(self):
+            self.progress_calls += 1
+
+    class FakeTrackerPrimary:
+        def __init__(self, comms):
+            self._comms = comms
+            self.best_value_calls = []
+
+        def get_all_commodities(self):
+            return list(self._comms)
+
+        def get_statistic(self, stat_type, add=False):
+            for c in self._comms:
+                if c.stat_type is stat_type:
+                    return c
+            return None
+
+        def set_all_commodities_to_best_value(self, visible_only=False):
+            self.best_value_calls.append(visible_only)
+            for c in self._comms:
+                if not visible_only or c.is_visible():
+                    c.set_value(c.best_value)
+
+    class FakeTrackerFallback:
+        def __init__(self, comms):
+            self._comms = comms
+
+        def get_all_commodities(self):
+            return list(self._comms)
+
+        def get_statistic(self, stat_type, add=False):
+            for c in self._comms:
+                if c.stat_type is stat_type:
+                    return c
+            return None
+
+    class FakeSim:
+        def __init__(self, sim_id):
+            self.sim_id = sim_id
+            self.autonomy_component = FakeAutonomyComp()
+
+    class FakeSimInfo:
+        def __init__(self, sim_id, sim_obj, tracker):
+            self.sim_id = sim_id
+            self._sim_obj = sim_obj
+            self.commodity_tracker = tracker
+
+        def get_sim_instance(self):
+            return self._sim_obj
+
+    hunger = FakeMotive("motive_Hunger", -40.0, visible=True)
+    # Pre-existing zero decay modifier (e.g. player cheat) must be preserved on unlock
+    energy = FakeMotive("motive_Energy", -10.0, visible=True, initial_modifiers=(0,))
+    hidden = FakeMotive("commodity_HiddenSkill", 5.0, visible=False)
+    tracker_a = FakeTrackerPrimary([hunger, energy, hidden])
+    sim_a = FakeSim(1001)
+    info_a = FakeSimInfo(1001, sim_a, tracker_a)
+
+    fb_bladder = FakeMotive("motive_Bladder", -55.0, visible=True)
+    fb_hidden = FakeMotive("commodity_Internal", 12.0, visible=False)
+    tracker_b = FakeTrackerFallback([fb_bladder, fb_hidden])
+    sim_b = FakeSim(2001)
+    info_b = FakeSimInfo(2001, sim_b, tracker_b)
+
+    sim_map = {1001: info_a, 2001: info_b}
+    services_mod = types.ModuleType("services")
+    services_mod.sim_info_manager = lambda: types.SimpleNamespace(get=lambda sid: sim_map.get(sid))
+
+    monkeypatch.setitem(sys.modules, "services", services_mod)
+    monkeypatch.setitem(sys.modules, "autonomy", types.ModuleType("autonomy"))
+    monkeypatch.setitem(sys.modules, "autonomy.settings", types.SimpleNamespace(AutonomyState=AutonomyState))
+
+    # 1. lock_sim fills visible motives via set_all_commodities_to_best_value(visible_only=True)
+    #    and freezes decay only on visible motives that weren't already frozen.
+    lock = SceneAutonomyLock(default_seconds=60, freeze_needs=True, need_fill_interval_s=5.0)
+    assert lock.lock_sim(1001)
+    assert sim_a.autonomy_component.settings.values[0] == AutonomyState.LIMITED_ONLY
+    assert tracker_a.best_value_calls == [True]
+    assert hunger.value == 100.0
+    assert energy.value == 100.0
+    assert hidden.value == 5.0
+    assert hunger.modifiers == [0]
+    assert hunger.progress_calls == 1
+    assert energy.modifiers == [0]  # not duplicated
+    assert energy.progress_calls == 0
+    assert hidden.modifiers == []
+
+    # 2. Re-locking tops up motives without duplicating the 0 decay modifier
+    hunger.value = 30.0
+    assert lock.lock_sim(1001)
+    assert tracker_a.best_value_calls == [True, True]
+    assert hunger.value == 100.0
+    assert hunger.modifiers == [0]
+    assert hunger.progress_calls == 1
+
+    # 3. unlock_sim restores autonomy and removes ONLY modifiers added by SceneAutonomyLock
+    assert lock.unlock_sim(1001)
+    assert sim_a.autonomy_component.settings.values[0] == AutonomyState.FULL
+    assert hunger.modifiers == []
+    assert hunger.progress_calls == 2
+    assert energy.modifiers == [0]  # pre-existing cheat preserved!
+    assert energy.progress_calls == 0
+
+    # 4. BridgeRuntime.handle_rpc("release_autonomy", {}) unlocks all locked Sims
+    rt = BridgeRuntime(config=BridgeConfig({"scene_lock_seconds": 60, "freeze_needs_while_locked": True}))
+    rt.autonomy_lock.lock_sim(1001)
+    rt.autonomy_lock.lock_sim(2001)
+    assert sim_a.autonomy_component.settings.values[0] == AutonomyState.LIMITED_ONLY
+    assert sim_b.autonomy_component.settings.values[0] == AutonomyState.LIMITED_ONLY
+    assert fb_bladder.value == 100.0  # fallback fill path
+    assert fb_hidden.value == 12.0
+    assert fb_bladder.modifiers == [0]
+    assert fb_hidden.modifiers == []
+    rel_res = rt.handle_rpc("release_autonomy", {})
+    assert rel_res == {"released": True}
+    assert sim_a.autonomy_component.settings.values[0] == AutonomyState.FULL
+    assert sim_b.autonomy_component.settings.values[0] == AutonomyState.FULL
+    assert hunger.modifiers == []
+    assert energy.modifiers == [0]
+    assert fb_bladder.modifiers == []
+
+    # 5. pump_main_thread() triggers tick() -> refills drained motives & unlocks on expiry
+    now_holder = {"t": 100.0}
+    monkeypatch.setattr("sims4_mcp.bridge_mod.sims4_st.executor.time.monotonic", lambda: now_holder["t"])
+    lock_tick = SceneAutonomyLock(default_seconds=20, freeze_needs=True, need_fill_interval_s=5.0)
+    ipc = BridgeIPCClient(on_tick=lock_tick.tick)
+    hunger.value = -25.0
+    lock_tick.lock_sim(1001, seconds=20)
+    assert hunger.value == 100.0
+    assert hunger.modifiers == [0]
+
+    # Drain mid-lock; before interval, no refill yet
+    hunger.value = 10.0
+    now_holder["t"] = 102.0
+    ipc.pump_main_thread()
+    assert hunger.value == 10.0
+
+    # After interval, tick refills motives while keeping lock active
+    now_holder["t"] = 106.0
+    ipc.pump_main_thread()
+    assert hunger.value == 100.0
+    assert sim_a.autonomy_component.settings.values[0] == AutonomyState.LIMITED_ONLY
+
+    # After expiry, tick unlocks and restores autonomy + decay even with no incoming RPCs
+    now_holder["t"] = 121.0
+    ipc.pump_main_thread()
+    assert sim_a.autonomy_component.settings.values[0] == AutonomyState.FULL
+    assert hunger.modifiers == []
+    assert energy.modifiers == [0]
+
+    # 6. freeze_needs=False leaves motives and decay untouched
+    hunger.value = -33.0
+    prog_before = hunger.progress_calls
+    lock_off = SceneAutonomyLock(default_seconds=60, freeze_needs=False)
+    assert lock_off.lock_sim(1001)
+    assert sim_a.autonomy_component.settings.values[0] == AutonomyState.LIMITED_ONLY
+    assert hunger.value == -33.0
+    assert hunger.modifiers == []
+    assert lock_off.unlock_sim(1001)
+    assert sim_a.autonomy_component.settings.values[0] == AutonomyState.FULL
+    assert hunger.progress_calls == prog_before
+

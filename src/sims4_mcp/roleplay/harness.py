@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -133,6 +134,111 @@ RP_TOOL_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 
+_OBJECT_TAG_LABELS: dict[str, str] = {
+    "buycatss_outdoorbench": "Outdoor Bench",
+    "func_bed": "Bed",
+    "func_sofa": "Sofa",
+    "func_bench": "Bench",
+    "func_chair": "Chair",
+    "func_sink": "Sink",
+    "func_fridge": "Fridge",
+    "func_stove": "Stove",
+    "func_toilet": "Toilet",
+    "func_shower": "Shower",
+    "func_tv": "TV",
+    "func_computer": "Computer",
+    "func_bookcase": "Bookshelf",
+    "func_bar": "Bar",
+    "func_planterbox": "Planter Box",
+}
+_IGNORED_SCENE_OBJECTS = ("default_jig", "attractorpoint", "func_jig", "func_spawner")
+_CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_MESH_SUFFIX_RE = re.compile(r"(?:[A-Z]{2}\dx\d|\d+x\d+)(?:_\d+)?$|_\d+$")
+_LIVE_AFF_SKIP_TOKENS = (
+    "infant",
+    "toddler",
+    "ghost",
+    "picker",
+    "collect_trash",
+    "fire_replace",
+    "debug",
+    "cheat",
+    "destroy",
+    "upgrade",
+    "repair",
+    "knitting_createobject_workinprogress",
+)
+
+_REAL_SOCIAL_BASELINE: list[dict[str, Any]] = [
+    {"id": 13998, "kind": "interaction", "name": "sim_Chat", "display_name": "Chat / Talk", "target_type": "sim", "class": "SocialSuperInteraction", "tags": ["Friendly", "Chat"], "source": "vanilla:curated"},
+    {"id": 26177, "kind": "interaction", "name": "mixer_social_FriendlyIntroduction_greetings", "display_name": "Friendly Greeting", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Friendly", "Greeting"], "source": "vanilla:curated"},
+    {"id": 130523, "kind": "interaction", "name": "socialMixer_Greetings_Wave", "display_name": "Wave Hello", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Greeting", "Wave"], "source": "vanilla:curated"},
+    {"id": 26909, "kind": "interaction", "name": "mixer_social_AskAboutDay_targeted_Friendly_alwaysOn", "display_name": "Ask About Day / Warm Chat", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Friendly", "Chat"], "source": "vanilla:curated"},
+    {"id": 26913, "kind": "interaction", "name": "mixer_social_Flatter_targeted_Friendly_alwaysOn", "display_name": "Compliment / Flatter", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Friendly", "Compliment"], "source": "vanilla:curated"},
+    {"id": 24556, "kind": "interaction", "name": "mixer_Social_GetToKnow_Friendly_STC", "display_name": "Get To Know", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Friendly", "SmallTalk"], "source": "vanilla:curated"},
+    {"id": 25911, "kind": "interaction", "name": "mixer_social_BrightenDay_targeted_friendly_emotionSpecific", "display_name": "Brighten Day / Cheer Up", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Friendly", "Comfort"], "source": "vanilla:curated"},
+    {"id": 316225, "kind": "interaction", "name": "mixer_social_Hug_Friendly_Middlescore_NoMoodTest", "display_name": "Warm Hug", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Friendly", "Hug"], "source": "vanilla:curated"},
+    {"id": 121385, "kind": "interaction", "name": "si_touching_Greetings_Hug", "display_name": "Hug Greeting", "target_type": "sim", "class": "SocialSuperInteraction", "tags": ["Greeting", "Hug"], "source": "vanilla:curated"},
+    {"id": 26162, "kind": "interaction", "name": "mixer_social_Flirt_targeted_romance_alwaysOn", "display_name": "Flirt", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Flirt"], "source": "vanilla:curated"},
+    {"id": 26163, "kind": "interaction", "name": "mixer_social_ComplimentAppearance_targeted_romance_alwaysOn", "display_name": "Compliment Appearance", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Compliment"], "source": "vanilla:curated"},
+    {"id": 26918, "kind": "interaction", "name": "mixer_social_ExpressFondness_targeted_Romance_alwaysOn", "display_name": "Express Fondness", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Affection"], "source": "vanilla:curated"},
+    {"id": 97070, "kind": "interaction", "name": "mixer_social_KissCheek_targeted_romance_alwaysOn", "display_name": "Kiss Cheek", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Kiss"], "source": "vanilla:curated"},
+    {"id": 99778, "kind": "interaction", "name": "mixer_social_SayGoodbye_targeted_Friendly_alwaysOn", "display_name": "Say Goodbye", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Friendly", "Goodbye"], "source": "vanilla:curated"},
+]
+
+_REAL_BUFF_BASELINE: list[dict[str, Any]] = [
+    {"id": 10655, "kind": "buff", "name": "Buff_CoreSocial_Happy", "display_name": "Happy Conversation", "target_type": "self", "tags": ["Mood_Happy"], "source": "vanilla:curated"},
+    {"id": 10658, "kind": "buff", "name": "Buff_CoreSocial_Flirty", "display_name": "Flirty Spark", "target_type": "self", "tags": ["Mood_Flirty"], "source": "vanilla:curated"},
+    {"id": 10649, "kind": "buff", "name": "Buff_CoreSocial_Playful", "display_name": "Playful Mood", "target_type": "self", "tags": ["Mood_Playful"], "source": "vanilla:curated"},
+    {"id": 37684, "kind": "buff", "name": "Buffs_CoreSocialBuffs_Flattered", "display_name": "Flattered", "target_type": "self", "tags": ["Mood_Happy"], "source": "vanilla:curated"},
+    {"id": 37658, "kind": "buff", "name": "Buffs_CoreSocialBuffs_MadeADeepConnection", "display_name": "Deep Connection", "target_type": "self", "tags": ["Mood_Happy"], "source": "vanilla:curated"},
+    {"id": 37657, "kind": "buff", "name": "Buffs_CoreSocialBuffs_HotNHeavy", "display_name": "Hot & Heavy / Romantic", "target_type": "self", "tags": ["Mood_Flirty"], "source": "vanilla:curated"},
+    {"id": 10651, "kind": "buff", "name": "Buff_CoreSocial_Embarrassing", "display_name": "Embarrassed", "target_type": "self", "tags": ["Mood_Embarrassed"], "source": "vanilla:curated"},
+    {"id": 10647, "kind": "buff", "name": "Buff_CoreSocial_Angry", "display_name": "Annoyed / Angry", "target_type": "self", "tags": ["Mood_Angry"], "source": "vanilla:curated"},
+    {"id": 10653, "kind": "buff", "name": "Buff_CoreSocial_Bored", "display_name": "Bored", "target_type": "self", "tags": ["Mood_Bored"], "source": "vanilla:curated"},
+]
+
+
+def _expand_macros(text: str, char_name: str, user_name: str) -> str:
+    if not text:
+        return ""
+    out = re.sub(r"\{\{char\}\}", char_name, text, flags=re.IGNORECASE)
+    out = re.sub(r"\{\{user\}\}", user_name, out, flags=re.IGNORECASE)
+    return out
+
+
+def _humanize_object_name(raw_name: str, tags: list[str] | None = None) -> str:
+    name = str(raw_name or "").strip()
+    low_name = name.lower()
+    tag_list = [str(t).lower() for t in (tags or [])]
+    if any(skip in low_name for skip in _IGNORED_SCENE_OBJECTS):
+        return ""
+    if any(skip in tag_list for skip in _IGNORED_SCENE_OBJECTS):
+        return ""
+    for t in tag_list:
+        if t in _OBJECT_TAG_LABELS:
+            return _OBJECT_TAG_LABELS[t]
+    cleaned = re.sub(r"^object_", "", name, flags=re.IGNORECASE)
+    cleaned = _MESH_SUFFIX_RE.sub("", cleaned)
+    cleaned = _CAMEL_SPLIT_RE.sub(" ", cleaned).replace("_", " ")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned.title() if cleaned else ""
+
+
+def _humanize_affordance_name(raw_name: str) -> str:
+    cleaned = re.sub(r"^(generic|seating|object|si|mixer|socialmixer)_", "", str(raw_name or ""), flags=re.IGNORECASE)
+    cleaned = _CAMEL_SPLIT_RE.sub(" ", cleaned).replace("_", " ")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned.title() if cleaned else str(raw_name or "")
+
+
+def _humanize_label(raw: str, prefix: str = "") -> str:
+    text = str(raw or "").strip()
+    if prefix and text.lower().startswith(prefix.lower()):
+        text = text[len(prefix):]
+    return text.replace("_", " ").strip().title()
+
+
 class TurnResult(BaseModel):
     reply_text: str
     pages: list[str] = Field(default_factory=list)
@@ -145,6 +251,7 @@ class TurnResult(BaseModel):
     action_model_used: str = ""
     action_provider_used: str = ""
     action_error: str = ""
+    dialogue_warning: str = ""
     actions_dispatched: list[dict[str, Any]] = Field(default_factory=list)
     mutations_applied: list[dict[str, Any]] = Field(default_factory=list)
     worldbook_hits: list[str] = Field(default_factory=list)
@@ -213,6 +320,88 @@ class RoleplayHarness:
             f"Nearby Objects: {obj_tags or 'none'}\n"
             f"Script-Mod Adapters: {', '.join(adapters) if adapters else 'none'}"
         )
+
+    def _narrative_scene_brief(
+        self,
+        scene: dict[str, Any],
+        p_sim_id: int,
+        c_sim_id: int,
+        persona: PersonaProfile,
+        card: CharacterCard,
+    ) -> str:
+        lot = scene.get("lot") or {}
+        venue_raw = str(lot.get("venue") or "Residential")
+        venue = _humanize_label(venue_raw, "venue_") or "Residential"
+        location = str(lot.get("name") or "Nearby")
+        time_str = str(lot.get("time_of_day") or "Afternoon")
+        if lot.get("sim_time_hhmm"):
+            time_str = f"{time_str} ({lot['sim_time_hhmm']})"
+        weather = _humanize_label(str(lot.get("weather") or "Clear"))
+
+        sim_lines: list[str] = []
+        for s in scene.get("sims") or []:
+            sid = int(s.get("sim_id") or 0)
+            name = str(s.get("name") or "Someone")
+            if sid == p_sim_id and name.lower() != persona.name.lower():
+                role_note = f" (played as {persona.name})"
+            elif sid == c_sim_id and name.lower() != card.name.lower():
+                role_note = f" (portraying {card.name})"
+            else:
+                role_note = ""
+            age = str(s.get("age") or "").replace("YOUNGADULT", "young adult").replace("_", " ").lower()
+            mood = _humanize_label(str(s.get("mood") or "Fine"), "Mood_").lower()
+            posture_raw = _humanize_label(str(s.get("posture") or "standing"), "posture_").lower()
+            posture = {"sit": "sitting", "stand": "standing", "sleep": "sleeping", "nap": "napping"}.get(
+                posture_raw, posture_raw
+            )
+            details = [d for d in (age, f"feeling {mood}", posture) if d]
+            motives = s.get("motives") or {}
+            low_motives: list[str] = []
+            for key, adj in (
+                ("energy", "tired"),
+                ("hunger", "hungry"),
+                ("fun", "bored"),
+                ("hygiene", "grimy"),
+                ("bladder", "needs a restroom"),
+                ("social", "lonely"),
+            ):
+                val = motives.get(key)
+                if isinstance(val, (int, float)) and val <= -35:
+                    low_motives.append(adj)
+            if low_motives:
+                details.append("looks " + "/".join(low_motives[:2]))
+            friendship = float(s.get("friendship") or 0.0)
+            romance = float(s.get("romance") or 0.0)
+            has_met = bool(s.get("has_met"))
+            if sid == c_sim_id or (p_sim_id != c_sim_id and sid in (p_sim_id, c_sim_id)):
+                if not has_met and friendship == 0.0 and romance == 0.0:
+                    rel_note = "just met (strangers)"
+                else:
+                    rel_note = f"friendship {friendship:.0f}, romance {romance:.0f}"
+                details.append(rel_note)
+            sim_lines.append(f"- {name}{role_note}: " + ", ".join(details))
+
+        surroundings: list[str] = []
+        seen_surr: set[str] = set()
+        for obj in scene.get("nearby_objects") or []:
+            hname = _humanize_object_name(str(obj.get("name") or ""), obj.get("tags") or [])
+            if not hname:
+                continue
+            key = hname.lower()
+            if key not in seen_surr:
+                seen_surr.add(key)
+                surroundings.append(hname)
+            if len(surroundings) >= 10:
+                break
+
+        lines = [
+            f"Location: {location} ({venue}), {time_str}, {weather}",
+            "People Present:",
+            *(sim_lines if sim_lines else ["- Just you and the other person"]),
+        ]
+        if surroundings:
+            lines.append("Nearby Surroundings: " + ", ".join(surroundings))
+        return "\n".join(lines)
 
     def _pre_resolve_catalog(self, decision: RouterDecision) -> str:
         lines: list[str] = []
@@ -368,18 +557,33 @@ class RoleplayHarness:
         messages: list[dict[str, Any]],
         tier_cfg: TierModelConfig,
         provider_cfg: ProviderConfig,
-    ) -> tuple[str, str, str, dict[str, int]]:
+    ) -> tuple[str, str, str, dict[str, int], str]:
         resp = await self.llm.chat(
             provider=provider_cfg,
             tier=tier_cfg,
             messages=messages,
         )
-        text = resp.content.strip() or "*smiles softly and pauses*"
+        raw_text = resp.content.strip()
+        model_used = resp.model or tier_cfg.model
+        usage = dict(resp.usage or {})
+        if raw_text:
+            text = raw_text
+            dialogue_warning = ""
+        else:
+            text = "*smiles softly and pauses*"
+            dialogue_warning = (
+                f"Empty dialogue from {model_used} "
+                f"(finish_reason={resp.finish_reason or 'unknown'}, "
+                f"reasoning_chars={len(resp.reasoning)}, "
+                f"completion_tokens={usage.get('completion_tokens', 0)}). "
+                "Try increasing max_tokens or picking a non-thinking model."
+            )
         return (
             text,
-            resp.model or tier_cfg.model,
+            model_used,
             tier_cfg.provider,
-            dict(resp.usage or {}),
+            usage,
+            dialogue_warning,
         )
 
     async def _run_action_recognizer(
@@ -456,46 +660,135 @@ class RoleplayHarness:
         player_text: str,
         scene: dict[str, Any],
         decision: RouterDecision,
+        actor_age: str = "YOUNGADULT",
+        has_partner: bool = True,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         interactions: list[dict[str, Any]] = []
-        seen_inter: set[int] = set()
+        seen_inter: set[tuple[int, int | None]] = set()
+        seen_inter_ids: set[int] = set()
 
-        def _add_interactions(query: str, limit: int) -> None:
+        q_words = {
+            w.lower()
+            for w in re.split(r"[^A-Za-z0-9]+", player_text + " " + " ".join(c.intent + " " + (c.requires_object or "") for c in decision.action_cues))
+            if len(w) >= 3
+        }
+
+        # 1. Live scene object affordances FIRST (up to 10 slots)
+        def _obj_sort_key(obj: dict[str, Any]) -> tuple[int, float]:
+            blob = " ".join([str(obj.get("name") or "")] + [str(t) for t in (obj.get("tags") or [])]).lower()
+            matched = 0 if any(tok in blob for tok in q_words) else 1
+            return (matched, float(obj.get("distance") or 99.0))
+
+        nearby_sorted = sorted(list(scene.get("nearby_objects") or []), key=_obj_sort_key)
+        live_added = 0
+        for obj in nearby_sorted:
+            if live_added >= 10:
+                break
+            obj_id = obj.get("object_id")
+            if obj_id is None:
+                continue
+            human_obj = _humanize_object_name(str(obj.get("name") or ""), obj.get("tags") or [])
+            if not human_obj:
+                continue
+            for aff in obj.get("affordances") or []:
+                aid = int(aff.get("id") or 0)
+                aname = str(aff.get("name") or "")
+                if not aid or not aname:
+                    continue
+                low_a = aname.lower()
+                if any(tok in low_a and tok not in player_text.lower() for tok in _LIVE_AFF_SKIP_TOKENS):
+                    continue
+                key = (aid, int(obj_id))
+                if key in seen_inter or aid in seen_inter_ids:
+                    continue
+                seen_inter.add(key)
+                seen_inter_ids.add(aid)
+                human_aff = _humanize_affordance_name(aname)
+                interactions.append({
+                    "id": aid,
+                    "kind": "interaction",
+                    "name": aname,
+                    "display_name": f"{human_aff} on {human_obj}",
+                    "target_type": "object",
+                    "tags": list(obj.get("tags") or []),
+                    "_target_object_id": int(obj_id),
+                    "_target_object_name": human_obj,
+                    "source": "live_scene",
+                })
+                live_added += 1
+                if live_added >= 10 or len(interactions) >= 25:
+                    break
+
+        def _append_hit(hit: dict[str, Any]) -> None:
+            if len(interactions) >= 25:
+                return
+            hid = int(hit["id"])
+            if hid in seen_inter_ids:
+                return
+            if not has_partner and str(hit.get("target_type") or "") == "sim":
+                return
+            seen_inter_ids.add(hid)
+            seen_inter.add((hid, hit.get("_target_object_id")))
+            interactions.append(hit)
+
+        def _add_interactions(query: str, limit: int, *, filter_playable: bool = True) -> None:
             if not query.strip() or len(interactions) >= 25:
                 return
             hits = catalog.search_catalog(query, kind="interaction", limit=limit).get("results") or []
             for hit in hits:
-                hid = int(hit["id"])
-                if hid not in seen_inter:
-                    seen_inter.add(hid)
-                    interactions.append(hit)
-                    if len(interactions) >= 25:
-                        break
+                if filter_playable and not catalog.is_playable_interaction_hit(
+                    hit, actor_age=actor_age, query_text=player_text
+                ):
+                    continue
+                _append_hit(hit)
+                if len(interactions) >= 25:
+                    break
 
+        # 2. Cue & player text catalog search
         for cue in decision.action_cues:
             _add_interactions(cue.requires_object or cue.intent, 6)
         _add_interactions(player_text, 8)
-        for obj in (scene.get("nearby_objects") or [])[:4]:
+        for obj in nearby_sorted[:4]:
             _add_interactions(str(obj.get("name") or ""), 2)
-        _add_interactions("smile chat hug flirt wave nod sit drink", 10)
+
+        # 3. Social baseline & buffs (real Sims 4 IDs on full catalog; seed fallback for offline tests)
+        is_full_catalog = catalog.catalog_status().get("items", 0) > 100
+        if has_partner:
+            if is_full_catalog:
+                for base_hit in _REAL_SOCIAL_BASELINE:
+                    _append_hit(dict(base_hit))
+            else:
+                _add_interactions("smile chat hug flirt wave nod sit drink", 10, filter_playable=False)
 
         buffs: list[dict[str, Any]] = []
         seen_buffs: set[int] = set()
 
-        def _add_buffs(query: str, limit: int) -> None:
+        def _append_buff(hit: dict[str, Any]) -> None:
+            if len(buffs) >= 12:
+                return
+            hid = int(hit["id"])
+            if hid not in seen_buffs:
+                seen_buffs.add(hid)
+                buffs.append(hit)
+
+        def _add_buffs(query: str, limit: int, *, filter_playable: bool = True) -> None:
             if not query.strip() or len(buffs) >= 12:
                 return
             hits = catalog.search_catalog(query, kind="buff", limit=limit).get("results") or []
             for hit in hits:
-                hid = int(hit["id"])
-                if hid not in seen_buffs:
-                    seen_buffs.add(hid)
-                    buffs.append(hit)
-                    if len(buffs) >= 12:
-                        break
+                if filter_playable and not catalog.is_playable_buff_hit(hit, query_text=player_text):
+                    continue
+                _append_buff(hit)
+                if len(buffs) >= 12:
+                    break
 
-        _add_buffs(player_text, 4)
-        _add_buffs("happy flirty confident sad embarrassed", 10)
+        if is_full_catalog:
+            for base_buff in _REAL_BUFF_BASELINE:
+                _append_buff(dict(base_buff))
+            _add_buffs(player_text, 4, filter_playable=True)
+        else:
+            _add_buffs(player_text, 4, filter_playable=False)
+            _add_buffs("happy flirty confident sad embarrassed", 10, filter_playable=False)
         return interactions, buffs
 
     @staticmethod
@@ -505,39 +798,46 @@ class RoleplayHarness:
         actor_sim_id: int,
         other_sim_id: int,
         scene: dict[str, Any],
+        intent: str = "",
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "sim_id": actor_sim_id,
             "affordance_id": int(hit["id"]),
-            "fallback_gesture": "mixer_social_Smile",
-            "fallback_affordance_id": 25824,
         }
+        resolved_intent = intent.strip() or str(hit.get("display_name") or hit.get("name") or "").strip()
+        if resolved_intent:
+            payload["intent"] = resolved_intent
         target_type = str(hit.get("target_type") or "")
         if target_type == "object":
-            hit_words = {
-                w.lower()
-                for w in (
-                    str(hit.get("display_name") or "").split()
-                    + str(hit.get("name") or "").replace("_", " ").split()
-                    + [str(t) for t in (hit.get("tags") or [])]
-                )
-                if len(w) >= 3
-            }
-            matched_obj_id = None
-            for obj in scene.get("nearby_objects") or []:
-                obj_blob = " ".join(
-                    [str(obj.get("name") or "")] + [str(t) for t in (obj.get("tags") or [])]
-                ).lower()
-                if any(tok in obj_blob for tok in hit_words):
-                    matched_obj_id = obj.get("object_id")
-                    break
-            if matched_obj_id is not None:
-                payload["target_object_id"] = int(matched_obj_id)
+            if hit.get("_target_object_id") is not None:
+                payload["target_object_id"] = int(hit["_target_object_id"])
             else:
-                tags = [str(t).lower() for t in (hit.get("tags") or []) if str(t).strip()]
-                payload["target_object_tag"] = tags[0] if tags else str(hit.get("display_name") or "").lower()
-        elif target_type == "sim":
+                hit_words = {
+                    w.lower()
+                    for w in (
+                        str(hit.get("display_name") or "").split()
+                        + str(hit.get("name") or "").replace("_", " ").split()
+                        + [str(t) for t in (hit.get("tags") or [])]
+                    )
+                    if len(w) >= 3
+                }
+                matched_obj_id = None
+                for obj in scene.get("nearby_objects") or []:
+                    obj_blob = " ".join(
+                        [str(obj.get("name") or "")] + [str(t) for t in (obj.get("tags") or [])]
+                    ).lower()
+                    if any(tok in obj_blob for tok in hit_words):
+                        matched_obj_id = obj.get("object_id")
+                        break
+                if matched_obj_id is not None:
+                    payload["target_object_id"] = int(matched_obj_id)
+                else:
+                    tags = [str(t).lower() for t in (hit.get("tags") or []) if str(t).strip()]
+                    payload["target_object_tag"] = tags[0] if tags else str(hit.get("display_name") or "").lower()
+        elif target_type == "sim" and other_sim_id != actor_sim_id:
             payload["target_sim_id"] = other_sim_id
+            payload["fallback_gesture"] = "sim_Chat"
+            payload["fallback_affordance_id"] = 13998
         return payload
 
     async def _run_jev_action_selector(
@@ -568,11 +868,20 @@ class RoleplayHarness:
         actions_dispatched: list[dict[str, Any]] = []
         mutations_applied: list[dict[str, Any]] = []
         try:
+            has_partner = p_sim_id != c_sim_id
+            actor_age = "YOUNGADULT"
+            for s in scene.get("sims") or []:
+                if int(s.get("sim_id") or 0) == p_sim_id and s.get("age"):
+                    actor_age = str(s["age"]).upper()
+                    break
+
             interactions, buffs = await asyncio.to_thread(
                 self._gather_jev_action_candidates,
                 player_text=player_text,
                 scene=scene,
                 decision=decision,
+                actor_age=actor_age,
+                has_partner=has_partner,
             )
             inter_by_key = {f"id_{int(h['id'])}": h for h in interactions}
             buff_by_key = {f"id_{int(b['id'])}": int(b["id"]) for b in buffs}
@@ -618,14 +927,6 @@ class RoleplayHarness:
                         **inter_options,
                     },
                 },
-                "character_action": {
-                    "type": "choice",
-                    "instructions": f"Pick the physical Sims 4 interaction for {card.name}, or none.",
-                    "criteria": {
-                        "none": "No physical action for the character Sim",
-                        **inter_options,
-                    },
-                },
                 "character_buff": {
                     "type": "choice",
                     "instructions": f"Pick a mood buff for {card.name} matching this turn, or none.",
@@ -634,7 +935,17 @@ class RoleplayHarness:
                         **buff_options,
                     },
                 },
-                "friendship_delta": {
+            }
+            if has_partner:
+                questions["character_action"] = {
+                    "type": "choice",
+                    "instructions": f"Pick the physical Sims 4 interaction for {card.name}, or none.",
+                    "criteria": {
+                        "none": "No physical action for the character Sim",
+                        **inter_options,
+                    },
+                }
+                questions["friendship_delta"] = {
                     "type": "choice",
                     "instructions": "Select how friendship changes on this turn.",
                     "criteria": {
@@ -643,8 +954,8 @@ class RoleplayHarness:
                         "up_small": "Warm or friendly (+3)",
                         "up_large": "Deeply bonding (+7)",
                     },
-                },
-                "romance_delta": {
+                }
+                questions["romance_delta"] = {
                     "type": "choice",
                     "instructions": "Select how romance changes on this turn.",
                     "criteria": {
@@ -653,8 +964,7 @@ class RoleplayHarness:
                         "up_small": "Flirty or affectionate (+4)",
                         "up_large": "Passionate or romantic milestone (+9)",
                     },
-                },
-            }
+                }
 
             resp = await self.systemone.decide(
                 provider=provider_cfg,
@@ -664,27 +974,46 @@ class RoleplayHarness:
             )
             answers = resp.answers
 
+            p_cue_intent = next(
+                (c.intent for c in decision.action_cues if c.actor in ("persona", "both") and c.intent.strip()),
+                "",
+            )
+            c_cue_intent = next(
+                (c.intent for c in decision.action_cues if c.actor in ("character", "both") and c.intent.strip()),
+                "",
+            )
+
             chosen_actions: list[dict[str, Any]] = []
             p_choice = answers.get("persona_action").choice if "persona_action" in answers else None
             if p_choice and p_choice in inter_by_key:
-                chosen_actions.append(
-                    self._build_sim_action_payload(
-                        inter_by_key[p_choice],
-                        actor_sim_id=p_sim_id,
-                        other_sim_id=c_sim_id,
-                        scene=scene,
+                p_hit = inter_by_key[p_choice]
+                if has_partner or str(p_hit.get("target_type") or "") != "sim":
+                    chosen_actions.append(
+                        self._build_sim_action_payload(
+                            p_hit,
+                            actor_sim_id=p_sim_id,
+                            other_sim_id=c_sim_id,
+                            scene=scene,
+                            intent=p_cue_intent or player_text,
+                        )
                     )
-                )
-            c_choice = answers.get("character_action").choice if "character_action" in answers else None
+            c_choice = answers.get("character_action").choice if (has_partner and "character_action" in answers) else None
             if c_choice and c_choice in inter_by_key:
+                c_hit = inter_by_key[c_choice]
                 chosen_actions.append(
                     self._build_sim_action_payload(
-                        inter_by_key[c_choice],
+                        c_hit,
                         actor_sim_id=c_sim_id,
                         other_sim_id=p_sim_id,
                         scene=scene,
+                        intent=c_cue_intent or player_text,
                     )
                 )
+
+            chosen_actions = [
+                a for a in chosen_actions
+                if not (a.get("target_sim_id") is not None and int(a["target_sim_id"]) == int(a["sim_id"]))
+            ]
 
             if chosen_actions:
                 act_out = await self._run_tool("execute_sim_actions", {"actions": chosen_actions})
@@ -692,15 +1021,15 @@ class RoleplayHarness:
 
             f_map = {"down": -4, "none": 0, "up_small": 3, "up_large": 7}
             r_map = {"down": -4, "none": 0, "up_small": 4, "up_large": 9}
-            f_choice = (answers.get("friendship_delta").choice if "friendship_delta" in answers else None) or "none"
-            r_choice = (answers.get("romance_delta").choice if "romance_delta" in answers else None) or "none"
+            f_choice = (answers.get("friendship_delta").choice if (has_partner and "friendship_delta" in answers) else None) or "none"
+            r_choice = (answers.get("romance_delta").choice if (has_partner and "romance_delta" in answers) else None) or "none"
             f_val = f_map.get(f_choice, 0)
             r_val = r_map.get(r_choice, 0)
 
             rel_deltas: dict[str, int] = {}
-            if f_val:
+            if has_partner and f_val:
                 rel_deltas["friendship"] = f_val
-            if r_val:
+            if has_partner and r_val:
                 rel_deltas["romance"] = r_val
 
             b_choice = answers.get("character_buff").choice if "character_buff" in answers else None
@@ -753,7 +1082,7 @@ class RoleplayHarness:
 
         scene = await self.bridge.call_async(
             "get_scene_context",
-            {"actor_sim_id": p_sim_id, "target_sim_id": c_sim_id, "radius": 16.0},
+            {"actor_sim_id": p_sim_id, "target_sim_id": c_sim_id, "radius": 32.0},
             timeout=6.0,
         )
         if scene.get("ok") is False or (not scene.get("ok") and "sims" not in scene):
@@ -798,27 +1127,47 @@ class RoleplayHarness:
         # Pre-resolve candidate tuning IDs
         pre_resolved = await asyncio.to_thread(self._pre_resolve_catalog, decision)
         preset = load_director_preset(self.config.director_preset, self.home)
-        director_block = format_director_block(preset, self.config.ui.reply_ui_mode)
+        director_block = format_director_block(
+            preset,
+            self.config.ui.reply_ui_mode,
+            char_name=card.name,
+            user_name=persona.name,
+        )
+
+        p_desc = _expand_macros(persona.description, card.name, persona.name)
+        c_desc = _expand_macros(card.description, card.name, persona.name)
+        c_pers = _expand_macros(card.personality, card.name, persona.name)
+        c_scen = _expand_macros(card.scenario, card.name, persona.name)
+        c_sys = _expand_macros(card.system_prompt, card.name, persona.name)
+        c_examples = _expand_macros(card.mes_example, card.name, persona.name)
+        c_first = _expand_macros(card.first_mes, card.name, persona.name)
+        c_post = _expand_macros(card.post_history_instructions, card.name, persona.name)
 
         system_parts = [
             director_block,
-            f"[Player Persona: {persona.name}]\n{persona.description}\nTraits: {', '.join(persona.traits)}",
-            f"[Character Card: {card.name}]\nDescription: {card.description}\nPersonality: {card.personality}\nScenario: {card.scenario}",
+            f"[Player Persona: {persona.name}]\n{p_desc}\nTraits: {', '.join(persona.traits)}",
+            f"[Character Card: {card.name}]\nDescription: {c_desc}\nPersonality: {c_pers}\nScenario: {c_scen}",
         ]
-        if card.system_prompt:
-            system_parts.append(card.system_prompt)
+        if c_sys:
+            system_parts.append(c_sys)
+        if c_examples.strip():
+            system_parts.append(f"[Dialogue Voice Examples]\n{c_examples.strip()}")
+        if not history and c_first.strip():
+            system_parts.append(f"[Opening Beat]\n{c_first.strip()}")
         if wb_entries:
             wb_text = "\n".join(f"- {e.comment or 'Lore'}: {e.content}" for e in wb_entries)
             system_parts.append(f"[Active Worldbook Lore]\n{wb_text}")
         if mem.rolling_summary:
             system_parts.append(f"[Memory Summary]\n{mem.rolling_summary}")
-        system_parts.append(f"[Live Sims 4 Scene]\n{self._compact_scene_brief(scene, p_sim_id, c_sim_id)}")
+        system_parts.append(
+            f"[Current Scene]\n{self._narrative_scene_brief(scene, p_sim_id, c_sim_id, persona, card)}"
+        )
 
         dialogue_messages: list[dict[str, Any]] = [{"role": "system", "content": "\n\n".join(system_parts)}]
         for t in history:
             dialogue_messages.append({"role": "user" if t.role == "user" else "assistant", "content": t.content})
-        if card.post_history_instructions:
-            dialogue_messages.append({"role": "system", "content": card.post_history_instructions})
+        if c_post:
+            dialogue_messages.append({"role": "system", "content": c_post})
         dialogue_messages.append({"role": "user", "content": player_text})
 
         action_messages = self._build_action_messages(
@@ -860,7 +1209,7 @@ class RoleplayHarness:
                 provider_cfg=action_provider,
             )
 
-        (final_text, model_used, provider_used, dlg_usage), (
+        (final_text, model_used, provider_used, dlg_usage, dialogue_warning), (
             actions_dispatched,
             mutations_applied,
             action_model_used,
@@ -899,25 +1248,26 @@ class RoleplayHarness:
                 },
             )
 
-        # Persist turn + Marinara memory
-        user_turn = TurnRecord(role="user", speaker=persona.name, content=player_text)
-        char_turn = TurnRecord(
-            role="assistant",
-            speaker=card.name,
-            content=final_text,
-            actions=actions_dispatched,
-            mutations=mutations_applied,
-            router_tier=decision.recommended_tier,
-        )
-        store.append_turn(user_turn)
-        store.append_turn(char_turn)
-
-        mem.beat_count += 1
-        mem.turns_since_summary += 1
+        # Persist turn + Marinara memory (avoid poisoning history with fallback replies)
         mem.total_prompt_tokens += total_prompt
         mem.total_completion_tokens += total_completion
-        mem.last_actions = [str(a.get("affordance") or a.get("affordance_id") or "") for a in actions_dispatched[-4:]]
-        await self._maybe_summarize(store, mem, history + [user_turn, char_turn])
+        if not dialogue_warning:
+            user_turn = TurnRecord(role="user", speaker=persona.name, content=player_text)
+            char_turn = TurnRecord(
+                role="assistant",
+                speaker=card.name,
+                content=final_text,
+                actions=actions_dispatched,
+                mutations=mutations_applied,
+                router_tier=decision.recommended_tier,
+            )
+            store.append_turn(user_turn)
+            store.append_turn(char_turn)
+
+            mem.beat_count += 1
+            mem.turns_since_summary += 1
+            mem.last_actions = [str(a.get("affordance") or a.get("affordance_id") or "") for a in actions_dispatched[-4:]]
+            await self._maybe_summarize(store, mem, history + [user_turn, char_turn])
         store.save_memory(mem)
 
         return TurnResult(
@@ -932,6 +1282,7 @@ class RoleplayHarness:
             action_model_used=action_model_used,
             action_provider_used=action_provider_used,
             action_error=action_error,
+            dialogue_warning=dialogue_warning,
             actions_dispatched=actions_dispatched,
             mutations_applied=mutations_applied,
             worldbook_hits=[e.comment or str(e.uid) for e in wb_entries],

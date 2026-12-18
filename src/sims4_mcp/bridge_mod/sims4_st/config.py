@@ -14,6 +14,7 @@ DEFAULT_CONFIG = {
     "reply_ui_mode": "notification",
     "reply_delay_ms": 1500,
     "scene_lock_seconds": 90,
+    "freeze_needs_while_locked": True,
     "allow_temp_props": True,
     "log_file": "sims4_st_bridge.log",
 }
@@ -35,6 +36,7 @@ class BridgeConfig(object):
         self.reply_ui_mode = mode if mode in ("hud", "notification", "modal") else "notification"
         self.reply_delay_ms = int(merged.get("reply_delay_ms") or 1500)
         self.scene_lock_seconds = int(merged.get("scene_lock_seconds") or 90)
+        self.freeze_needs_while_locked = bool(merged.get("freeze_needs_while_locked", True))
         self.allow_temp_props = bool(merged.get("allow_temp_props", True))
         self.log_file = str(merged.get("log_file") or "sims4_st_bridge.log")
 

@@ -56,6 +56,7 @@ def build_all(
         "reply_ui_mode": reply_ui_mode,
         "reply_delay_ms": 1500,
         "scene_lock_seconds": 90,
+        "freeze_needs_while_locked": True,
         "allow_temp_props": True,
     }
     cfg_path.write_text(json.dumps(cfg_data, indent=2) + "\n", encoding="utf-8")

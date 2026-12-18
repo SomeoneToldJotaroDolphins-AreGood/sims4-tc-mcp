@@ -5,9 +5,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import time
 import traceback
+from dataclasses import asdict
 from pathlib import Path
+from typing import Any
 
 from ..live_bridge.session_client import (
     BridgeRPCClient,
@@ -16,11 +19,16 @@ from ..live_bridge.session_client import (
 )
 from ..tuning import catalog
 from .cards import build_cas_blueprint, find_character_card, list_characters, list_personas
-from .config import RoleplayConfig, init_workspace, load_config, load_env_file, resolve_home
+from .config import RoleplayConfig, init_workspace, load_config, load_env_file, resolve_home, save_config
 from .harness import RoleplayHarness
 from .llm_client import DryRunLLMClient, LLMClient, OpenAICompatClient
 from .memory import SessionStore
+from .model_selector import apply_model_to_tier, fetch_provider_models
 from .worldbook import list_worldbooks
+
+_ALL_TIERS: tuple[str, ...] = ("router", "action_recognizer", "cheap", "standard", "premium", "summarizer")
+_DIALOGUE_TIERS: tuple[str, ...] = ("cheap", "standard", "premium")
+_MODEL_CACHE_TTL_S = 300.0
 
 
 def append_daemon_log(home: Path | str | None, message: str) -> None:
@@ -83,6 +91,7 @@ class RoleplayDaemon:
             home=self.home,
             llm=self.llm,
         )
+        self._model_catalog_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 
     def _log(self, message: str) -> None:
         append_daemon_log(self.home, message)
@@ -102,6 +111,26 @@ class RoleplayDaemon:
         await self.hub.stop()
 
     def _status_payload(self) -> dict:
+        profile = self.config.current_profile()
+        providers_info = {
+            name: {
+                "protocol": prov.protocol,
+                "base_url": prov.base_url,
+                "has_key": bool((not prov.api_key_env) or os.environ.get(prov.api_key_env, "").strip()),
+            }
+            for name, prov in self.config.providers.items()
+        }
+        active_tiers = {
+            tier_name: {
+                "provider": tc.provider,
+                "model": tc.model,
+                "temperature": tc.temperature,
+                "max_tokens": tc.max_tokens,
+                "reasoning_effort": tc.reasoning_effort,
+            }
+            for tier_name in _ALL_TIERS
+            for tc in (getattr(profile, tier_name),)
+        }
         return {
             "ok": True,
             "connected": self.hub.is_connected,
@@ -112,8 +141,37 @@ class RoleplayDaemon:
             "characters": [c.card_id for c in list_characters(self.home)],
             "personas": [p.persona_id for p in list_personas(self.home)],
             "profiles": list(self.config.profiles.keys()),
+            "providers": providers_info,
+            "active_tiers": active_tiers,
             "adapters": self.hub.adapters,
         }
+
+    def _fallback_models_for_provider(self, provider_name: str) -> list[dict[str, Any]]:
+        seen: set[str] = set()
+        fallback: list[dict[str, Any]] = []
+        for prof in self.config.profiles.values():
+            for tier_name in _ALL_TIERS:
+                tc = getattr(prof, tier_name)
+                if tc.provider == provider_name and tc.model and tc.model not in seen:
+                    seen.add(tc.model)
+                    fallback.append(
+                        {
+                            "id": tc.model,
+                            "name": tc.model,
+                            "owned_by": provider_name,
+                            "context_length": None,
+                            "prompt_price": None,
+                            "completion_price": None,
+                            "currency": "USD",
+                            "unit": "1M",
+                            "tool_calling": tier_name == "action_recognizer",
+                            "reasoning": False,
+                            "vision": False,
+                            "available": True,
+                            "provider": provider_name,
+                        }
+                    )
+        return fallback
 
     async def handle_control(self, method: str, params: dict) -> dict | None:
         """Handle local HUD/CLI control-plane requests (`daemon.*`)."""
@@ -127,7 +185,7 @@ class RoleplayDaemon:
             if self.hub.is_connected:
                 scene = await self.hub.rpc(
                     "get_scene_context",
-                    {"radius": float(params.get("radius") or 16.0)},
+                    {"radius": float(params.get("radius") or 32.0)},
                     timeout=4.0,
                 )
             else:
@@ -153,9 +211,27 @@ class RoleplayDaemon:
                     suppress_game_reply=(self.config.ui.reply_ui_mode == "hud"),
                 )
                 elapsed_ms = (time.monotonic() - t0) * 1000.0
+                acts = result.actions_dispatched
+                if acts:
+                    fail_reasons = [
+                        str(a.get("reason") or "failed")
+                        for a in acts
+                        if a.get("status") == "failed"
+                    ]
+                    ok_count = len(acts) - len(fail_reasons)
+                    if fail_reasons:
+                        acts_summary = f"{len(acts)}(ok:{ok_count},fail:{len(fail_reasons)}:{fail_reasons[0]})"
+                    else:
+                        acts_summary = f"{len(acts)}(ok:{ok_count})"
+                else:
+                    acts_summary = "0"
                 self._log(
                     f"daemon.chat ok elapsed_ms={elapsed_ms:.0f} "
                     f"model={result.model_used} action_model={result.action_model_used} "
+                    f"reply_len={len(result.reply_text)} "
+                    f"tokens={result.usage.get('prompt_tokens', 0)}/{result.usage.get('completion_tokens', 0)} "
+                    f"actions={acts_summary} "
+                    f"dialogue_warning={result.dialogue_warning or 'none'} "
                     f"action_error={result.action_error or 'none'}"
                 )
                 return {"ok": True, **result.model_dump()}
@@ -185,9 +261,130 @@ class RoleplayDaemon:
             prof = str(params.get("profile") or "")
             if prof not in self.config.profiles:
                 return {"ok": False, "error": f"unknown profile {prof!r}"}
+            persist = bool(params.get("persist", False))
             self.config.active_profile = prof
             self.harness.llm = DryRunLLMClient() if prof == "dry_run" else OpenAICompatClient()
-            return {"ok": True, "profile": prof}
+            if persist:
+                save_config(self.config, self.home)
+            self._log(f"daemon.switch_profile profile={prof} persist={persist}")
+            return {**self._status_payload(), "profile": prof, "persisted": persist}
+
+        if method == "daemon.list_models":
+            provider_name = str(params.get("provider") or self.config.current_profile().standard.provider)
+            prov_cfg = self.config.providers.get(provider_name)
+            if prov_cfg is None:
+                return {"ok": False, "error": f"unknown provider {provider_name!r}", "models": [], "cached": False}
+            refresh = bool(params.get("refresh", False))
+            fallback_models = self._fallback_models_for_provider(provider_name)
+            cached = self._model_catalog_cache.get(provider_name)
+            if cached is not None and not refresh and (time.monotonic() - cached[0]) < _MODEL_CACHE_TTL_S:
+                return {
+                    "ok": True,
+                    "provider": provider_name,
+                    "models": cached[1],
+                    "cached": True,
+                }
+            api_key = os.environ.get(prov_cfg.api_key_env, "").strip() if prov_cfg.api_key_env else ""
+            try:
+                options = await asyncio.to_thread(
+                    fetch_provider_models,
+                    provider_name,
+                    prov_cfg,
+                    api_key=api_key,
+                )
+                model_dicts = [asdict(opt) for opt in options]
+                self._model_catalog_cache[provider_name] = (time.monotonic(), model_dicts)
+                return {
+                    "ok": True,
+                    "provider": provider_name,
+                    "models": model_dicts,
+                    "cached": False,
+                }
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    "ok": False,
+                    "provider": provider_name,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "models": fallback_models,
+                    "cached": False,
+                }
+
+        if method == "daemon.set_model":
+            model_id = str(params.get("model") or "").strip()
+            if not model_id:
+                return {"ok": False, "error": "empty_model"}
+            target_profile = str(params.get("profile") or self.config.active_profile)
+            if target_profile not in self.config.profiles:
+                return {"ok": False, "error": f"unknown profile {target_profile!r}"}
+            raw_tiers = params.get("tiers", "dialogue")
+            if isinstance(raw_tiers, str):
+                if raw_tiers == "dialogue":
+                    target_tiers = list(_DIALOGUE_TIERS)
+                elif raw_tiers == "all":
+                    target_tiers = list(_ALL_TIERS)
+                elif raw_tiers in _ALL_TIERS:
+                    target_tiers = [raw_tiers]
+                else:
+                    return {"ok": False, "error": f"unknown tier scope {raw_tiers!r}"}
+            elif isinstance(raw_tiers, list):
+                invalid = [t for t in raw_tiers if t not in _ALL_TIERS]
+                if invalid or not raw_tiers:
+                    return {"ok": False, "error": f"invalid tiers {raw_tiers!r}"}
+                target_tiers = [str(t) for t in raw_tiers]
+            else:
+                return {"ok": False, "error": f"invalid tiers {raw_tiers!r}"}
+
+            profile_obj = self.config.profiles[target_profile]
+            raw_provider = params.get("provider")
+            if raw_provider is not None and str(raw_provider).strip():
+                chosen_provider = str(raw_provider).strip()
+                if chosen_provider not in self.config.providers:
+                    return {"ok": False, "error": f"unknown provider {chosen_provider!r}"}
+            else:
+                first_tier_cfg = getattr(profile_obj, target_tiers[0])
+                chosen_provider = first_tier_cfg.provider or profile_obj.standard.provider
+
+            prov_cfg = self.config.providers.get(chosen_provider)
+            protocol = prov_cfg.protocol if prov_cfg is not None else "openai"
+            reasoning = bool(params.get("reasoning", False))
+            persist = bool(params.get("persist", False))
+
+            for tier_name in target_tiers:
+                apply_model_to_tier(
+                    getattr(profile_obj, tier_name),
+                    provider=chosen_provider,
+                    model=model_id,
+                    tier_key=tier_name,
+                    reasoning=reasoning,
+                    protocol=protocol,
+                )
+
+            if target_profile == self.config.active_profile:
+                any_real_updated = any(
+                    getattr(profile_obj, t).provider != "dry_run" for t in target_tiers
+                )
+                all_dialogue_dry = all(
+                    getattr(profile_obj, t).provider == "dry_run" for t in _DIALOGUE_TIERS
+                )
+                if any_real_updated and isinstance(self.harness.llm, DryRunLLMClient):
+                    self.harness.llm = OpenAICompatClient()
+                elif all_dialogue_dry:
+                    self.harness.llm = DryRunLLMClient()
+
+            if persist:
+                save_config(self.config, self.home)
+            self._log(
+                f"daemon.set_model profile={target_profile} tiers={','.join(target_tiers)} "
+                f"provider={chosen_provider} model={model_id} persist={persist}"
+            )
+            return {
+                **self._status_payload(),
+                "profile": target_profile,
+                "updated_tiers": target_tiers,
+                "provider": chosen_provider,
+                "model": model_id,
+                "persisted": persist,
+            }
 
         if method == "daemon.history":
             cid = str(params.get("card_id") or self.config.active_character)
@@ -205,11 +402,13 @@ class RoleplayDaemon:
             cid = str(params.get("card_id") or self.config.active_character)
             pid = str(params.get("persona_id") or self.config.active_persona)
             SessionStore(f"{pid}__{cid}", self.home).clear()
-            if params.get("sim_id") and self.hub.is_connected:
-                await self.hub.rpc(
-                    "mutate_game_state",
-                    {"sim_id": int(params["sim_id"]), "hold_autonomy": False},
-                )
+            if self.hub.is_connected:
+                if params.get("sim_id"):
+                    await self.hub.rpc(
+                        "mutate_game_state",
+                        {"sim_id": int(params["sim_id"]), "hold_autonomy": False},
+                    )
+                await self.hub.rpc("release_autonomy", {})
             return {"ok": True}
 
         return {"ok": False, "error": f"unknown control method {method!r}"}

@@ -5,11 +5,13 @@ import stat
 from rich.console import Console
 
 from sims4_mcp import setup
-from sims4_mcp.roleplay.config import default_config, load_config, save_config
+from sims4_mcp.roleplay.config import ProviderConfig, TierModelConfig, default_config, load_config, save_config
 from sims4_mcp.roleplay.model_selector import (
     ModelOption,
+    apply_model_to_tier,
     fetch_nanogpt_decision_models,
     fetch_nanogpt_models,
+    fetch_provider_models,
     filter_models,
     run_nanogpt_model_selector_tui,
 )
@@ -296,3 +298,153 @@ def test_run_model_selector_nanogpt_decisions_shortcut(tmp_path, monkeypatch):
     assert reloaded.profiles["nanogpt_balanced"].router.model == "typesafe/jev-latest"
     assert reloaded.profiles["nanogpt_balanced"].action_recognizer.provider == "nanogpt_decisions"
     assert reloaded.profiles["nanogpt_balanced"].action_recognizer.model == "typesafe/jev-latest"
+
+
+def test_run_model_selector_reasoning_model_raises_token_and_timeout_floors(tmp_path, monkeypatch):
+    rp_home = tmp_path / "st_reasoning_selector"
+    monkeypatch.setenv("NANOGPT_API_KEY", "ng-existing")
+
+    catalog = [
+        ModelOption(
+            id="vendor/deep-thinker",
+            name="Deep Thinker",
+            context_length=128000,
+            prompt_price=0.20,
+            completion_price=0.80,
+            tool_calling=False,
+            reasoning=True,
+        ),
+    ]
+
+    # Action "3" (cheap) -> pick "1" -> "s" (save) -> "yes" (make active)
+    answers = iter(["3", "1", "s", "yes"])
+    monkeypatch.setattr("rich.prompt.Prompt.ask", lambda *a, **kw: next(answers))
+
+    rc = run_nanogpt_model_selector_tui(
+        Console(record=True),
+        home=rp_home,
+        fetcher=lambda **_kw: catalog,
+        decision_fetcher=lambda **_kw: [],
+    )
+    assert rc == 0
+
+    reloaded = load_config(rp_home)
+    cheap_cfg = reloaded.profiles["nanogpt_balanced"].cheap
+    assert cheap_cfg.model == "vendor/deep-thinker"
+    assert cheap_cfg.max_tokens >= 2048
+    assert cheap_cfg.timeout_s >= 60.0
+
+
+def test_fetch_provider_models_openrouter_ollama_dry_run_and_decisions():
+    # dry_run
+    dry_opts = fetch_provider_models("dry_run", ProviderConfig(base_url="http://127.0.0.1"))
+    assert len(dry_opts) == 1
+    assert dry_opts[0].id == "dry-run-local"
+    assert dry_opts[0].provider == "dry_run"
+
+    # openrouter: per-token pricing (< 0.01) scaled to per-1M + supported_parameters
+    seen_urls: list[str] = []
+
+    def or_transport(url: str, headers: dict[str, str], _timeout: float):
+        seen_urls.append(url)
+        assert headers["Authorization"] == "Bearer or-key"
+        return {
+            "data": [
+                {
+                    "id": "anthropic/claude-3.7-sonnet",
+                    "name": "Claude 3.7 Sonnet",
+                    "context_length": 200000,
+                    "pricing": {"prompt": "0.000003", "completion": "0.000015"},
+                    "supported_parameters": ["tools", "reasoning", "temperature"],
+                },
+                {
+                    "id": "meta-llama/llama-3.3-70b-instruct",
+                    "name": "Llama 3.3 70B",
+                    "context_length": 131072,
+                    "pricing": {"prompt": "0.0000002", "completion": "0.0000004"},
+                    "supported_parameters": ["temperature"],
+                },
+            ]
+        }
+
+    or_opts = fetch_provider_models(
+        "openrouter",
+        ProviderConfig(base_url="https://openrouter.ai/api/v1", api_key_env="OPENROUTER_API_KEY"),
+        api_key="or-key",
+        transport=or_transport,
+    )
+    assert seen_urls == ["https://openrouter.ai/api/v1/models"]
+    assert len(or_opts) == 2
+    assert or_opts[0].id == "anthropic/claude-3.7-sonnet"
+    assert or_opts[0].tool_calling is True
+    assert or_opts[0].reasoning is True
+    assert abs((or_opts[0].prompt_price or 0) - 3.0) < 1e-6
+    assert abs((or_opts[0].completion_price or 0) - 15.0) < 1e-6
+    assert or_opts[0].unit == "1M"
+    assert or_opts[1].tool_calling is False
+    assert or_opts[1].reasoning is False
+    assert abs((or_opts[1].prompt_price or 0) - 0.2) < 1e-6
+
+    # ollama: generic OpenAI-compatible endpoint
+    ollama_opts = fetch_provider_models(
+        "ollama",
+        ProviderConfig(base_url="http://127.0.0.1:11434/v1"),
+        transport=lambda url, _h, _t: {
+            "data": [{"id": "llama3.2:latest", "owned_by": "library"}]
+        },
+    )
+    assert [m.id for m in ollama_opts] == ["llama3.2:latest"]
+    assert ollama_opts[0].provider == "ollama"
+
+    # decisions fallback on error
+    dec_opts = fetch_provider_models(
+        "nanogpt_decisions",
+        ProviderConfig(base_url="https://nano-gpt.com/api/v1/decisions", protocol="decisions"),
+        transport=lambda _u, _h, _t: (_ for _ in ()).throw(RuntimeError("offline")),
+    )
+    assert dec_opts
+    assert all(m.provider == "nanogpt_decisions" for m in dec_opts)
+
+
+def test_apply_model_to_tier_protocols_and_reasoning_floors():
+    dec_tier = TierModelConfig(provider="openrouter", model="foo", temperature=0.8, max_tokens=512, timeout_s=45.0)
+    apply_model_to_tier(
+        dec_tier,
+        provider="nanogpt_decisions",
+        model="typesafe/jev-latest",
+        tier_key="action_recognizer",
+        protocol="decisions",
+    )
+    assert dec_tier.provider == "nanogpt_decisions"
+    assert dec_tier.model == "typesafe/jev-latest"
+    assert dec_tier.temperature == 0.0
+    assert dec_tier.max_tokens == 1
+    assert 10.0 <= dec_tier.timeout_s <= 20.0
+
+    prem_tier = TierModelConfig(provider="openrouter", model="old", temperature=0.9, max_tokens=512, timeout_s=30.0)
+    apply_model_to_tier(
+        prem_tier,
+        provider="openrouter",
+        model="deepseek/deepseek-r1",
+        tier_key="premium",
+        reasoning=True,
+        protocol="openai",
+    )
+    assert prem_tier.provider == "openrouter"
+    assert prem_tier.model == "deepseek/deepseek-r1"
+    assert prem_tier.max_tokens >= 3072
+    assert prem_tier.timeout_s >= 90.0
+    assert prem_tier.reasoning_effort == "medium"
+
+    std_tier = TierModelConfig(provider="openrouter", model="old", temperature=0.8, max_tokens=512, timeout_s=30.0)
+    apply_model_to_tier(
+        std_tier,
+        provider="openrouter",
+        model="vendor/custom-think",
+        tier_key="standard",
+        reasoning=True,
+        protocol="openai",
+    )
+    assert std_tier.max_tokens >= 2400
+    assert std_tier.timeout_s >= 75.0
+    assert std_tier.reasoning_effort == "low"
