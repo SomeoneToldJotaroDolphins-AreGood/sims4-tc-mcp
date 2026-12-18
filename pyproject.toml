@@ -22,6 +22,10 @@ dependencies = [
     "lxml>=5.0",
     "pydantic>=2.5",
     "rich>=13.0",
+]
+
+[project.optional-dependencies]
+hud = [
     "PyGObject>=3.48",
 ]
 

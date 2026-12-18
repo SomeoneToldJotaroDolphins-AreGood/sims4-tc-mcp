@@ -12,7 +12,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import html
+import os
 import re
+import shutil
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -23,8 +26,7 @@ from ..live_bridge.session_client import (
     DEFAULT_CONTROL_PORT,
     send_control_request,
 )
-from .config import load_config, load_env_file, resolve_home
-from .model_selector import format_context, format_price
+from .formatting import format_context, format_price
 
 _TIER_ORDER: tuple[str, ...] = (
     "router",
@@ -1484,8 +1486,110 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
     return app, win
 
 
+def _has_inprocess_gtk4() -> bool:
+    try:
+        import gi
+
+        gi.require_version("Gtk", "4.0")
+        from gi.repository import Gtk  # noqa: F401
+    except (ImportError, ValueError):
+        return False
+    return True
+
+
+def _find_system_gtk4_python() -> str | None:
+    candidates: list[str] = []
+    for raw in ("/usr/bin/python3", "/usr/local/bin/python3", shutil.which("python3")):
+        if raw:
+            candidates.append(raw)
+    self_real = os.path.realpath(sys.executable)
+    seen: set[str] = set()
+    probe = "import gi; gi.require_version('Gtk', '4.0'); from gi.repository import Gtk"
+    for cand in candidates:
+        if not os.path.isfile(cand) or not os.access(cand, os.X_OK):
+            continue
+        real = os.path.realpath(cand)
+        if real == self_real or real in seen:
+            continue
+        seen.add(real)
+        try:
+            proc = subprocess.run(
+                [cand, "-c", probe],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5.0,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode == 0:
+            return cand
+    return None
+
+
+def _launch_hud_via_system_python(
+    sys_python: str,
+    client: HUDClient,
+    *,
+    on_close: Callable[[], None] | None = None,
+) -> int:
+    env = os.environ.copy()
+    env.pop("PYTHONHOME", None)
+    pkg_root = str(Path(__file__).resolve().parents[2])
+    existing_pp = env.get("PYTHONPATH", "")
+    parts = [p for p in existing_pp.split(os.pathsep) if p] if existing_pp else []
+    if pkg_root not in parts:
+        parts.insert(0, pkg_root)
+    env["PYTHONPATH"] = os.pathsep.join(parts)
+    env["SIMS4_ST_HUD_TOKEN"] = client.token
+    env["SIMS4_ST_HUD_NO_REEXEC"] = "1"
+
+    cmd = [
+        sys_python,
+        "-m",
+        "sims4_mcp.roleplay.hud",
+        "--attach-direct",
+        "--host",
+        client.host,
+        "--control-port",
+        str(client.control_port),
+    ]
+    proc = subprocess.Popen(cmd, env=env)
+    try:
+        try:
+            proc.wait()
+        except KeyboardInterrupt:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2.0)
+    finally:
+        if on_close is not None:
+            on_close()
+    return int(proc.returncode or 0)
+
+
 def launch_hud(client: HUDClient, *, on_close: Callable[[], None] | None = None) -> int:
     """Create and run the GTK4 + Libadwaita floating HUD event loop."""
+    if not _has_inprocess_gtk4():
+        if os.environ.get("SIMS4_ST_HUD_NO_REEXEC") != "1":
+            sys_py = _find_system_gtk4_python()
+            if sys_py is not None:
+                return _launch_hud_via_system_python(sys_py, client, on_close=on_close)
+        raise RuntimeError(
+            "GTK4 / PyGObject (gi) is not available in this Python environment or in a system python3.\n"
+            "To run sims4-st-hud:\n"
+            "  - Install system GTK4 + PyGObject packages (recommended):\n"
+            "      Fedora: sudo dnf install python3-gobject gtk4 libadwaita\n"
+            "      Ubuntu/Debian: sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1\n"
+            "      Arch: sudo pacman -S python-gobject gtk4 libadwaita\n"
+            "  - Or install the optional venv extra (requires cairo/gobject C dev headers):\n"
+            "      uv sync --extra hud\n"
+            "  - Or run headless without the HUD:\n"
+            "      uv run sims4-st-daemon"
+        )
+
     app, win = _build_hud_app_and_window(client, on_close=on_close)
 
     def _on_activate(_app) -> None:
@@ -1506,6 +1610,7 @@ def run_daemon_and_hud(
     dry_run: bool = False,
 ) -> int:
     """Start ``RoleplayDaemon`` in ``hud`` mode on a background thread and show the HUD."""
+    from .config import load_env_file, resolve_home
     from .daemon import RoleplayDaemon, append_daemon_log
 
     rp_home = resolve_home(home)
@@ -1562,7 +1667,7 @@ def run_daemon_and_hud(
     def _stop_daemon() -> None:
         loop = daemon_holder.get("loop")
         stop_evt = daemon_holder.get("stop_evt")
-        if loop is not None and stop_evt is not None:
+        if loop is not None and stop_evt is not None and not loop.is_closed():
             loop.call_soon_threadsafe(stop_evt.set)
 
     try:
@@ -1588,7 +1693,22 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Attach only to an already-running sims4-st-daemon without starting one.",
     )
+    parser.add_argument(
+        "--attach-direct",
+        action="store_true",
+        help="Attach directly to --host/--control-port using SIMS4_ST_HUD_TOKEN without loading config.toml.",
+    )
     args = parser.parse_args(argv)
+
+    if args.attach_direct:
+        client = HUDClient(
+            host=args.host or DEFAULT_BRIDGE_HOST,
+            control_port=args.control_port or DEFAULT_CONTROL_PORT,
+            token=os.environ.get("SIMS4_ST_HUD_TOKEN", ""),
+        )
+        return launch_hud(client)
+
+    from .config import load_config, load_env_file, resolve_home
 
     rp_home = resolve_home(args.home)
     load_env_file(rp_home)

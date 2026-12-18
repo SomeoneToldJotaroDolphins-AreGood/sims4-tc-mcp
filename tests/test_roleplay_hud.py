@@ -647,3 +647,118 @@ def test_hud_status_states_and_daemon_log(tmp_path, monkeypatch, gtk_offscreen):
     assert diag["ok"] is True
     assert diag["daemon_log_tail"]
     assert any("daemon.chat ok" in line for line in diag["daemon_log_tail"])
+
+
+def test_hud_imports_with_stdlib_only():
+    import sys
+    from pathlib import Path
+
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    code = (
+        f"import sys; sys.path.insert(0, {src_dir!r}); "
+        "import sims4_mcp.roleplay.hud as h; "
+        "assert 'pydantic' not in sys.modules; "
+        "assert 'gi' not in sys.modules"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+
+
+def test_launch_hud_falls_back_to_system_python(monkeypatch):
+    from pathlib import Path
+    from sims4_mcp.roleplay import hud as hud_mod
+
+    monkeypatch.delenv("SIMS4_ST_HUD_NO_REEXEC", raising=False)
+    monkeypatch.setattr(hud_mod, "_has_inprocess_gtk4", lambda: False)
+    monkeypatch.setattr(hud_mod, "_find_system_gtk4_python", lambda: "/usr/bin/python3")
+
+    captured: dict = {}
+
+    class _FakeProc:
+        returncode = 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+    def _fake_popen(cmd, env=None):
+        captured["cmd"] = list(cmd)
+        captured["env"] = dict(env or {})
+        return _FakeProc()
+
+    monkeypatch.setattr(hud_mod.subprocess, "Popen", _fake_popen)
+
+    closed = []
+    client = HUDClient(host="127.0.0.1", control_port=45799, token="super-secret-token")
+    rc = hud_mod.launch_hud(client, on_close=lambda: closed.append(True))
+
+    assert rc == 0
+    assert closed == [True]
+    cmd = captured["cmd"]
+    assert cmd == [
+        "/usr/bin/python3",
+        "-m",
+        "sims4_mcp.roleplay.hud",
+        "--attach-direct",
+        "--host",
+        "127.0.0.1",
+        "--control-port",
+        "45799",
+    ]
+    assert "super-secret-token" not in " ".join(cmd)
+    env = captured["env"]
+    assert env["SIMS4_ST_HUD_TOKEN"] == "super-secret-token"
+    assert env["SIMS4_ST_HUD_NO_REEXEC"] == "1"
+    expected_src = str(Path(hud_mod.__file__).resolve().parents[2])
+    assert expected_src in env["PYTHONPATH"].split(os.pathsep)
+
+
+def test_launch_hud_raises_when_no_gtk4_available(monkeypatch):
+    from sims4_mcp.roleplay import hud as hud_mod
+
+    monkeypatch.delenv("SIMS4_ST_HUD_NO_REEXEC", raising=False)
+    monkeypatch.setattr(hud_mod, "_has_inprocess_gtk4", lambda: False)
+    monkeypatch.setattr(hud_mod, "_find_system_gtk4_python", lambda: None)
+
+    client = HUDClient(host="127.0.0.1", control_port=45799, token="")
+    with pytest.raises(RuntimeError) as exc_info:
+        hud_mod.launch_hud(client)
+    msg = str(exc_info.value)
+    assert "uv sync --extra hud" in msg
+    assert "sims4-st-daemon" in msg
+
+
+def test_hud_main_attach_direct_skips_config(monkeypatch):
+    from sims4_mcp.roleplay import config as config_mod
+    from sims4_mcp.roleplay import hud as hud_mod
+
+    monkeypatch.setenv("SIMS4_ST_HUD_TOKEN", "secret")
+    monkeypatch.setattr(
+        config_mod,
+        "load_config",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("load_config should not be called")),
+    )
+
+    seen: dict = {}
+
+    def _fake_launch(client, *, on_close=None):
+        seen["host"] = client.host
+        seen["control_port"] = client.control_port
+        seen["token"] = client.token
+        return 0
+
+    monkeypatch.setattr(hud_mod, "launch_hud", _fake_launch)
+
+    rc = hud_mod.main(["--attach-direct", "--host", "127.0.0.1", "--control-port", "45799"])
+    assert rc == 0
+    assert seen == {"host": "127.0.0.1", "control_port": 45799, "token": "secret"}
