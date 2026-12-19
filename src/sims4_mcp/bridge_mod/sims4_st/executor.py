@@ -14,6 +14,10 @@ SMILE_AFFORDANCE_ID = 25824
 TERRAIN_GONEAR_AFFORDANCE_ID = 77365
 TERRAIN_GOHERE_AFFORDANCE_ID = 14410
 SIM_STAND_AFFORDANCE_ID = 13983
+FIRST_KISS_AFFORDANCE_ID = 26131
+KISS_AFFORDANCE_ID = 28612
+_ROMANTIC_LIP_KISS_IDS = frozenset((28612, 25865, 25872, 25873))
+_SEAT_TAG_SUBSTRINGS = ("chair", "sofa", "couch", "bench", "loveseat", "stool", "recliner", "bed", "seating")
 
 _WALK_TO_SIM_PRIMARY_TOKENS = frozenset(("walk", "approach", "stroll", "stride"))
 _WALK_TO_SIM_PHRASES = (
@@ -616,8 +620,43 @@ def _wrap_is_obj_auto_available(orig):
     return _guarded
 
 
+def _install_social_group_hooks():
+    """Prevent SocialGroup from shifting/sitting locked RP Sims during conversations."""
+    try:
+        from socials.group import SocialGroup
+    except Exception:
+        return False
+    if getattr(SocialGroup, "_sims4_st_patched", False):
+        return True
+    orig = getattr(SocialGroup, "_pick_worst_placed_sim", None)
+    if orig is None:
+        return False
+
+    def _wrap_pick_worst_placed_sim(orig_fn):
+        def _guarded(self, *args, **kwargs):
+            locked_ids = _get_all_locked_sim_ids()
+            if locked_ids:
+                members = ()
+                try:
+                    members = list(self)
+                except Exception:
+                    members = list(getattr(self, "_contained_sims", ()) or ())
+                for member in members:
+                    msid = int(getattr(member, "sim_id", 0) or 0)
+                    if msid and msid in locked_ids:
+                        return None
+            return orig_fn(self, *args, **kwargs)
+        return _guarded
+
+    _ORIG_AUTONOMY_METHODS[(SocialGroup, "_pick_worst_placed_sim")] = orig
+    setattr(SocialGroup, "_pick_worst_placed_sim", _wrap_pick_worst_placed_sim(orig))
+    SocialGroup._sims4_st_patched = True
+    return True
+
+
 def _install_autonomy_component_hooks():
-    """Guard AutonomyComponent methods for locked Sims only (idempotent per class)."""
+    """Guard AutonomyComponent and SocialGroup methods for locked Sims only (idempotent per class)."""
+    _install_social_group_hooks()
     try:
         from autonomy.autonomy_component import AutonomyComponent
     except Exception:
@@ -676,6 +715,7 @@ def _install_autonomy_component_hooks():
         ("_test_full_autonomy", _wrap_test_full_autonomy),
         ("run_subaction_autonomy", _wrap_run_subaction_autonomy),
         ("push_get_comfortable_interaction", _wrap_return_none),
+        ("_create_get_comfortable_alarm", _wrap_return_none),
         ("_push_interaction", _wrap_push_interaction),
         ("queue_autonomy_request", _wrap_return_none),
         ("is_object_autonomously_available", _wrap_is_obj_auto_available),
@@ -707,31 +747,64 @@ def _uninstall_autonomy_component_hooks(target_cls=None):
             pass
 
 
+def _is_seating_target_or_affordance(si, aname):
+    if "sit" in aname or "seating" in aname:
+        return True
+    target = getattr(si, "target", None)
+    if target is None or getattr(target, "is_sim", False):
+        return False
+    tname = _object_name(target).lower()
+    if any(sub in tname for sub in _SEAT_TAG_SUBSTRINGS):
+        return True
+    get_tags = getattr(target, "get_tags", None)
+    if callable(get_tags):
+        try:
+            for tag in list(get_tags() or ()):
+                tn = _resolve_tag_name(tag)
+                if any(sub in tn for sub in _SEAT_TAG_SUBSTRINGS):
+                    return True
+        except Exception:
+            pass
+    return False
+
+
 def _is_autonomous_interaction(si):
     if si is None:
         return False
     autonomy_sources = set()
+    social_adj_sources = set()
     try:
         from interactions.context import InteractionSource
-        src_val = getattr(InteractionSource, "AUTONOMY", None)
-        if src_val is not None:
-            autonomy_sources.add(src_val)
+        for attr_name in ("AUTONOMY", "GET_COMFORTABLE"):
+            src_val = getattr(InteractionSource, attr_name, None)
+            if src_val is not None:
+                autonomy_sources.add(src_val)
+        adj_val = getattr(InteractionSource, "SOCIAL_ADJUSTMENT", None)
+        if adj_val is not None:
+            social_adj_sources.add(adj_val)
     except Exception:
         pass
     try:
         from interactions.context import InteractionContext
-        src_val = getattr(InteractionContext, "SOURCE_AUTONOMY", None)
-        if src_val is not None:
-            autonomy_sources.add(src_val)
+        for attr_name in ("SOURCE_AUTONOMY", "SOURCE_GET_COMFORTABLE"):
+            src_val = getattr(InteractionContext, attr_name, None)
+            if src_val is not None:
+                autonomy_sources.add(src_val)
+        adj_val = getattr(InteractionContext, "SOURCE_SOCIAL_ADJUSTMENT", None)
+        if adj_val is not None:
+            social_adj_sources.add(adj_val)
     except Exception:
         pass
-    if not autonomy_sources:
+    if not autonomy_sources and not social_adj_sources:
         return False
 
     ctx = getattr(si, "context", None)
     if ctx is None:
         return False
-    if getattr(ctx, "source", None) not in autonomy_sources:
+    src = getattr(ctx, "source", None)
+    in_autonomy = src in autonomy_sources
+    in_social_adj = src in social_adj_sources
+    if not in_autonomy and not in_social_adj:
         return False
 
     # Preserve core posture / carry safety interactions so Sims never T-pose or drop items
@@ -741,6 +814,8 @@ def _is_autonomous_interaction(si):
     aname = str(getattr(aff, "__name__", "") or getattr(si, "__name__", "") or "").lower()
     if aname in ("sim_stand", "sim_standexclusive", "stand") or "posture" in aname:
         return False
+    if in_social_adj and not in_autonomy:
+        return _is_seating_target_or_affordance(si, aname)
     return True
 
 
@@ -2065,6 +2140,25 @@ def _find_live_social_affordances(
     return [aff for _, _, aff in scored[:6]]
 
 
+def _kiss_sibling_affordances(affordance, inter_mgr):
+    """Return FirstKiss <-> Kiss native sibling affordances so kiss gating adapts seamlessly."""
+    if affordance is None or inter_mgr is None:
+        return []
+    gid = int(getattr(affordance, "guid64", 0) or 0)
+    if gid in _ROMANTIC_LIP_KISS_IDS:
+        target_ids = (FIRST_KISS_AFFORDANCE_ID,) if gid == KISS_AFFORDANCE_ID else (FIRST_KISS_AFFORDANCE_ID, KISS_AFFORDANCE_ID)
+    elif gid == FIRST_KISS_AFFORDANCE_ID:
+        target_ids = (KISS_AFFORDANCE_ID,)
+    else:
+        return []
+    out = []
+    for cid in target_ids:
+        cand = inter_mgr.get(cid)
+        if cand is not None and cand is not affordance:
+            out.append(cand)
+    return out
+
+
 class PendingMixerQueue(object):
     """Defers social mixers until sim_Chat is actively running on the Sim."""
 
@@ -2159,21 +2253,54 @@ class PendingMixerQueue(object):
             ctx = _make_context(sim, entry["priority"], entry["insert_strategy"])
             primary = inter_mgr.get(int(entry["affordance_id"])) if entry["affordance_id"] else None
             pushed = False
+            actual_aff = primary
             if primary is not None:
-                for allow_force in (False, True):
+                try:
+                    ok_mix, _err = _push_mixer_on_host(
+                        host_si,
+                        primary,
+                        target_sim,
+                        ctx,
+                        allow_force_execute=False,
+                    )
+                except Exception:
+                    ok_mix = False
+                if ok_mix:
+                    pushed = True
+
+            # Try native FirstKiss <-> Kiss sibling BEFORE forcing primary
+            if not pushed and primary is not None:
+                for sib in _kiss_sibling_affordances(primary, inter_mgr):
                     try:
-                        ok_mix, _err = _push_mixer_on_host(
+                        ok_sib, _err_sib = _push_mixer_on_host(
                             host_si,
-                            primary,
+                            sib,
                             target_sim,
                             ctx,
-                            allow_force_execute=allow_force,
+                            allow_force_execute=False,
                         )
                     except Exception:
-                        ok_mix = False
-                    if ok_mix:
+                        ok_sib = False
+                    if ok_sib:
                         pushed = True
+                        actual_aff = sib
                         break
+
+            # Force-execute primary before trying unrelated fallbacks
+            if not pushed and primary is not None:
+                try:
+                    ok_mix, _err = _push_mixer_on_host(
+                        host_si,
+                        primary,
+                        target_sim,
+                        ctx,
+                        allow_force_execute=True,
+                    )
+                except Exception:
+                    ok_mix = False
+                if ok_mix:
+                    pushed = True
+                    actual_aff = primary
 
             if not pushed:
                 raw_cands = []
@@ -2219,6 +2346,7 @@ class PendingMixerQueue(object):
                             ok_mix = False
                         if ok_mix:
                             pushed = True
+                            actual_aff = cand
                             break
                     if pushed:
                         break
@@ -2226,10 +2354,14 @@ class PendingMixerQueue(object):
             if pushed:
                 self._pending.pop(sid, None)
                 dispatched += 1
+                disp_gid = int(getattr(actual_aff, "guid64", 0) or entry["affordance_id"])
+                disp_name = str(getattr(actual_aff, "__name__", "") or "")
                 log_info(
-                    "pending_mixer_dispatched sim={} target={} aff={} attempts={}".format(
+                    "pending_mixer_dispatched sim={} target={} aff={}({}) requested={} attempts={}".format(
                         entry["sim_id"],
                         entry["target_sim_id"],
+                        disp_name,
+                        disp_gid,
                         entry["affordance_id"],
                         entry["attempts"],
                     )
@@ -2586,6 +2718,7 @@ def _dispatch_single(
     priority="high",
     insert_strategy="next",
     chained=False,
+    out_adapted=None,
 ):
     is_super = getattr(affordance, "is_super", True)
     is_chained_last = bool(chained or str(insert_strategy).lower() == "last")
@@ -2613,7 +2746,9 @@ def _dispatch_single(
         # No running social host yet: try native pie-menu AOP first (unless chained behind another action), then host via sim_Chat
         import services
         from sims4.resources import Types
-        chat_aff = services.get_instance_manager(Types.INTERACTION).get(SIM_CHAT_AFFORDANCE_ID)
+        inter_mgr = services.get_instance_manager(Types.INTERACTION)
+        chat_aff = inter_mgr.get(SIM_CHAT_AFFORDANCE_ID)
+        kiss_sibs = _kiss_sibling_affordances(affordance, inter_mgr)
         if chat_aff is not None:
             if not is_chained_last:
                 try:
@@ -2628,6 +2763,22 @@ def _dispatch_single(
                         return True, nat_status, None
                 except Exception:
                     pass
+                if not allow_force_execute and kiss_sibs:
+                    for sib in kiss_sibs:
+                        try:
+                            ok_sib, sib_status, _sib_err = _try_native_social_mixer_aop(
+                                sib,
+                                target,
+                                chat_aff,
+                                context,
+                                allow_force_execute=False,
+                            )
+                            if ok_sib:
+                                if out_adapted is not None:
+                                    out_adapted["affordance"] = sib
+                                return True, sib_status, None
+                        except Exception:
+                            pass
 
             queued_host = _find_host_social_si(sim, target, require_running=False)
             if queued_host is None:
@@ -2667,12 +2818,17 @@ def _dispatch_single(
                 target_id = int(getattr(target, "sim_id", 0) or 0)
                 aff_gid = int(getattr(affordance, "guid64", 0) or 0)
                 if sim_id and target_id:
+                    merged_fallbacks = [int(fid) for fid in (fallback_ids or ()) if fid]
+                    for sib in kiss_sibs:
+                        sgid = int(getattr(sib, "guid64", 0) or 0)
+                        if sgid and sgid not in merged_fallbacks:
+                            merged_fallbacks.append(sgid)
                     pending_mixers.enqueue(
                         sim_id,
                         target_id,
                         aff_gid,
                         intent=intent,
-                        fallback_ids=fallback_ids,
+                        fallback_ids=merged_fallbacks,
                         priority=priority,
                         insert_strategy=insert_strategy,
                     )
@@ -3208,6 +3364,7 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
                     adapted_initial = True
 
         if affordance is not None and not missing_obj:
+            adapted_info = {}
             ok, status, reason = _dispatch_single(
                 sim,
                 affordance,
@@ -3221,15 +3378,18 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
                 priority=priority_name,
                 insert_strategy=insert_name,
                 chained=bool(act.get("chained", False)),
+                out_adapted=adapted_info,
             )
             last_reason = reason
             if ok:
+                actual_aff = adapted_info.get("affordance") or affordance
+                used_sibling = actual_aff is not affordance
                 if social_pair_key is not None:
                     dispatched_social_pairs.add(social_pair_key)
                 res_entry = {
                     "sim_id": sim_id,
-                    "affordance_id": int(getattr(affordance, "guid64", 0) or aff_id or 0),
-                    "affordance": getattr(affordance, "__name__", ""),
+                    "affordance_id": int(getattr(actual_aff, "guid64", 0) or aff_id or 0),
+                    "affordance": getattr(actual_aff, "__name__", ""),
                     "status": status,
                     "fallback_used": False,
                 }
@@ -3239,7 +3399,13 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
                     res_entry["target_sim_id"] = int(target_sim_id)
                     if target_sim_name:
                         res_entry["target_sim_name"] = target_sim_name
-                if adapted_initial:
+                if used_sibling:
+                    res_entry["adapted"] = True
+                    res_entry["requested_affordance_id"] = aff_id
+                    if req_aff_name:
+                        res_entry["requested_affordance"] = req_aff_name
+                    res_entry["adapt_reason"] = "first_kiss_gate"
+                elif adapted_initial:
                     res_entry["adapted"] = True
                     res_entry["requested_affordance_id"] = aff_id
                     if req_aff_name:
@@ -3248,6 +3414,50 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
                 if is_obj_target:
                     res_entry["target_object"] = _object_name(target)
                 results.append(res_entry)
+                continue
+
+        # Try native FirstKiss <-> Kiss sibling BEFORE force-executing a gated kiss mixer
+        if has_other_target_sim and not missing_obj and affordance is not None:
+            orig_reason = last_reason
+            sib_dispatched = False
+            for sib_aff in _kiss_sibling_affordances(affordance, inter_mgr):
+                ok_sib, status_sib, _reason_sib = _dispatch_single(
+                    sim,
+                    sib_aff,
+                    target_sim_obj,
+                    context,
+                    kind=act.get("interaction_kind", "auto"),
+                    claimed_parts=claimed_parts,
+                    allow_force_execute=False,
+                    pending_mixers=None,
+                    intent=act.get("intent"),
+                    priority=priority_name,
+                    insert_strategy=insert_name,
+                    chained=bool(act.get("chained", False)),
+                )
+                if ok_sib and status_sib != "mixer_deferred":
+                    dispatched_social_pairs.add(social_pair_key)
+                    sib_entry = {
+                        "sim_id": sim_id,
+                        "target_sim_id": int(target_sim_id),
+                        "affordance_id": int(getattr(sib_aff, "guid64", 0) or 0),
+                        "affordance": getattr(sib_aff, "__name__", ""),
+                        "requested_affordance_id": aff_id,
+                        "status": status_sib,
+                        "adapted": True,
+                        "fallback_used": False,
+                        "adapt_reason": orig_reason or "first_kiss_gate",
+                    }
+                    if sim_name:
+                        sib_entry["sim_name"] = sim_name
+                    if target_sim_name:
+                        sib_entry["target_sim_name"] = target_sim_name
+                    if req_aff_name:
+                        sib_entry["requested_affordance"] = req_aff_name
+                    results.append(sib_entry)
+                    sib_dispatched = True
+                    break
+            if sib_dispatched:
                 continue
 
         # Force-execute the exact requested social mixer BEFORE trying alternatives,

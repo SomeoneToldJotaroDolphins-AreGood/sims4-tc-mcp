@@ -1196,6 +1196,7 @@ def diagnose_bridge() -> dict:
     ts4script_entries: list[str] = []
     bridge_cfg: dict | None = None
     log_tail: list[str] | None = None
+    disconnects_omitted = 0
 
     if sims4st_dir is not None and sims4st_dir.is_dir():
         for entry in sorted(sims4st_dir.iterdir(), key=lambda p: p.name.lower()):
@@ -1217,7 +1218,12 @@ def diagnose_bridge() -> dict:
         log_path = sims4st_dir / "sims4_st_bridge.log"
         if log_path.is_file():
             lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-            log_tail = lines[-50:]
+            non_disc = [
+                ln for ln in lines
+                if "IPC disconnected" not in ln and "reconnecting in" not in ln
+            ]
+            disconnects_omitted = len(lines) - len(non_disc)
+            log_tail = non_disc[-50:] if non_disc else lines[-50:]
 
     options_info: dict[str, str] = {}
     if user_dir is not None:
@@ -1254,6 +1260,7 @@ def diagnose_bridge() -> dict:
         "ts4script_entries": ts4script_entries,
         "bridge_config": bridge_cfg,
         "bridge_log_tail": log_tail,
+        "bridge_log_disconnects_omitted": disconnects_omitted,
         "options_ini": options_info,
         "daemon_status": daemon_status,
         "daemon_log_tail": daemon_log_tail,

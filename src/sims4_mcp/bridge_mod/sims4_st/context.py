@@ -396,6 +396,95 @@ def _sim_rel_summary(actor_info, target_id):
     return friendship, romance, bits[:10], has_met
 
 
+_VISIBLE_BODY_TYPE_NAMES = {
+    1: "hat",
+    2: "hair",
+    5: "full_body",
+    6: "top",
+    7: "bottom",
+    8: "shoes",
+    10: "earrings",
+    11: "glasses",
+    12: "necklace",
+    28: "facial_hair",
+    29: "lipstick",
+    34: "eyebrows",
+    35: "eyes",
+}
+
+
+def _extract_current_outfit_parts(sim_info, outfit_cat_val=None, outfit_idx=0):
+    """Extract visible CAS part IDs for a Sim's currently worn outfit (Python 3.7 safe)."""
+    if sim_info is None:
+        return {}
+    # Path 1: direct sim_info.get_outfit(cat, idx)
+    get_outfit_fn = getattr(sim_info, "get_outfit", None)
+    if callable(get_outfit_fn) and outfit_cat_val is not None:
+        try:
+            outfit_data = get_outfit_fn(outfit_cat_val, int(outfit_idx or 0))
+            if outfit_data is not None:
+                part_ids = list(getattr(outfit_data, "part_ids", None) or ())
+                body_types = list(getattr(outfit_data, "body_types", None) or ())
+                if part_ids and body_types:
+                    parts = {}
+                    for pid, bt in zip(part_ids, body_types):
+                        try:
+                            bt_int = int(bt)
+                            pid_int = int(pid)
+                        except (TypeError, ValueError):
+                            continue
+                        sname = _VISIBLE_BODY_TYPE_NAMES.get(bt_int)
+                        if sname is not None and pid_int:
+                            parts[sname] = pid_int
+                    if parts:
+                        return parts
+        except Exception:
+            pass
+
+    # Path 2: fallback to parsing sim_info._base.outfits protobuf
+    try:
+        base = getattr(sim_info, "_base", None)
+        raw_outfits = getattr(base, "outfits", None) if base is not None else None
+        if not raw_outfits:
+            return {}
+        from protocolbuffers import Outfits_pb2
+
+        outfits_msg = Outfits_pb2.OutfitList()
+        outfits_msg.ParseFromString(raw_outfits)
+        all_outfits = list(outfits_msg.outfits)
+        if not all_outfits:
+            return {}
+
+        target_outfit = None
+        if outfit_cat_val is not None:
+            try:
+                target_cat_int = int(outfit_cat_val)
+                matches = [o for o in all_outfits if int(getattr(o, "category", -1)) == target_cat_int]
+                if matches:
+                    idx_i = int(outfit_idx or 0)
+                    target_outfit = matches[idx_i] if 0 <= idx_i < len(matches) else matches[0]
+            except Exception:
+                target_outfit = None
+        if target_outfit is None:
+            target_outfit = all_outfits[0]
+
+        parts = {}
+        part_ids = list(target_outfit.parts.ids)
+        body_types = list(target_outfit.body_types_list.body_types)
+        for pid, bt in zip(part_ids, body_types):
+            try:
+                bt_int = int(bt)
+                pid_int = int(pid)
+            except (TypeError, ValueError):
+                continue
+            sname = _VISIBLE_BODY_TYPE_NAMES.get(bt_int)
+            if sname is not None and pid_int:
+                parts[sname] = pid_int
+        return parts
+    except Exception:
+        return {}
+
+
 def _serialize_sim(sim_info, actor_info=None, autonomy_lock=None, adapters=None, active_sim_id=0):
     sim_id = int(getattr(sim_info, "sim_id", 0) or 0)
     sim = sim_info.get_sim_instance() if hasattr(sim_info, "get_sim_instance") else None
@@ -437,11 +526,14 @@ def _serialize_sim(sim_info, actor_info=None, autonomy_lock=None, adapters=None,
             pass
 
     outfit_cat = "EVERYDAY"
+    outfit_cat_val = None
+    outfit_idx = 0
     try:
-        cat, _idx = sim_info.get_current_outfit()
-        outfit_cat = str(getattr(cat, "name", cat))
+        outfit_cat_val, outfit_idx = sim_info.get_current_outfit()
+        outfit_cat = str(getattr(outfit_cat_val, "name", outfit_cat_val))
     except Exception:
         pass
+    current_outfit_parts = _extract_current_outfit_parts(sim_info, outfit_cat_val, outfit_idx)
 
     traits, trait_names = _sim_traits_and_names(sim_info)
 
@@ -462,6 +554,7 @@ def _serialize_sim(sim_info, actor_info=None, autonomy_lock=None, adapters=None,
         "posture": posture,
         "carry_target": carry_target,
         "outfit_category": outfit_cat,
+        "current_outfit_parts": current_outfit_parts,
         "motives": _sim_motives(sim_info),
         "active_buffs": _sim_buffs(sim_info),
         "traits": traits,

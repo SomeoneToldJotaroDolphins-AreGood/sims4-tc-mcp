@@ -1550,11 +1550,24 @@ async def auto_generate_card_look(
     if chosen.get("skin_tone_val_shift") is not None:
         appearance_patch["skin_tone_val_shift"] = float(chosen["skin_tone_val_shift"])
 
+    from .appearance import format_appearance_deterministic
+
+    det_full, det_outfit = format_appearance_deterministic(
+        "EVERYDAY",
+        chosen.get("cas_parts_by_slot") or {},
+        catalog_lookup=allowed_by_id,
+        style_note=style_prompt.strip(),
+        physique=str(chosen.get("physique") or ""),
+    )
+
     look_path, updated = cards.update_character_look(
         card,
         appearance=appearance_patch or None,
         cas_parts_by_slot=chosen.get("cas_parts_by_slot") or {},
         outfits_by_category=chosen.get("outfits_by_category") or {},
+        appearance_summary=det_full,
+        outfit_summary=det_outfit,
+        style_note=style_prompt.strip(),
         replace=replace,
         home=home,
     )
@@ -1571,6 +1584,8 @@ async def auto_generate_card_look(
         "model_used": model_used,
         "used_llm": used_llm,
         "notes": str(chosen.get("notes") or ""),
+        "appearance_summary": det_full,
+        "outfit_summary": det_outfit,
         "look_path": str(look_path),
         "summary": cards.summarize_character_look(card, home),
         "picked_details": picked_details,

@@ -25,7 +25,9 @@ from .cards import (
     find_character_card,
     find_persona,
     format_pronouns_spec,
+    load_character_look,
 )
+from .appearance import appearance_fingerprint, describe_sim_appearance
 from .config import ProviderConfig, RoleplayConfig, TierModelConfig, resolve_home
 from .llm_client import LLMClient, OpenAICompatClient
 from .systemone import SystemOneClient, is_decision_protocol
@@ -209,7 +211,57 @@ _GENERIC_OBJ_MATCH_STOP_WORDS = frozenset({
 })
 _WALK_TO_OBJ_CUES = frozenset({
     "walk", "go", "head", "stroll", "move", "approach", "wander", "step",
+    "come", "lead", "take", "bring",
 })
+_OBJECT_POSTURE_VERBS = frozenset({
+    "sit", "sleep", "nap", "relax", "lie", "lay", "shower", "cook", "eat", "drink",
+})
+
+
+def _stem_action_word(word: str) -> set[str]:
+    """Return lowercase word + simple English verb stems (e.g. woohooing -> woohoo)."""
+    w = str(word or "").strip().lower()
+    if not w:
+        return set()
+    stems = {w}
+    if len(w) > 4 and w.endswith("ing"):
+        base = w[:-3]
+        stems.add(base)
+        if len(base) >= 2 and base[-1] == base[-2]:
+            stems.add(base[:-1])
+        stems.add(base + "e")
+    elif len(w) > 3 and w.endswith("ed"):
+        base = w[:-2]
+        stems.add(base)
+        if len(base) >= 2 and base[-1] == base[-2]:
+            stems.add(base[:-1])
+        stems.add(w[:-1])
+    elif len(w) > 4 and w.endswith("es"):
+        stems.add(w[:-2])
+        stems.add(w[:-1])
+    elif len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
+        stems.add(w[:-1])
+    return {s for s in stems if len(s) >= 2}
+
+
+def _normalize_query_text(text: str) -> str:
+    """Append stemmed verb roots to query text so FTS5 matches inflected verbs."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    tokens = [t for t in re.split(r"[^A-Za-z0-9]+", raw) if t]
+    out: list[str] = []
+    seen: set[str] = set()
+    for tok in tokens:
+        low = tok.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(tok)
+        for st in sorted(_stem_action_word(low)):
+            if st != low and len(st) >= 3 and st not in seen:
+                seen.add(st)
+                out.append(st)
+    return " ".join(out)
 _MULTI_ACTION_RE = re.compile(
     r"\b(?:and\s+then|then|before|after)\b"
     r"|\band\s+(?:sit|sits|stand|stands|hug|hugs|kiss|kisses|offer|offers|give|gives|hand|hands|"
@@ -343,6 +395,9 @@ _REAL_SOCIAL_BASELINE: list[dict[str, Any]] = [
     {"id": 98293, "kind": "interaction", "name": "mixer_social_KissHands_targeted_romance_emotionSpecific", "display_name": "Kiss Hands", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Kiss"], "source": "vanilla:curated"},
     {"id": 26167, "kind": "interaction", "name": "mixer_social_CaressCheek_targeted_romance_highScore", "display_name": "Caress Cheek", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Caress"], "source": "vanilla:curated"},
     {"id": 26168, "kind": "interaction", "name": "mixer_social_BlowAKiss_targeted_romance_highScore", "display_name": "Blow a Kiss", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Kiss"], "source": "vanilla:curated"},
+    {"id": 26161, "kind": "interaction", "name": "mixer_social_Embrace_targeted_romance_middleScore_STC", "display_name": "Embrace / Romantic Hug", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Embrace", "Hug", "Cuddle"], "source": "vanilla:curated"},
+    {"id": 26160, "kind": "interaction", "name": "mixer_social_HoldHands_targeted_romance_middleScore", "display_name": "Hold Hands", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "HoldHands", "Hold", "Hands"], "source": "vanilla:curated"},
+    {"id": 13099, "kind": "interaction", "name": "bed_woohoo", "display_name": "WooHoo", "target_type": "sim", "class": "SocialSuperInteraction", "tags": ["Romance", "Woohoo", "WooHoo", "Bed", "Intimate"], "source": "vanilla:curated"},
 ]
 
 _REAL_SELF_BASELINE: list[dict[str, Any]] = [
@@ -406,11 +461,27 @@ def _infer_mood_from_buff_hit(hit: dict[str, Any]) -> str:
     return ""
 
 
-def _expand_macros(text: str, char_name: str, user_name: str) -> str:
+def _expand_macros(
+    text: str,
+    char_name: str,
+    user_name: str,
+    *,
+    extra_macros: dict[str, str] | None = None,
+) -> str:
     if not text:
         return ""
-    out = re.sub(r"\{\{char\}\}", char_name, text, flags=re.IGNORECASE)
-    out = re.sub(r"\{\{user\}\}", user_name, out, flags=re.IGNORECASE)
+    out = re.sub(r"\{\{char\}\}", lambda _m: char_name, text, flags=re.IGNORECASE)
+    out = re.sub(r"\{\{user\}\}", lambda _m: user_name, out, flags=re.IGNORECASE)
+    if extra_macros:
+        for key, val in extra_macros.items():
+            if not key:
+                continue
+            out = re.sub(
+                r"\{\{" + re.escape(key) + r"\}\}",
+                lambda _m, v=str(val): v,
+                out,
+                flags=re.IGNORECASE,
+            )
     return out
 
 
@@ -620,7 +691,13 @@ class RoleplayHarness:
         return build_persona_from_scene_sim(base_persona, matched)
 
     @staticmethod
-    def _format_player_persona_block(persona: PersonaProfile, expanded_desc: str) -> str:
+    def _format_player_persona_block(
+        persona: PersonaProfile,
+        expanded_desc: str,
+        *,
+        live_look: str = "",
+        outfit_category: str = "",
+    ) -> str:
         lines = [f"[Player Persona: {persona.name}]"]
         if persona.pronouns:
             lines.append(
@@ -637,6 +714,9 @@ class RoleplayHarness:
             lines.append(f"Aspiration: {persona.aspiration}")
         if expanded_desc:
             lines.append(expanded_desc)
+        if live_look:
+            cat_label = (outfit_category or "everyday").lower()
+            lines.append(f"Current Live Look ({cat_label}): {live_look}")
         return "\n".join(lines)
 
     def _load_card(self, card_id: str | None) -> CharacterCard:
@@ -878,18 +958,18 @@ class RoleplayHarness:
                 combined_q = f"{cue.intent} {cue.requires_object}"
             else:
                 combined_q = cue.intent or (cue.requires_object or "")
-            res = catalog.search_catalog(combined_q, kind="interaction", limit=5)
+            norm_q = _normalize_query_text(combined_q)
+            res = catalog.search_catalog(norm_q, kind="interaction", limit=5)
             hits = res.get("results") or []
             _append_hits(hits)
             if len(hits) < 2 and cue.requires_object:
                 extra = catalog.search_catalog(cue.requires_object, kind="interaction", limit=3)
                 _append_hits(extra.get("results") or [])
             if not cue.requires_object:
-                cue_tokens = {
-                    w.lower()
-                    for w in re.split(r"[^A-Za-z0-9]+", combined_q)
-                    if len(w) >= 3
-                }
+                cue_tokens: set[str] = set()
+                for w in re.split(r"[^A-Za-z0-9]+", combined_q):
+                    if len(w) >= 3:
+                        cue_tokens.update(_stem_action_word(w))
                 for base_hit in _REAL_SOCIAL_BASELINE:
                     blob = " ".join(
                         [str(base_hit.get("name") or ""), str(base_hit.get("display_name") or "")]
@@ -1320,14 +1400,13 @@ class RoleplayHarness:
         seen_inter: set[tuple[int, int | None]] = set()
         seen_inter_ids: set[int] = set()
 
-        q_words = {
-            w.lower()
-            for w in re.split(
-                r"[^A-Za-z0-9]+",
-                player_text + " " + " ".join(c.intent + " " + (c.requires_object or "") for c in decision.action_cues),
-            )
-            if len(w) >= 3
-        }
+        q_words: set[str] = set()
+        for w in re.split(
+            r"[^A-Za-z0-9]+",
+            player_text + " " + " ".join(c.intent + " " + (c.requires_object or "") for c in decision.action_cues),
+        ):
+            if len(w) >= 3:
+                q_words.update(_stem_action_word(w))
 
         def _obj_sort_key(obj: dict[str, Any]) -> tuple[int, float]:
             blob = " ".join([str(obj.get("name") or "")] + [str(t) for t in (obj.get("tags") or [])]).lower()
@@ -1336,6 +1415,8 @@ class RoleplayHarness:
 
         nearby_sorted = sorted(list(scene.get("nearby_objects") or []), key=_obj_sort_key)
         has_obj_cue = any(bool(c.requires_object) for c in decision.action_cues)
+        if not has_obj_cue and (q_words & _OBJECT_POSTURE_VERBS):
+            has_obj_cue = True
         if not has_obj_cue:
             for obj in nearby_sorted:
                 obj_blob = " ".join([str(obj.get("name") or "")] + [str(t) for t in (obj.get("tags") or [])]).lower()
@@ -1529,12 +1610,26 @@ class RoleplayHarness:
                     _append_hit(dict(self_hit))
 
         if has_obj_cue:
-            # Object-directed turn: live scene object affordances FIRST (up to 10 slots)
-            _append_live_objects(10)
+            # Put query-matching curated social hits first (e.g. bed_woohoo, Kiss) so furniture doesn't crowd them out
+            if has_partner and is_full_catalog:
+                matched_socials = 0
+                for base_hit in baseline_sorted:
+                    if matched_socials >= 4:
+                        break
+                    if _score_baseline_social(base_hit)[0] < 0:
+                        before = len(interactions)
+                        _append_hit(dict(base_hit))
+                        if len(interactions) > before:
+                            matched_socials += 1
+            # Live scene object affordances (up to 8 slots)
+            _append_live_objects(8)
             search_cap = 18 if has_partner else 25
             for cue in decision.action_cues:
-                _add_interactions(cue.requires_object or cue.intent, 6, max_cap=search_cap)
-            _add_interactions(player_text, 8, max_cap=search_cap)
+                if cue.intent:
+                    _add_interactions(_normalize_query_text(cue.intent), 6, max_cap=search_cap)
+                if cue.requires_object:
+                    _add_interactions(cue.requires_object, 6, max_cap=search_cap)
+            _add_interactions(_normalize_query_text(player_text), 8, max_cap=search_cap)
             for obj in nearby_sorted[:4]:
                 obj_id = obj.get("object_id")
                 if obj_id is not None and int(obj_id) in objs_with_live_affs:
@@ -1549,21 +1644,20 @@ class RoleplayHarness:
                 else:
                     _add_interactions("smile chat hug flirt wave nod sit drink", 10, filter_playable=False)
         else:
-            # Social turn: query-matching curated socials FIRST so furniture never crowds them out
+            # Pure social turn: never leak furniture/seating affordances into choices
             if has_partner and is_full_catalog:
                 for base_hit in baseline_sorted:
                     if _score_baseline_social(base_hit)[0] < 0 or int(base_hit["id"]) == 13998:
                         _append_hit(dict(base_hit))
             for cue in decision.action_cues:
-                _add_interactions(cue.intent, 6, max_cap=16)
-            _add_interactions(player_text, 8, max_cap=16)
+                _add_interactions(_normalize_query_text(cue.intent), 6, max_cap=16)
+            _add_interactions(_normalize_query_text(player_text), 8, max_cap=16)
             if has_partner:
                 if is_full_catalog:
                     for base_hit in baseline_sorted:
-                        _append_hit(dict(base_hit), max_cap=21)
+                        _append_hit(dict(base_hit), max_cap=25)
                 else:
-                    _add_interactions("smile chat hug flirt wave nod sit drink", 10, filter_playable=False, max_cap=21)
-            _append_live_objects(4)
+                    _add_interactions("smile chat hug flirt wave nod sit drink", 10, filter_playable=False, max_cap=25)
 
         buffs: list[dict[str, Any]] = []
         seen_buffs: set[int] = set()
@@ -2186,18 +2280,19 @@ class RoleplayHarness:
             except Exception:  # noqa: BLE001 - older bridges may not implement hold_autonomy
                 pass
 
+        session_key = f"{persona.persona_id}__{card.card_id}"
+        store = SessionStore(session_key, self.home)
+        mem = store.load_memory()
+        history = store.recent_turns(self.config.memory.history_window)
+
         decision = await classify_turn(
             player_text,
             scene,
             self.config,
             self.llm,
             systemone=self.systemone,
+            recent_turns=[f"{t.speaker}: {t.content}" for t in history[-4:]],
         )
-
-        session_key = f"{persona.persona_id}__{card.card_id}"
-        store = SessionStore(session_key, self.home)
-        mem = store.load_memory()
-        history = store.recent_turns(self.config.memory.history_window)
 
         # Worldbook scan
         books = load_worldbooks(self.config.active_worldbooks, self.home)
@@ -2216,27 +2311,133 @@ class RoleplayHarness:
 
         # Pre-resolve candidate tuning IDs
         pre_resolved = await self._pre_resolve_catalog_live(decision)
+
+        # Resolve dynamic live appearance macros (fingerprint-cached -> 0 LLM overhead on repeat turns)
+        sims_by_id = {int(s["sim_id"]): s for s in scene_sims if s.get("sim_id")}
+        p_sim_entry = sims_by_id.get(int(p_sim_id)) or {}
+        c_sim_entry = sims_by_id.get(int(c_sim_id)) or {}
+        saved_look = load_character_look(card, self.home) or {}
+
+        c_outfit_cat = str(c_sim_entry.get("outfit_category") or "EVERYDAY").upper()
+        c_live_parts = dict(c_sim_entry.get("current_outfit_parts") or {})
+        c_parts = c_live_parts or dict(
+            (saved_look.get("outfits_by_category") or {}).get(c_outfit_cat)
+            or saved_look.get("cas_parts_by_slot")
+            or {}
+        )
+        saved_everyday_parts = {
+            str(k).lower(): int(v)
+            for k, v in (saved_look.get("cas_parts_by_slot") or {}).items()
+            if isinstance(v, (int, str)) and str(v).isdigit() and int(v) > 0
+        }
+        c_style_note = ""
+        if c_outfit_cat == "EVERYDAY" and saved_look.get("style_note"):
+            if not c_live_parts or {
+                str(k).lower(): int(v)
+                for k, v in c_live_parts.items()
+                if isinstance(v, (int, str)) and str(v).isdigit() and int(v) > 0
+            } == saved_everyday_parts:
+                c_style_note = str(saved_look.get("style_note") or "")
+        _, c_appearance, c_outfit = await describe_sim_appearance(
+            sim_name=card.name,
+            outfit_category=c_outfit_cat,
+            parts_by_slot=c_parts,
+            config=self.config,
+            llm=self.llm,
+            cache=mem.appearance_cache,
+            style_note=c_style_note,
+            physique=str(saved_look.get("physique") or ""),
+        )
+        if not c_appearance and not c_outfit and c_outfit_cat == "EVERYDAY" and not c_live_parts:
+            c_appearance = str(saved_look.get("appearance_summary") or "")
+            c_outfit = str(saved_look.get("outfit_summary") or "")
+
+        p_outfit_cat = str(p_sim_entry.get("outfit_category") or "EVERYDAY").upper()
+        p_parts = dict(p_sim_entry.get("current_outfit_parts") or {})
+        _, p_appearance, p_outfit = await describe_sim_appearance(
+            sim_name=persona.name,
+            outfit_category=p_outfit_cat,
+            parts_by_slot=p_parts,
+            config=self.config,
+            llm=self.llm,
+            cache=mem.appearance_cache,
+        )
+
+        lot_info = scene.get("lot") or {}
+        location_str = str(lot_info.get("name") or "Nearby")
+        time_str = str(lot_info.get("time_of_day") or "Afternoon")
+        if lot_info.get("sim_time_hhmm"):
+            time_str = f"{time_str} ({lot_info['sim_time_hhmm']})"
+        weather_str = _humanize_label(str(lot_info.get("weather") or "Clear"))
+        c_mood_str = _humanize_label(str(c_sim_entry.get("mood") or "Fine"), "Mood_").lower()
+        p_mood_str = _humanize_label(str(p_sim_entry.get("mood") or "Fine"), "Mood_").lower()
+        c_friend = float(c_sim_entry.get("friendship") or 0.0)
+        c_rom = float(c_sim_entry.get("romance") or 0.0)
+        if not bool(c_sim_entry.get("has_met")) and c_friend == 0.0 and c_rom == 0.0:
+            rel_label = "just met (strangers)"
+        else:
+            rel_label = f"friendship {c_friend:.0f}, romance {c_rom:.0f}"
+
+        extra_macros: dict[str, str] = {
+            "char_appearance": c_appearance,
+            "appearance": c_appearance,
+            "char_outfit": c_outfit,
+            "outfit": c_outfit,
+            "user_appearance": p_appearance,
+            "user_outfit": p_outfit,
+            "location": location_str,
+            "time": time_str,
+            "weather": weather_str,
+            "mood": c_mood_str,
+            "user_mood": p_mood_str,
+            "relationship": rel_label,
+        }
+        char_has_look_macro = bool(
+            re.search(r"\{\{(?:char_appearance|appearance|char_outfit|outfit)\}\}", card.description or "", re.IGNORECASE)
+        )
+        user_has_look_macro = bool(
+            re.search(r"\{\{(?:user_appearance|user_outfit)\}\}", persona.description or "", re.IGNORECASE)
+        )
+
         preset = load_director_preset(self.config.director_preset, self.home)
         director_block = format_director_block(
             preset,
             self.config.ui.reply_ui_mode,
             char_name=card.name,
             user_name=persona.name,
+            extra_macros=extra_macros,
         )
 
-        p_desc = _expand_macros(persona.description, card.name, persona.name)
-        c_desc = _expand_macros(card.description, card.name, persona.name)
-        c_pers = _expand_macros(card.personality, card.name, persona.name)
-        c_scen = _expand_macros(card.scenario, card.name, persona.name)
-        c_sys = _expand_macros(card.system_prompt, card.name, persona.name)
-        c_examples = _expand_macros(card.mes_example, card.name, persona.name)
-        c_first = _expand_macros(card.first_mes, card.name, persona.name)
-        c_post = _expand_macros(card.post_history_instructions, card.name, persona.name)
+        p_desc = _expand_macros(persona.description, card.name, persona.name, extra_macros=extra_macros)
+        c_desc = _expand_macros(card.description, card.name, persona.name, extra_macros=extra_macros)
+        c_pers = _expand_macros(card.personality, card.name, persona.name, extra_macros=extra_macros)
+        c_scen = _expand_macros(card.scenario, card.name, persona.name, extra_macros=extra_macros)
+        c_sys = _expand_macros(card.system_prompt, card.name, persona.name, extra_macros=extra_macros)
+        c_examples = _expand_macros(card.mes_example, card.name, persona.name, extra_macros=extra_macros)
+        c_first = _expand_macros(card.first_mes, card.name, persona.name, extra_macros=extra_macros)
+        c_post = _expand_macros(card.post_history_instructions, card.name, persona.name, extra_macros=extra_macros)
+
+        char_block_lines = [
+            f"[Character Card: {card.name}]",
+            f"Description: {c_desc}",
+        ]
+        if (c_appearance or c_outfit) and not char_has_look_macro:
+            char_block_lines.append(
+                f"Current Live Look ({c_outfit_cat.lower()}): {c_appearance or c_outfit} "
+                "(supersedes any outdated clothing in static bio)"
+            )
+        char_block_lines.append(f"Personality: {c_pers}")
+        char_block_lines.append(f"Scenario: {c_scen}")
 
         system_parts = [
             director_block,
-            self._format_player_persona_block(persona, p_desc),
-            f"[Character Card: {card.name}]\nDescription: {c_desc}\nPersonality: {c_pers}\nScenario: {c_scen}",
+            self._format_player_persona_block(
+                persona,
+                p_desc,
+                live_look="" if user_has_look_macro else (p_appearance or p_outfit),
+                outfit_category=p_outfit_cat,
+            ),
+            "\n".join(char_block_lines),
         ]
         if c_sys:
             system_parts.append(c_sys)
@@ -2365,6 +2566,20 @@ class RoleplayHarness:
                         live_validator=_live_validate_casp,
                     )
                     if gen_res.get("ok"):
+                        new_parts = gen_res.get("cas_parts_by_slot") or {}
+                        new_app = str(gen_res.get("appearance_summary") or "")
+                        new_outfit = str(gen_res.get("outfit_summary") or "")
+                        if new_parts and (new_app or new_outfit):
+                            new_fp = appearance_fingerprint(
+                                "EVERYDAY",
+                                new_parts,
+                                style_note=str(outfit_req["style_prompt"]),
+                            )
+                            mem.appearance_cache[new_fp] = {
+                                "appearance": new_app,
+                                "outfit": new_outfit,
+                                "outfit_category": "EVERYDAY",
+                            }
                         bp = build_cas_blueprint(
                             card,
                             mode="edit_existing",

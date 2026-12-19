@@ -21,6 +21,7 @@ class DirectorPreset(BaseModel):
         "Treat [Current Scene] (location, time, weather, moods, postures, and relationship stage) as physical reality: "
         "react to whether {{char}} and {{user}} just met or know each other, whether someone looks stressed, tired, or flirty, "
         "and what is actually in the room.\n"
+        "Always treat each Sim's Current Live Look and [Current Scene] as ground truth — if their live outfit differs from their static bio, describe what they are actually wearing now.\n"
         "Prioritize distinct voice, subtext, wit, body language, and emotional continuity over generic small talk or therapy-speak.\n"
         "Animations and game state run automatically in parallel — stay 100% in character and never output OOC notes, JSON, tool calls, or game IDs."
     )
@@ -42,6 +43,7 @@ class SceneMemory(BaseModel):
     beat_count: int = 0
     turns_since_summary: int = 0
     last_actions: list[str] = Field(default_factory=list)
+    appearance_cache: dict[str, dict[str, str]] = Field(default_factory=dict)
     total_prompt_tokens: int = 0
     total_completion_tokens: int = 0
 
@@ -74,6 +76,7 @@ def format_director_block(
     *,
     char_name: str = "",
     user_name: str = "",
+    extra_macros: dict[str, str] | None = None,
 ) -> str:
     if reply_ui_mode == "hud":
         length_hint = "Target 1-2 crisp paragraphs (2-4 vivid sentences) suitable for the floating chat HUD."
@@ -91,6 +94,11 @@ def format_director_block(
         block = re.sub(r"\{\{char\}\}", char_name, block, flags=re.IGNORECASE)
     if user_name:
         block = re.sub(r"\{\{user\}\}", user_name, block, flags=re.IGNORECASE)
+    if extra_macros:
+        for key, val in extra_macros.items():
+            if not key:
+                continue
+            block = re.sub(r"\{\{" + re.escape(key) + r"\}\}", lambda _m, v=str(val): v, block, flags=re.IGNORECASE)
     return block
 
 

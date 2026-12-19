@@ -4326,6 +4326,264 @@ def test_context_extract_pronouns_and_active_sim_profile(monkeypatch):
     assert by_id[2002]["occult"] == ""
 
 
+def test_context_extracts_current_outfit_parts(monkeypatch):
+    import sys
+    import types
+
+    from sims4_mcp.bridge_mod.sims4_st import context as ctx_mod
+
+    class FakeOutfitData:
+        part_ids = [101, 202, 303, 404, 999]
+        body_types = [2, 6, 7, 8, 42]  # hair, top, bottom, shoes, tights (ignored)
+
+    info = types.SimpleNamespace(
+        sim_id=1001,
+        full_name="Jane Doe",
+        age=types.SimpleNamespace(name="YOUNGADULT"),
+        gender=types.SimpleNamespace(name="FEMALE"),
+        get_sim_instance=lambda: None,
+        get_mood=lambda: types.SimpleNamespace(tuning_name="Mood_Happy"),
+        get_mood_intensity=lambda: 1,
+        get_current_outfit=lambda: (types.SimpleNamespace(name="PARTY"), 0),
+        get_outfit=lambda cat, idx: FakeOutfitData(),
+    )
+    fake_mgr = types.SimpleNamespace(
+        get=lambda sid: info if int(sid) == 1001 else None,
+        instanced_sims_gen=lambda: [],
+    )
+    fake_services = types.SimpleNamespace(
+        sim_info_manager=lambda: fake_mgr,
+        active_sim_info=lambda: info,
+    )
+    monkeypatch.setitem(sys.modules, "services", fake_services)
+
+    scene = ctx_mod.get_scene_context()
+    parts = scene["sims"][0]["current_outfit_parts"]
+    assert parts == {"hair": 101, "top": 202, "bottom": 303, "shoes": 404}
+
+
+def test_first_kiss_and_normal_kiss_sibling_adaptation(monkeypatch):
+    import sys
+    import time
+    import types
+
+    from sims4_mcp.bridge_mod.sims4_st import context as ctx_mod
+    from sims4_mcp.bridge_mod.sims4_st import executor as exec_mod
+
+    def _mk_aff(name, gid, is_super=False):
+        return types.SimpleNamespace(__name__=name, guid64=gid, is_super=is_super, cheat=False, debug=False)
+
+    aff_chat = _mk_aff("sim_Chat", 13998, is_super=True)
+    aff_kiss = _mk_aff("mixer_social_Kiss_targeted_romance_middleScore", 28612)
+    aff_first_kiss = _mk_aff("mixer_social_FirstKiss_targeted_romance_STC", 26131)
+
+    class FakeHostSI:
+        def __init__(self, target):
+            self.affordance = aff_chat
+            self.is_super = True
+            self.is_finishing = False
+            self.is_running = True
+            self.target = target
+            self.social_group = [sim_a, target]
+
+    class FakeSim:
+        def __init__(self, sid):
+            self.sim_id = sid
+            self.is_sim = True
+            self.position = types.SimpleNamespace(x=0.0, y=0.0, z=0.0)
+            self.routing_surface = 0
+            self.host_si = None
+
+        def get_all_running_and_queued_interactions(self):
+            return [self.host_si] if self.host_si else []
+
+        def push_super_affordance(self, aff, target, ctx):
+            return True
+
+    sim_a = FakeSim(1001)
+    sim_b = FakeSim(2001)
+    sim_a.host_si = FakeHostSI(sim_b)
+    info_a = types.SimpleNamespace(sim_id=1001, full_name="Nova", age="YOUNGADULT", get_sim_instance=lambda: sim_a, relationship_tracker=types.SimpleNamespace(has_bit=lambda *_: True, add_relationship_bit=lambda *_: None))
+    info_b = types.SimpleNamespace(sim_id=2001, full_name="Jane", age="YOUNGADULT", get_sim_instance=lambda: sim_b, relationship_tracker=types.SimpleNamespace(has_bit=lambda *_: True, add_relationship_bit=lambda *_: None))
+
+    gate = {"allow": {26131}}
+    aop_log = []
+
+    class FakeAOP:
+        def __init__(self, affordance, target, sa, si, **kwargs):
+            self.affordance = affordance
+
+        def test_and_execute(self, _ctx):
+            aop_log.append(("test", self.affordance.guid64))
+            return self.affordance.guid64 in gate["allow"]
+
+        def execute(self, _ctx):
+            aop_log.append(("force", self.affordance.guid64))
+            return True
+
+    class FakeMgr:
+        def __init__(self, mapping):
+            self.types = dict(mapping)
+
+        def get(self, k):
+            return self.types.get(k)
+
+    sim_mgr = FakeMgr({1001: info_a, 2001: info_b})
+    inter_mgr = FakeMgr({13998: aff_chat, 28612: aff_kiss, 26131: aff_first_kiss})
+    bit_mgr = FakeMgr({ctx_mod.BIT_HAS_MET: object()})
+
+    services_mod = types.ModuleType("services")
+    services_mod.sim_info_manager = lambda: sim_mgr
+    services_mod.get_instance_manager = lambda t: inter_mgr if t == 1 else bit_mgr
+
+    mods = {
+        "services": services_mod,
+        "sims4": types.ModuleType("sims4"),
+        "sims4.resources": types.SimpleNamespace(Types=types.SimpleNamespace(INTERACTION=1, RELATIONSHIP_BIT=2)),
+        "interactions": types.ModuleType("interactions"),
+        "interactions.aop": types.SimpleNamespace(AffordanceObjectPair=FakeAOP),
+        "interactions.context": types.SimpleNamespace(
+            InteractionContext=type(
+                "IC",
+                (),
+                {
+                    "SOURCE_SCRIPT": 4,
+                    "SOURCE_SCRIPT_WITH_USER_INTENT": 10,
+                    "__init__": lambda self, s, src, pri, insert_strategy=None: setattr(self, "source", src),
+                },
+            ),
+            QueueInsertStrategy=types.SimpleNamespace(NEXT=1, FIRST=2, LAST=0),
+        ),
+        "interactions.priority": types.SimpleNamespace(Priority=types.SimpleNamespace(Low=1, High=2, Critical=3)),
+    }
+    for k, v in mods.items():
+        monkeypatch.setitem(sys.modules, k, v)
+
+    # 1. Requesting Kiss (28612) before First Kiss adapts natively to FirstKiss (26131) without forcing
+    res1 = exec_mod.execute_sim_actions([
+        {"sim_id": 1001, "affordance_id": 28612, "target_sim_id": 2001, "intent": "kiss"},
+    ])
+    item1 = res1["results"][0]
+    assert item1["affordance_id"] == 26131
+    assert item1["adapted"] is True
+    assert item1["status"] == "mixer_queued"
+    assert aop_log == [("test", 28612), ("test", 26131)]
+
+    # 2. Requesting FirstKiss (26131) after already kissed adapts natively to Kiss (28612)
+    aop_log.clear()
+    gate["allow"] = {28612}
+    res2 = exec_mod.execute_sim_actions([
+        {"sim_id": 1001, "affordance_id": 26131, "target_sim_id": 2001, "intent": "first kiss"},
+    ])
+    item2 = res2["results"][0]
+    assert item2["affordance_id"] == 28612
+    assert item2["adapted"] is True
+    assert item2["status"] == "mixer_queued"
+    assert aop_log == [("test", 26131), ("test", 28612)]
+
+    # 3. PendingMixerQueue.tick() adapts 28612 -> 26131 natively before forcing 28612
+    aop_log.clear()
+    gate["allow"] = {26131}
+    pq = exec_mod.PendingMixerQueue(poll_interval_s=0.1)
+    pq.enqueue(1001, 2001, 28612, intent="kiss")
+    assert pq.tick(now=time.monotonic() + 0.5) == 1
+    assert aop_log == [("test", 28612), ("test", 26131)]
+
+    # 4. If BOTH fail native test, falls back to forcing requested affordance (28612)
+    aop_log.clear()
+    gate["allow"] = set()
+    res4 = exec_mod.execute_sim_actions([
+        {"sim_id": 1001, "affordance_id": 28612, "target_sim_id": 2001, "intent": "kiss"},
+    ])
+    item4 = res4["results"][0]
+    assert item4["affordance_id"] == 28612
+    assert item4["status"] == "mixer_forced"
+    assert aop_log == [("test", 28612), ("test", 26131), ("test", 28612), ("force", 28612)]
+
+
+def test_anti_sitting_autonomy_hooks_and_sources(monkeypatch):
+    import enum
+    import sys
+    import types
+
+    from sims4_mcp.bridge_mod.sims4_st import executor as exec_mod
+
+    class FakeSource(enum.IntEnum):
+        PIE_MENU = 0
+        AUTONOMY = 1
+        SCRIPT = 4
+        SOCIAL_ADJUSTMENT = 7
+        GET_COMFORTABLE = 9
+        SCRIPT_WITH_USER_INTENT = 10
+
+    class FakeAutonomyComponent:
+        def _create_get_comfortable_alarm(self, *args, **kwargs):
+            return "alarm"
+
+    class FakeSocialGroup:
+        def __init__(self, members):
+            self._contained_sims = list(members)
+
+        def __iter__(self):
+            return iter(self._contained_sims)
+
+        def _pick_worst_placed_sim(self):
+            return self._contained_sims[0]
+
+    autonomy_mod = types.ModuleType("autonomy.autonomy_component")
+    autonomy_mod.AutonomyComponent = FakeAutonomyComponent
+    group_mod = types.ModuleType("socials.group")
+    group_mod.SocialGroup = FakeSocialGroup
+    ctx_sys = types.SimpleNamespace(
+        InteractionSource=FakeSource,
+        InteractionContext=types.SimpleNamespace(
+            SOURCE_AUTONOMY=FakeSource.AUTONOMY,
+            SOURCE_GET_COMFORTABLE=FakeSource.GET_COMFORTABLE,
+            SOURCE_SOCIAL_ADJUSTMENT=FakeSource.SOCIAL_ADJUSTMENT,
+        ),
+    )
+
+    monkeypatch.setitem(sys.modules, "autonomy.autonomy_component", autonomy_mod)
+    monkeypatch.setitem(sys.modules, "socials.group", group_mod)
+    monkeypatch.setitem(sys.modules, "interactions.context", ctx_sys)
+
+    # _is_autonomous_interaction cancels GET_COMFORTABLE and seating SOCIAL_ADJUSTMENT, never user/script
+    si_comf = types.SimpleNamespace(context=types.SimpleNamespace(source=FakeSource.GET_COMFORTABLE), affordance=types.SimpleNamespace(__name__="seating_Sit"))
+    si_adj_sit = types.SimpleNamespace(context=types.SimpleNamespace(source=FakeSource.SOCIAL_ADJUSTMENT), affordance=types.SimpleNamespace(__name__="seating_Sit"), target=None)
+    si_adj_step = types.SimpleNamespace(context=types.SimpleNamespace(source=FakeSource.SOCIAL_ADJUSTMENT), affordance=types.SimpleNamespace(__name__="terrain-gohere"), target=None)
+    si_user = types.SimpleNamespace(context=types.SimpleNamespace(source=FakeSource.SCRIPT_WITH_USER_INTENT), affordance=types.SimpleNamespace(__name__="seating_Sit"))
+    si_pie = types.SimpleNamespace(context=types.SimpleNamespace(source=FakeSource.PIE_MENU), affordance=types.SimpleNamespace(__name__="seating_Sit"))
+
+    assert exec_mod._is_autonomous_interaction(si_comf) is True
+    assert exec_mod._is_autonomous_interaction(si_adj_sit) is True
+    assert exec_mod._is_autonomous_interaction(si_adj_step) is False
+    assert exec_mod._is_autonomous_interaction(si_user) is False
+    assert exec_mod._is_autonomous_interaction(si_pie) is False
+
+    # Install hooks and verify SocialGroup._pick_worst_placed_sim + _create_get_comfortable_alarm respect lock
+    exec_mod._install_autonomy_component_hooks()
+    lock = exec_mod.SceneAutonomyLock(default_seconds=60, freeze_needs=False)
+    try:
+        lock.lock_sim(1001)
+        sim_locked = types.SimpleNamespace(sim_id=1001)
+        sim_free = types.SimpleNamespace(sim_id=9999)
+        grp_locked = FakeSocialGroup([sim_locked, sim_free])
+        grp_free = FakeSocialGroup([sim_free])
+        assert grp_locked._pick_worst_placed_sim() is None
+        assert grp_free._pick_worst_placed_sim() is sim_free
+
+        comp_locked = FakeAutonomyComponent()
+        comp_locked.owner = sim_locked
+        comp_free = FakeAutonomyComponent()
+        comp_free.owner = sim_free
+        assert comp_locked._create_get_comfortable_alarm() is None
+        assert comp_free._create_get_comfortable_alarm() == "alarm"
+    finally:
+        lock.unlock_all()
+        exec_mod._uninstall_autonomy_component_hooks()
+
+
+
 
 
 

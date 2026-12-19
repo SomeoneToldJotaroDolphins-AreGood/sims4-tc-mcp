@@ -61,7 +61,7 @@ _OBJECT_HINT_WORDS = (
     "strawberry", "chrysanthemum", "bluebell", "potato", "soil",
 )
 _WALK_TO_NOUN_RE = re.compile(
-    r"\b(?:walk|go|head|stroll|wander)\s+(?:over\s+|up\s+)?to\s+(?:the\s+)?([a-z]{3,})\b",
+    r"\b(?:walk|go|head|stroll|wander|come|lead|take|bring|pull)\s+(?:(?:with\s+me|us(?:\s+both)?|her|him|them|you|over|up)\s+)*to\s+(?:the\s+)?([a-z]{3,})\b",
     re.IGNORECASE,
 )
 _WALK_TO_PRONOUN_STOP = frozenset({
@@ -81,12 +81,19 @@ _MOOD_TRIGGER_RE = re.compile(
     re.IGNORECASE,
 )
 _PLAIN_ACTION_RE = re.compile(
-    r"\b(?:(?:i|let'?s)\s+(?:(?:try|tries|tried|want|wants|lean|leans|go|going|gonna)\s+(?:in\s+)?to\s+|give\s+(?:her|him|them|you)\s+a\s+)?)"
-    r"(hug|kiss|embrace|cuddle|flirt|wave|sit|nap|sleep|drink|eat|slap|dance|hold\s+hands?|high\s*five|comfort|apologize|compliment|tell\s+a\s+joke|caress"
+    r"\b(?:(?:i|let'?s|we)\s+(?:(?:try|tries|tried|want|wants|lean|leans|go|going|gonna|start|starts|started)\s+(?:in\s+)?to\s+|give\s+(?:her|him|them|you)\s+a\s+)?)"
+    r"(hug|kiss|embrace|cuddle|snuggle|flirt|wave|sit|nap|sleep|drink|eat|slap|dance|hold\s+hands?|high\s*five|comfort|apologize|compliment|tell\s+a\s+joke|caress"
+    r"|woohoo(?:s|ed|ing)?|make\s+out|making\s+out|makeout|smooch(?:es|ed|ing)?|lie\s+down|lay\s+down|relax(?:es|ed|ing)?|get\s+in(?:to)?\s+(?:the\s+)?bed"
     r"|(?:offer|give|hand)\s+(?:(?:her|him|them|you)\s+)?a?\s*(?:rose|flower)"
-    r"|(?:walk|go|head|stroll)\s+(?:over\s+|up\s+)?to\s+(?:the\s+)?[a-z]{3,}"
+    r"|(?:walk|go|head|stroll|come|lead|take|bring|pull)\s+(?:(?:with\s+me|us(?:\s+both)?|her|him|them|you|over|up)\s+)*to\s+(?:the\s+)?[a-z]{3,}"
     r"|walk\s+(?:over(?:\s+to)?|up(?:\s+to)?|towards?|closer(?:\s+to)?|to|away)|approach|come\s+(?:over|closer|here)|step\s+(?:closer|back)|back\s+away|move\s+(?:closer|away)|stand\s+up|get\s+up|laugh|giggle|chuckle)\b"
-    r"|\b(hug|kiss|embrace|cuddle|slap|comfort|caress|approach)\s+(?:her|him|them|you)\b",
+    r"|\b(hug|kiss|embrace|cuddle|snuggle|slap|comfort|caress|approach)\s+(?:her|him|them|you)\b"
+    r"|\b((?:come|walk|go|head|stroll)\s+(?:(?:with\s+me|us(?:\s+both)?|her|him|them|you|over|up)\s+)*to\s+(?:the\s+)?[a-z]{3,})\b"
+    r"|\b(woohoo(?:ing|ed|s)?|make\s+out|making\s+out|makeout)\b",
+    re.IGNORECASE,
+)
+_RETRY_ACTION_RE = re.compile(
+    r"\b(?:try\s+(?:the\s+|that\s+)?(?:[a-z]+\s+)?again|once\s+more|do\s+(?:it|that)\s+again)\b",
     re.IGNORECASE,
 )
 
@@ -111,7 +118,10 @@ def _has_mood_trigger(text: str) -> bool:
 _COMPOUND_SPLIT_RE = re.compile(r"\s*(?:,\s*then\s+|\s+and\s+then\s+|\s+then\s+|\s+and\s+)\s*", re.IGNORECASE)
 _CLAUSE_VERB_RE = re.compile(
     r"\b(?:walk|walks|walked|walking|go|goes|going|head|heads|stroll|strolls|approach|approaches|"
-    r"sit|sits|sitting|stand|stands|standing|hug|hugs|kiss|kisses|offer|offers|give|gives|hand|hands|"
+    r"come|comes|coming|lead|leads|leading|take|takes|bring|brings|pull|pulls|"
+    r"sit|sits|sitting|stand|stands|standing|lie|lying|lay|relax|relaxing|"
+    r"hug|hugs|kiss|kisses|offer|offers|give|gives|hand|hands|"
+    r"woohoo|woohooing|woohooed|make\s+out|making\s+out|makeout|smooch|snuggle|"
     r"flirt|flirts|laugh|laughs|giggle|giggles|chuckle|chuckles|wave|waves|dance|dances|nap|naps|"
     r"sleep|sleeps|drink|drinks|eat|eats|cuddle|cuddles|embrace|embraces|caress|caresses|chat|talk|slap)\b",
     re.IGNORECASE,
@@ -122,7 +132,7 @@ def _extract_plain_action_cues(player_text: str) -> list[ActionCue]:
     cues: list[ActionCue] = []
     seen: set[str] = set()
     for match in _PLAIN_ACTION_RE.finditer(player_text):
-        span = (match.group(1) or match.group(2) or match.group(0)).strip()
+        span = (match.group(1) or match.group(2) or match.group(3) or match.group(4) or match.group(0)).strip()
         key = span.lower()
         if not span or key in seen:
             continue
@@ -138,6 +148,22 @@ def _extract_plain_action_cues(player_text: str) -> list[ActionCue]:
                 ActionCue(actor="persona", intent=c, requires_object=_infer_object_hint(c))
                 for c in verb_clauses[:3]
             ]
+    return cues
+
+
+def _extract_all_action_cues(player_text: str) -> list[ActionCue]:
+    """Extract cues from both ``*...*`` spans and outside-asterisk dialogue/text."""
+    cues = extract_action_cues(player_text)
+    seen = {c.intent.strip().lower() for c in cues if c.intent.strip()}
+    outside = _CUE_RE.sub(" ", player_text).strip()
+    if outside and len(cues) < 3:
+        for plain in _extract_plain_action_cues(outside):
+            pkey = plain.intent.strip().lower()
+            if pkey and pkey not in seen:
+                seen.add(pkey)
+                cues.append(plain)
+                if len(cues) >= 3:
+                    break
     return cues
 
 
@@ -160,11 +186,10 @@ def extract_action_cues(player_text: str) -> list[ActionCue]:
 
 def heuristic_classify(player_text: str, scene_context: dict | None = None) -> RouterDecision:
     """Fast local fallback classifier when the router model fails or returns malformed output."""
-    cues = extract_action_cues(player_text)
-    if not cues:
-        cues = _extract_plain_action_cues(player_text)
+    cues = _extract_all_action_cues(player_text)
     lower = player_text.lower()
     has_mood = _has_mood_trigger(lower)
+    is_retry = bool(_RETRY_ACTION_RE.search(player_text))
 
     if any(w in lower for w in ("love", "kiss", "propose", "break up", "heartbreak", "confess")):
         return RouterDecision(
@@ -230,6 +255,17 @@ def heuristic_classify(player_text: str, scene_context: dict | None = None) -> R
             emotional_intensity=1.6,
             reasoning="heuristic emotional/mood cue",
         )
+    if is_retry:
+        return RouterDecision(
+            interaction_type="physical_scene",
+            recommended_tier="standard",
+            needs_catalog_lookup=True,
+            needs_action=True,
+            action_cues=cues,
+            needs_state_mutation=has_mood,
+            emotional_intensity=1.5 if has_mood else 1.0,
+            reasoning="heuristic retry action",
+        )
     return RouterDecision(
         interaction_type="casual_banter",
         recommended_tier="cheap",
@@ -247,6 +283,8 @@ async def _classify_with_systemone(
     provider: ProviderConfig,
     router_tier: TierModelConfig,
     systemone: SystemOneClient,
+    *,
+    recent_turns: list[str] | None = None,
 ) -> RouterDecision:
     lot = scene_context.get("lot") or {}
     adapters = [str(a) for a in (scene_context.get("adapters") or [])]
@@ -269,6 +307,8 @@ async def _classify_with_systemone(
         ],
         "adapters": adapters,
     }
+    if recent_turns:
+        state["recent_turns"] = list(recent_turns[-4:])
     questions = {
         "interaction_type": {
             "type": "choice",
@@ -329,12 +369,11 @@ async def _classify_with_systemone(
     raw_tier = (answers.get("recommended_tier").choice if "recommended_tier" in answers else None) or "standard"
     rec_tier = raw_tier if raw_tier in _VALID_TIERS else "standard"
 
-    cues = extract_action_cues(player_text)
-    if not cues:
-        cues = _extract_plain_action_cues(player_text)
+    cues = _extract_all_action_cues(player_text)
     action_ans = answers.get("needs_action")
     action_prob = float(action_ans.noul) if (action_ans and action_ans.noul is not None) else 0.0
-    needs_action = (action_prob >= 0.5) or bool(cues)
+    is_retry = bool(_RETRY_ACTION_RE.search(player_text))
+    needs_action = (action_prob >= 0.5) or bool(cues) or is_retry
 
     score_ans = answers.get("emotional_intensity")
     intensity = float(score_ans.score) if (score_ans and score_ans.score is not None) else 0.0
@@ -372,6 +411,7 @@ async def classify_turn(
     llm: LLMClient,
     *,
     systemone: SystemOneClient | None = None,
+    recent_turns: list[str] | None = None,
 ) -> RouterDecision:
     """Classify the turn and extract action cues via Jev System One or an OpenAI-compat router LLM."""
     profile = config.current_profile()
@@ -393,6 +433,7 @@ async def classify_turn(
                 provider,
                 router_tier,
                 client,
+                recent_turns=recent_turns,
             )
         except Exception:  # noqa: BLE001 - safe fallback keeps turn responsive
             return heuristic_classify(player_text, scene_context)

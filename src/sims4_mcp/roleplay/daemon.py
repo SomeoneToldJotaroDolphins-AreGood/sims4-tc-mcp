@@ -345,12 +345,23 @@ class RoleplayDaemon:
                     appearance["facial_sliders"] = facial.decode_facial_attributes(appearance["facial_attributes_b64"])
                 except ValueError:
                     pass
+            from .appearance import format_appearance_deterministic
+
+            det_full, det_outfit = format_appearance_deterministic(
+                "EVERYDAY",
+                appearance.get("cas_parts_by_slot") or {},
+                physique=str(appearance.get("physique") or ""),
+            )
             look_payload = {
                 **appearance,
                 "source_sim_id": int(res.get("sim_id") or sim_id),
                 "source_name": str(res.get("full_name") or ""),
                 "outfit_count": int(res.get("outfit_count") or 0),
             }
+            if det_full:
+                look_payload["appearance_summary"] = det_full
+            if det_outfit:
+                look_payload["outfit_summary"] = det_outfit
             look_path = save_character_look(
                 card.card_id,
                 look_payload,
@@ -393,6 +404,21 @@ class RoleplayDaemon:
                 replace=bool(params.get("replace", False)),
                 home=self.home,
             )
+            if params.get("cas_parts_by_slot") is not None or params.get("outfits_by_category") is not None:
+                from .appearance import format_appearance_deterministic
+
+                det_full, det_outfit = format_appearance_deterministic(
+                    "EVERYDAY",
+                    updated.get("cas_parts_by_slot") or {},
+                    style_note=str(updated.get("style_note") or ""),
+                    physique=str(updated.get("physique") or ""),
+                )
+                look_path, updated = update_character_look(
+                    card,
+                    appearance_summary=det_full,
+                    outfit_summary=det_outfit,
+                    home=self.home,
+                )
             result: dict[str, Any] = {
                 "ok": True,
                 "card_id": card.card_id,

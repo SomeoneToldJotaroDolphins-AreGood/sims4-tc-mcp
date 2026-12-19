@@ -635,6 +635,9 @@ def summarize_character_look(
         "has_outfits_blob": bool(data.get("outfits_b64")),
         "has_facial_blob": bool(data.get("facial_attributes_b64")),
         "tray_preset_id": str(data.get("tray_preset_id") or card.sidecar.tray_preset or ""),
+        "appearance_summary": str(data.get("appearance_summary") or ""),
+        "outfit_summary": str(data.get("outfit_summary") or ""),
+        "style_note": str(data.get("style_note") or ""),
         "path": str(path),
     }
 
@@ -671,6 +674,9 @@ def describe_card_look_for_ai(
         "cas_parts_by_slot": dict(data.get("cas_parts_by_slot") or {}),
         "outfits_by_category": dict(data.get("outfits_by_category") or {}),
         "facial_sliders": dict(data.get("facial_sliders") or {}),
+        "appearance_summary": str(data.get("appearance_summary") or ""),
+        "outfit_summary": str(data.get("outfit_summary") or ""),
+        "style_note": str(data.get("style_note") or ""),
         "supported_outfit_categories": list(OUTFIT_CATEGORIES),
         "supported_body_type_slots": dict(BODY_TYPE_SLOTS),
     }
@@ -688,6 +694,9 @@ def update_character_look(
     cas_parts_by_slot: dict[str, Any] | None = None,
     outfits_by_category: dict[str, Any] | None = None,
     facial_sliders: dict[str, Any] | None = None,
+    appearance_summary: str | None = None,
+    outfit_summary: str | None = None,
+    style_note: str | None = None,
     replace: bool = False,
     home: Path | str | None = None,
 ) -> tuple[Path, dict[str, Any]]:
@@ -775,6 +784,22 @@ def update_character_look(
                 current["facial_attributes_b64"] = base64.b64encode(encoded).decode("ascii")
         except (ValueError, TypeError):
             pass
+
+    if appearance_summary is not None:
+        if appearance_summary.strip():
+            current["appearance_summary"] = appearance_summary.strip()
+        else:
+            current.pop("appearance_summary", None)
+    if outfit_summary is not None:
+        if outfit_summary.strip():
+            current["outfit_summary"] = outfit_summary.strip()
+        else:
+            current.pop("outfit_summary", None)
+    if style_note is not None:
+        if style_note.strip():
+            current["style_note"] = style_note.strip()
+        else:
+            current.pop("style_note", None)
 
     path = save_character_look(
         card.card_id,

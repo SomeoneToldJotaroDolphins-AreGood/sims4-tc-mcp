@@ -1127,6 +1127,56 @@ def search_catalog(
         conn.close()
 
 
+def lookup_items_by_ids(
+    item_ids: Iterable[int],
+    *,
+    kind: str | None = None,
+) -> dict[int, dict]:
+    """Batch-lookup catalog items by integer ID using a single readonly query."""
+    ids_set: set[int] = set()
+    for raw in item_ids:
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if val > 0:
+            ids_set.add(val)
+    if not ids_set:
+        return {}
+    ids = sorted(ids_set)
+
+    db_file = _db_path()
+    if not db_file.exists() or db_file.stat().st_size == 0:
+        return {}
+
+    conn = _connect(readonly=True)
+    try:
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='catalog_items'"
+        ).fetchone()
+        if has_table is None:
+            return {}
+        out: dict[int, dict] = {}
+        chunk_size = 200
+        for start in range(0, len(ids), chunk_size):
+            chunk = ids[start:start + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            sql = (
+                "SELECT kind, item_id, name, display_name, class_name, "
+                f"target_type, tags_json, meta_json, source FROM catalog_items WHERE item_id IN ({placeholders})"
+            )
+            params: list = [_to_i64(i) for i in chunk]
+            if kind:
+                sql += " AND kind = ?"
+                params.append(kind)
+            for row in conn.execute(sql, params).fetchall():
+                item = _format_row(row)
+                out[int(item["id"])] = item
+        return out
+    finally:
+        conn.close()
+
+
 _NON_PLAYABLE_INTERACTION_TOKENS = (
     "burglar",
     "interrogation",

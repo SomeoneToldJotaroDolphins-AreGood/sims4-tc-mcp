@@ -144,3 +144,63 @@ def test_new_mcp_tools_registered_and_callable(tmp_path, monkeypatch):
     disconnected = server.get_scene_context()
     assert disconnected["ok"] is False
     assert disconnected["error"] == "no_bridge_connected"
+
+
+def test_catalog_lookup_by_ids_and_diagnose_bridge_log_filtering(tmp_path, monkeypatch):
+    from sims4_mcp import config as mcp_config
+    from sims4_mcp.tuning import catalog
+
+    cache_dir = tmp_path / "lookup_cache"
+    cache_dir.mkdir(exist_ok=True)
+    monkeypatch.setenv("SIMS4_CACHE_DIR", str(cache_dir))
+
+    catalog.upsert_records([
+        {
+            "record": "casp",
+            "instance": 424242,
+            "name": "yfTop_Crop_Black",
+            "display_name": "Black Crop Top",
+            "body_type": 6,
+            "colors": ["black"],
+            "source": "vanilla:base",
+        },
+        {
+            "record": "tuning",
+            "kind": "interaction",
+            "instance": 999111,
+            "name": "sim_Chat",
+            "display_name": "Chat",
+            "source": "vanilla:base",
+        },
+    ])
+    casp_hits = catalog.lookup_items_by_ids([424242, 999111, -1, 0], kind="casp")
+    assert list(casp_hits.keys()) == [424242]
+    assert casp_hits[424242]["display_name"] == "Black Crop Top"
+    assert catalog.lookup_items_by_ids([]) == {}
+
+    mods_dir = tmp_path / "Mods"
+    st_dir = mods_dir / "Sims4ST"
+    st_dir.mkdir(parents=True)
+    log_lines = [
+        "[INFO] bridge ready",
+        "[WARN] action_failed sim=1 reason=gate",
+    ] + [
+        f"[INFO] IPC disconnected; reconnecting in 5s ({i})"
+        for i in range(60)
+    ]
+    (st_dir / "sims4_st_bridge.log").write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+
+    monkeypatch.setattr(mcp_config, "mods_dir", lambda: mods_dir)
+    monkeypatch.setattr(mcp_config, "sims4_user_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        "sims4_mcp.live_bridge.session_client.send_control_request",
+        lambda *_a, **_kw: {"ok": False},
+    )
+
+    diag = server.diagnose_bridge()
+    assert diag["bridge_log_disconnects_omitted"] == 60
+    assert diag["bridge_log_tail"] == [
+        "[INFO] bridge ready",
+        "[WARN] action_failed sim=1 reason=gate",
+    ]
+

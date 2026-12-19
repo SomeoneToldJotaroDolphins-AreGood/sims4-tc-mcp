@@ -1922,5 +1922,275 @@ def test_active_sim_persona_sync_and_pronouns(tmp_path):
     assert "Marcus Flex is a adult male (he/him)." in sys_msg_3
 
 
+def test_dynamic_appearance_macros_live_look_override_and_cache(tmp_path, monkeypatch):
+    import asyncio
+    import json
+
+    from sims4_mcp.roleplay.config import ProviderConfig, TierModelConfig
+    from sims4_mcp.roleplay.llm_client import LLMResponse
+    from sims4_mcp.roleplay.memory import SessionStore
+    from sims4_mcp.tuning import catalog
+
+    home = init_workspace(tmp_path / "st_dyn_look")
+    cfg = load_config(home)
+    cfg.active_profile = "dry_run"
+    cfg.providers["fake"] = ProviderConfig(base_url="http://127.0.0.1:9999/v1")
+    cfg.profiles["dry_run"].summarizer = TierModelConfig(provider="fake", model="tiny-sum", max_tokens=128)
+    cfg.profiles["dry_run"].cheap = TierModelConfig(provider="fake", model="writer", max_tokens=256)
+    cfg.profiles["dry_run"].standard = TierModelConfig(provider="fake", model="writer", max_tokens=256)
+
+    casp_db = {
+        100: {"id": 100, "kind": "casp", "name": "yfHair_LongWavy_DarkBrown", "display_name": "Long Wavy Dark Brown Hair", "meta": {"body_type": 2, "colors": ["brown"]}},
+        200: {"id": 200, "kind": "casp", "name": "yfTop_EP08CropTop_Black", "display_name": "yfTop_CropTop_Black", "meta": {"body_type": 6, "colors": ["black"]}},
+        300: {"id": 300, "kind": "casp", "name": "yfBottom_MiniSkirt_Red", "display_name": "yfBottom_MiniSkirt_Red", "meta": {"body_type": 7, "colors": ["red"]}},
+        400: {"id": 400, "kind": "casp", "name": "yfShoes_Heels_Black", "display_name": "yfShoes_Heels_Black", "meta": {"body_type": 8, "colors": ["black"]}},
+        500: {"id": 500, "kind": "casp", "name": "yfBody_Swimsuit_Blue", "display_name": "yfBody_Swimsuit_Blue", "meta": {"body_type": 5, "colors": ["blue"]}},
+    }
+    monkeypatch.setattr(catalog, "lookup_items_by_ids", lambda ids, kind=None: {int(i): casp_db[int(i)] for i in ids if int(i) in casp_db})
+
+    (home / "characters" / "jane_doe.json").write_text(
+        json.dumps({
+            "spec": "chara_card_v2",
+            "data": {
+                "name": "Jane Doe",
+                "description": "Static bio says cozy cream cardigan over denim jeans. Mood={{mood}}, Place={{location}}.",
+                "personality": "Warm",
+                "scenario": "Talking",
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    scene_state = {
+        "ok": True,
+        "active_sim_id": 1001,
+        "lot": {"name": "Cabana", "venue": "Residential", "time_of_day": "Evening", "sim_time_hhmm": "20:00", "weather": "Clear"},
+        "sims": [
+            {
+                "sim_id": 1001,
+                "name": "Nova Curious",
+                "age": "YOUNGADULT",
+                "gender": "FEMALE",
+                "mood": "Mood_Flirty",
+                "posture": "Standing",
+                "is_active": True,
+                "outfit_category": "EVERYDAY",
+                "current_outfit_parts": {"hair": 100},
+            },
+            {
+                "sim_id": 2001,
+                "name": "Jane Doe",
+                "age": "YOUNGADULT",
+                "gender": "FEMALE",
+                "mood": "Mood_Happy",
+                "posture": "Standing",
+                "is_active": False,
+                "friendship": 25.0,
+                "romance": 10.0,
+                "has_met": True,
+                "outfit_category": "PARTY",
+                "current_outfit_parts": {"hair": 100, "top": 200, "bottom": 300, "shoes": 400},
+            },
+        ],
+        "nearby_objects": [],
+        "adapters": [],
+    }
+
+    class FakeBridge:
+        async def call_async(self, method, params=None, timeout=6.0):
+            if method == "get_scene_context":
+                return scene_state
+            return {"ok": True}
+
+    calls: list[tuple[str, str]] = []
+
+    class FakeLLM:
+        async def chat(self, *, provider, tier, messages, tools=None, response_format=None):
+            calls.append((tier.model, messages[0]["content"]))
+            if tier.model == "tiny-sum":
+                return LLMResponse(
+                    content=json.dumps({
+                        "appearance": "Long wavy brown hair, wearing a black crop top, red mini skirt, and black heels.",
+                        "outfit": "black crop top, red mini skirt, and black heels",
+                    }),
+                    model="tiny-sum",
+                )
+            return LLMResponse(content="*Smiles.* \"Hey there.\"", model="writer")
+
+    harness = RoleplayHarness(cfg, FakeBridge(), home=home, llm=FakeLLM())
+
+    # Turn 1: summarizer runs for Jane (PARTY) and Nova (hair only)
+    asyncio.run(harness.process_turn("Hi!", target_sim_id=2001, suppress_game_reply=True))
+    sum_calls_1 = sum(1 for m, _ in calls if m == "tiny-sum")
+    assert sum_calls_1 == 2
+    sys_msg_1 = [c for m, c in calls if m == "writer"][-1]
+    assert "Mood=happy, Place=Cabana." in sys_msg_1
+    assert "Current Live Look (party): Long wavy brown hair, wearing a black crop top, red mini skirt, and black heels." in sys_msg_1
+    assert "supersedes any outdated clothing in static bio" in sys_msg_1
+
+    # Turn 2: identical outfits -> 0 summarizer LLM calls (fingerprint cache hit!)
+    calls.clear()
+    asyncio.run(harness.process_turn("Still looking good!", target_sim_id=2001, suppress_game_reply=True))
+    assert sum(1 for m, _ in calls if m == "tiny-sum") == 0
+    mem = SessionStore("default__jane_doe", home).load_memory()
+    assert len(mem.appearance_cache) == 2
+
+    # Turn 3: outfit changes to SWIMWEAR -> summarizer runs exactly once for the new outfit
+    scene_state["sims"][1]["outfit_category"] = "SWIMWEAR"
+    scene_state["sims"][1]["current_outfit_parts"] = {"hair": 100, "full_body": 500}
+    calls.clear()
+    asyncio.run(harness.process_turn("Pool time?", target_sim_id=2001, suppress_game_reply=True))
+    assert sum(1 for m, _ in calls if m == "tiny-sum") == 1
+
+    # Explicit {{char_outfit}} macro suppresses duplicate Current Live Look line
+    (home / "characters" / "jane_doe.json").write_text(
+        json.dumps({
+            "spec": "chara_card_v2",
+            "data": {
+                "name": "Jane Doe",
+                "description": "Currently wearing {{char_outfit}}.",
+                "personality": "Warm",
+                "scenario": "Talking",
+            },
+        }),
+        encoding="utf-8",
+    )
+    calls.clear()
+    asyncio.run(harness.process_turn("Nice!", target_sim_id=2001, suppress_game_reply=True))
+    sys_msg_4 = [c for m, c in calls if m == "writer"][-1]
+    assert "Currently wearing black crop top, red mini skirt, and black heels." in sys_msg_4
+    assert "supersedes any outdated clothing in static bio" not in sys_msg_4
+
+
+def test_daemon_save_look_persists_appearance_summary(tmp_path, monkeypatch):
+    import asyncio
+    import json
+
+    from sims4_mcp.roleplay.cards import find_character_card, load_character_look
+    from sims4_mcp.roleplay.daemon import RoleplayDaemon
+    from sims4_mcp.tuning import catalog
+
+    home = init_workspace(tmp_path / "st_save_look_sum")
+    casp_db = {
+        111: {"id": 111, "kind": "casp", "name": "yfHair_Bob_Auburn", "display_name": "Auburn Bob Hair", "meta": {"body_type": 2, "colors": ["auburn"]}},
+        222: {"id": 222, "kind": "casp", "name": "yfTop_Jacket_Leather_Black", "display_name": "Black Leather Jacket", "meta": {"body_type": 6, "colors": ["black"]}},
+    }
+    monkeypatch.setattr(catalog, "lookup_items_by_ids", lambda ids, kind=None: {int(i): casp_db[int(i)] for i in ids if int(i) in casp_db})
+
+    daemon = RoleplayDaemon(home=home)
+
+    async def fake_rpc(method, params=None, timeout=6.0):
+        if method == "capture_sim_appearance":
+            return {
+                "ok": True,
+                "sim_id": 2001,
+                "full_name": "Jane Doe",
+                "outfit_count": 1,
+                "appearance": {
+                    "physique": "0.0,0.2,0.1,0.0,0.0,0.0",
+                    "cas_parts_by_slot": {"hair": 111, "top": 222},
+                },
+            }
+        return {"ok": True}
+
+    daemon.hub.rpc = fake_rpc  # type: ignore[method-assign]
+    res = asyncio.run(daemon.handle_control("daemon.save_look", {"sim_id": 2001, "card_id": "jane_doe"}))
+    assert res and res["ok"] is True
+    assert "auburn bob hair" in res["summary"]["appearance_summary"]
+    assert "black leather jacket" in res["summary"]["outfit_summary"]
+    saved = load_character_look(find_character_card("jane_doe", home), home)
+    assert saved is not None
+    assert "black leather jacket" in saved["outfit_summary"]
+
+
+def test_first_time_action_recognition_and_no_social_turn_sitting(tmp_path, monkeypatch):
+    from sims4_mcp.roleplay.harness import _normalize_query_text
+    from sims4_mcp.tuning import catalog
+
+    # 1. Mixed *action* + spoken movement cue extracts BOTH giggle and bed cue
+    d_bed = heuristic_classify('*I giggle* "I won\'t, come with me to the bed."')
+    assert d_bed.needs_action is True
+    assert len(d_bed.action_cues) >= 2
+    assert any(c.requires_object == "bed" for c in d_bed.action_cues)
+
+    # 2. Inflected woohooing cue + OOC woohoo + OOC retry never get gate-skipped
+    d_woohoo = heuristic_classify("*I lead us both to the bed, we start... woohooing immediately.*")
+    assert d_woohoo.needs_action is True
+    assert any(c.requires_object == "bed" for c in d_woohoo.action_cues)
+    assert "woohoo" in _normalize_query_text("we start woohooing immediately").lower().split()
+
+    d_ooc_woohoo = heuristic_classify("ooc: well woohoo?")
+    assert d_ooc_woohoo.needs_action is True
+
+    d_retry = heuristic_classify("ooc: once more please")
+    assert d_retry.needs_action is True
+
+    d_retry_kiss = heuristic_classify("ooc: try the kiss again")
+    assert d_retry_kiss.needs_action is True
+
+    # 3. _gather_jev_action_candidates includes bed_woohoo AND Walk Over to Bed on first turn,
+    #    and never leaks seating_Sit on pure social turns.
+    home = init_workspace(tmp_path / "st_action_polish")
+    cfg = load_config(home)
+    harness = RoleplayHarness(cfg, BridgeRPCClient(), home=home)
+    monkeypatch.setattr(catalog, "catalog_status", lambda: {"indexed": True, "items": 5000})
+    monkeypatch.setattr(catalog, "search_catalog", lambda *_a, **_kw: {"count": 0, "results": []})
+
+    scene = {
+        "nearby_objects": [
+            {
+                "object_id": 7001,
+                "name": "object_bedDouble_01",
+                "tags": ["func_bed"],
+                "distance": 2.0,
+                "affordances": [{"id": 31564, "name": "seating_Sit"}, {"id": 13099, "name": "bed_woohoo"}],
+            },
+            {
+                "object_id": 7002,
+                "name": "object_chair_01",
+                "tags": ["func_chair"],
+                "distance": 1.0,
+                "affordances": [{"id": 31565, "name": "seating_Sit_Chair"}],
+            },
+        ]
+    }
+
+    woo_inters, _ = harness._gather_jev_action_candidates(
+        player_text="*I lead us both to the bed, we start... woohooing immediately.*",
+        scene=scene,
+        decision=d_woohoo,
+        actor_age="YOUNGADULT",
+        has_partner=True,
+    )
+    woo_ids = {int(h["id"]) for h in woo_inters}
+    assert 13099 in woo_ids  # bed_woohoo
+    assert any(h.get("action_type") == "walk_to_object" and h.get("_target_object_id") == 7001 for h in woo_inters)
+
+    # Pure social turn: NO chair/bench/bed seating_Sit affordances leaked
+    social_inters, _ = harness._gather_jev_action_candidates(
+        player_text="*I kiss her*",
+        scene=scene,
+        decision=heuristic_classify("*I kiss her*"),
+        actor_age="YOUNGADULT",
+        has_partner=True,
+    )
+    social_ids = {int(h["id"]) for h in social_inters}
+    assert 31564 not in social_ids
+    assert 31565 not in social_ids
+    assert 28612 in social_ids  # Kiss
+
+    # Implicit posture turn ("*I sit down*" without naming chair) STILL pulls live seating
+    sit_inters, _ = harness._gather_jev_action_candidates(
+        player_text="*I sit down*",
+        scene=scene,
+        decision=heuristic_classify("*I sit down*"),
+        actor_age="YOUNGADULT",
+        has_partner=True,
+    )
+    sit_ids = {int(h["id"]) for h in sit_inters}
+    assert 31564 in sit_ids or 31565 in sit_ids
+
+
+
 
 
