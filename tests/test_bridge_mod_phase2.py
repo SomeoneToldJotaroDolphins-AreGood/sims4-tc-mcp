@@ -3418,6 +3418,174 @@ def test_filter_valid_affordances_walk_to_sim_and_self_stand(monkeypatch):
     assert res_stand_rec["adapted"] is True
 
 
+def test_attractor_point_ignored_sit_intimate_skipped_and_walk_away_routing(monkeypatch):
+    import sys
+    import types
+
+    from sims4_mcp.bridge_mod.sims4_st import executor as exec_mod
+
+    class FakeVec3:
+        def __init__(self, x, y, z):
+            self.x = float(x)
+            self.y = float(y)
+            self.z = float(z)
+
+    class FakeTerrainPoint:
+        @classmethod
+        def create_for_position_and_orientation(cls, pos, routing_surface):
+            return types.SimpleNamespace(position=pos, routing_surface=routing_surface, is_terrain=True)
+
+    class FakePickInfo:
+        def __init__(self, pick_type=0, target=None, location=None, routing_surface=None):
+            self.pick_type = pick_type
+            self.target = target
+            self.location = location
+            self.routing_surface = routing_surface
+
+    class FakePickType:
+        PICK_TERRAIN = 6
+        PICK_FLOOR = 5
+
+    class FakeInteractionContext:
+        SOURCE_SCRIPT = 1
+        SOURCE_SCRIPT_WITH_USER_INTENT = 2
+
+        def __init__(self, sim, source, priority, insert_strategy=None, pick=None):
+            self.sim = sim
+            self.source = source
+            self.priority = priority
+            self.insert_strategy = insert_strategy
+            self.pick = pick
+
+    services_mod = types.ModuleType("services")
+    monkeypatch.setitem(sys.modules, "services", services_mod)
+
+    sims4_pkg = types.ModuleType("sims4")
+    resources_mod = types.ModuleType("sims4.resources")
+    resources_mod.Types = types.SimpleNamespace(INTERACTION=1, RELATIONSHIP_BIT=2)
+    math_mod = types.ModuleType("sims4.math")
+    math_mod.Vector3 = FakeVec3
+    sims4_pkg.resources = resources_mod
+    sims4_pkg.math = math_mod
+    monkeypatch.setitem(sys.modules, "sims4", sims4_pkg)
+    monkeypatch.setitem(sys.modules, "sims4.resources", resources_mod)
+    monkeypatch.setitem(sys.modules, "sims4.math", math_mod)
+
+    inter_pkg = types.ModuleType("interactions")
+    prio_mod = types.ModuleType("interactions.priority")
+    prio_mod.Priority = types.SimpleNamespace(Low=1, High=2, Critical=3)
+    ctx_mod = types.ModuleType("interactions.context")
+    ctx_mod.InteractionContext = FakeInteractionContext
+    ctx_mod.QueueInsertStrategy = types.SimpleNamespace(NEXT=1, FIRST=2, LAST=3)
+    inter_pkg.priority = prio_mod
+    inter_pkg.context = ctx_mod
+    monkeypatch.setitem(sys.modules, "interactions", inter_pkg)
+    monkeypatch.setitem(sys.modules, "interactions.priority", prio_mod)
+    monkeypatch.setitem(sys.modules, "interactions.context", ctx_mod)
+
+    terrain_mod = types.ModuleType("objects.terrain")
+    terrain_mod.TerrainPoint = FakeTerrainPoint
+    objects_pkg = types.ModuleType("objects")
+    objects_pkg.terrain = terrain_mod
+    monkeypatch.setitem(sys.modules, "objects", objects_pkg)
+    monkeypatch.setitem(sys.modules, "objects.terrain", terrain_mod)
+
+    pick_mod = types.ModuleType("server.pick_info")
+    pick_mod.PickInfo = FakePickInfo
+    pick_mod.PickType = FakePickType
+    server_pkg = types.ModuleType("server")
+    server_pkg.pick_info = pick_mod
+    monkeypatch.setitem(sys.modules, "server", server_pkg)
+    monkeypatch.setitem(sys.modules, "server.pick_info", pick_mod)
+
+    # 1. _find_object_for_action skips object_AttractorPoint and default_jig
+    attractor = types.SimpleNamespace(
+        id=1, is_sim=False, position=FakeVec3(0.5, 0.0, 0.0), routing_surface=("world", 0),
+        definition=types.SimpleNamespace(name="object_AttractorPoint"), get_tags=lambda: (), parts=(), in_use=False,
+    )
+    jig = types.SimpleNamespace(
+        id=2, is_sim=False, position=FakeVec3(0.6, 0.0, 0.0), routing_surface=("world", 0),
+        definition=types.SimpleNamespace(name="default_jig"), get_tags=lambda: (), parts=(), in_use=False,
+    )
+    bench = types.SimpleNamespace(
+        id=3, is_sim=False, position=FakeVec3(2.0, 0.0, 0.0), routing_surface=("world", 0),
+        definition=types.SimpleNamespace(name="object_sitDecoBenchCE3x1_01"), get_tags=lambda: (), parts=(), in_use=False,
+    )
+    actor = types.SimpleNamespace(sim_id=1001, is_sim=True, position=FakeVec3(0.0, 0.0, 0.0), forward=FakeVec3(1.0, 0.0, 0.0), routing_surface=("world", 0))
+    services_mod.object_manager = lambda: {1: attractor, 2: jig, 3: bench}
+    assert exec_mod._find_object_for_action(actor, target_object_tag="object") is bench
+    services_mod.object_manager = lambda: {1: attractor, 2: jig}
+    assert exec_mod._find_object_for_action(actor, target_object_tag="object") is None
+
+    # 2. _find_live_object_affordances skips generic_SitIntimate when sitting normally
+    aff_intimate = types.SimpleNamespace(guid64=13441, __name__="generic_SitIntimate", cheat=False, debug=False)
+    aff_sit = types.SimpleNamespace(guid64=31564, __name__="seating_Sit", cheat=False, debug=False)
+    bench.super_affordances = lambda: [aff_intimate, aff_sit]
+    live_sit = exec_mod._find_live_object_affordances(actor, bench, intent="sit on bench")
+    assert [a.guid64 for a in live_sit] == [31564]
+
+    # 3. walk_away_from_sim routes farther from target_sim via terrain-gohere and never falls back to sim_Chat
+    aff_chat = types.SimpleNamespace(guid64=13998, __name__="sim_Chat", is_super=True, cheat=False, debug=False)
+    aff_gonear = types.SimpleNamespace(guid64=77365, __name__="terrain-gonear", is_super=True, cheat=False, debug=False)
+    aff_gohere = types.SimpleNamespace(guid64=14410, __name__="terrain-gohere", is_super=True, cheat=False, debug=False)
+    aff_map = {13998: aff_chat, 77365: aff_gonear, 14410: aff_gohere}
+
+    pushed = []
+    fail_terrain = [False]
+
+    class _Reject:
+        def __init__(self, reason):
+            self.test_result = types.SimpleNamespace(reason=reason)
+
+        def __bool__(self):
+            return False
+
+    class _Sim:
+        def __init__(self, sim_id, pos, fwd):
+            self.sim_id = sim_id
+            self.is_sim = True
+            self.position = pos
+            self.forward = fwd
+            self.routing_surface = ("world", 0)
+            self.parts = ()
+            self.sim_info = None
+
+        def get_all_running_and_queued_interactions(self):
+            return []
+
+        def push_super_affordance(self, affordance, target, context):
+            pushed.append((affordance.guid64, target))
+            if fail_terrain[0] and affordance.guid64 in (14410, 77365):
+                return _Reject("routing_blocked")
+            return True
+
+    sim_a = _Sim(1001, FakeVec3(1.0, 0.0, 0.0), FakeVec3(1.0, 0.0, 0.0))
+    sim_b = _Sim(2002, FakeVec3(0.0, 0.0, 0.0), FakeVec3(1.0, 0.0, 0.0))
+    info_a = types.SimpleNamespace(sim_id=1001, first_name="Nova", last_name="Curious", age=types.SimpleNamespace(name="YOUNGADULT"), get_sim_instance=lambda: sim_a)
+    info_b = types.SimpleNamespace(sim_id=2002, first_name="Jane", last_name="Doe", age=types.SimpleNamespace(name="YOUNGADULT"), get_sim_instance=lambda: sim_b)
+    sim_a.sim_info = info_a
+    sim_b.sim_info = info_b
+    services_mod.sim_info_manager = lambda: types.SimpleNamespace(get=lambda sid: {1001: info_a, 2002: info_b}.get(sid))
+    services_mod.get_instance_manager = lambda _t: types.SimpleNamespace(get=lambda aid: aff_map.get(int(aid)), types=aff_map)
+
+    res_away = exec_mod.execute_sim_actions([
+        {"sim_id": 1001, "target_sim_id": 2002, "affordance_id": 14410, "action_type": "walk_away_from_sim", "intent": "I walk away"}
+    ])["results"][0]
+    assert res_away["status"] == "queued"
+    assert res_away["affordance_id"] == 14410
+    dest_pos = pushed[0][1].position
+    assert (dest_pos.x ** 2 + dest_pos.z ** 2) ** 0.5 > 1.0
+
+    fail_terrain[0] = True
+    pushed.clear()
+    res_away_fail = exec_mod.execute_sim_actions([
+        {"sim_id": 1001, "target_sim_id": 2002, "affordance_id": 14410, "action_type": "walk_away_from_sim", "intent": "I walk away"}
+    ])["results"][0]
+    assert res_away_fail["status"] == "failed"
+    assert res_away_fail["fallback_used"] is False
+    assert all(gid != 13998 for gid, _ in pushed)
+
+
 
 
 

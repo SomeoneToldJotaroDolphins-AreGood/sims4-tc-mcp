@@ -438,3 +438,14 @@ def test_is_playable_interaction_hit_filters_animal_debug_and_terrain_noise():
     for hit in good_hits:
         assert catalog.is_playable_interaction_hit(hit, actor_age="YOUNGADULT", query_text="sit stand chat") is True, hit["name"]
 
+
+def test_is_playable_filters_beeswarm_terrain_and_cooldown_buffs():
+    for bad in (
+        {"id": 190211, "name": "beeSwarm_Self_Attack_Laugh", "display_name": "Laugh Maniacally", "class": "SuperInteraction", "tags": ["Actor", "Object"]},
+        {"id": 129589, "name": "terrain-sitHere_andChat", "display_name": "Sit and Chat Here", "class": "GoHereSuperInteraction", "tags": ["Actor", "Object"]},
+    ):
+        assert catalog.is_playable_interaction_hit(bad, actor_age="YOUNGADULT", query_text="I laugh sit") is False, bad["name"]
+
+    assert catalog.is_playable_buff_hit({"id": 215939, "name": "buff_Sim_Social_Hug_Cooldown"}, query_text="I hug you") is False
+    assert catalog.is_playable_buff_hit({"id": 10655, "name": "Buff_CoreSocial_Happy"}, query_text="I hug you") is True
+

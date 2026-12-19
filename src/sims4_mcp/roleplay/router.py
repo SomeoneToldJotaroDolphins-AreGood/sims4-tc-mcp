@@ -71,7 +71,7 @@ _MOOD_TRIGGER_RE = re.compile(
 _PLAIN_ACTION_RE = re.compile(
     r"\b(?:(?:i|let'?s)\s+(?:(?:try|tries|tried|want|wants|lean|leans|go|going|gonna)\s+(?:in\s+)?to\s+|give\s+(?:her|him|them|you)\s+a\s+)?)"
     r"(hug|kiss|embrace|cuddle|flirt|wave|sit|nap|sleep|drink|eat|slap|dance|hold\s+hands?|high\s*five|comfort|apologize|compliment|tell\s+a\s+joke|caress|offer\s+a?\s*rose"
-    r"|walk\s+(?:over(?:\s+to)?|up(?:\s+to)?|towards?|closer(?:\s+to)?|to)|approach|come\s+(?:over|closer|here)|step\s+closer|move\s+closer|stand\s+up|get\s+up)\b"
+    r"|walk\s+(?:over(?:\s+to)?|up(?:\s+to)?|towards?|closer(?:\s+to)?|to|away)|approach|come\s+(?:over|closer|here)|step\s+(?:closer|back)|back\s+away|move\s+(?:closer|away)|stand\s+up|get\s+up|laugh|giggle|chuckle)\b"
     r"|\b(hug|kiss|embrace|cuddle|slap|comfort|caress|approach)\s+(?:her|him|them|you)\b",
     re.IGNORECASE,
 )

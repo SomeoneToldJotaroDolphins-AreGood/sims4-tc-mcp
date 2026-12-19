@@ -20,6 +20,12 @@ _WALK_TO_SIM_PHRASES = (
     "step closer", "move closer", "come closer", "come over",
     "walk over", "walk up", "walk toward", "walk to",
 )
+_WALK_AWAY_PHRASES = (
+    "walk away", "step back", "back away", "move away", "pull away", "pull back",
+)
+_IGNORED_ACTION_OBJECTS = (
+    "attractorpoint", "default_jig", "func_jig", "func_spawner", "social_jig",
+)
 _EXPLICIT_SOCIAL_VERBS = frozenset((
     "hug", "embrace", "cuddle", "kiss", "smooch", "makeout", "flirt", "wink",
     "seduc", "compliment", "flatter", "joke", "laugh", "wave", "greet",
@@ -910,6 +916,10 @@ def _find_object_for_action(sim, target_object_id=None, target_object_tag=None, 
                 tag_names.append(_resolve_tag_name(t))
         except Exception:
             pass
+        if any(bad in oname for bad in _IGNORED_ACTION_OBJECTS):
+            continue
+        if any(bad in tn for tn in tag_names for bad in _IGNORED_ACTION_OBJECTS):
+            continue
         tag_hit = False
         for tok in search_tokens:
             if tok in oname or any(tok in tn for tn in tag_names):
@@ -1095,8 +1105,39 @@ def _compute_approach_position(sim, target_sim, standoff=1.1):
     return _make_vector3(tx, ty, tz, template=tpos)
 
 
-def _make_terrain_point_and_pick(sim, target_sim, pick_type):
-    pos = _compute_approach_position(sim, target_sim)
+def _compute_retreat_position(sim, target_sim, retreat_dist=3.5):
+    tpos = getattr(target_sim, "position", None)
+    if tpos is None:
+        return None
+    spos = getattr(sim, "position", None)
+    tx = float(getattr(tpos, "x", 0.0))
+    ty = float(getattr(tpos, "y", 0.0))
+    tz = float(getattr(tpos, "z", 0.0))
+    dist_r = float(retreat_dist)
+    if spos is not None:
+        dx = float(getattr(spos, "x", tx)) - tx
+        dz = float(getattr(spos, "z", tz)) - tz
+        dist = math.sqrt(dx * dx + dz * dz)
+        if dist >= 0.2:
+            scale = max(dist_r, dist + 2.0) / dist
+            return _make_vector3(tx + dx * scale, ty, tz + dz * scale, template=tpos)
+    fwd = getattr(target_sim, "forward", None)
+    if fwd is not None:
+        fx = -float(getattr(fwd, "x", 0.0))
+        fz = -float(getattr(fwd, "z", 0.0))
+        flen = math.sqrt(fx * fx + fz * fz)
+        if flen > 0.0001:
+            scale = dist_r / flen
+            return _make_vector3(tx + fx * scale, ty, tz + fz * scale, template=tpos)
+    return _make_vector3(tx + dist_r, ty, tz, template=tpos)
+
+
+def _make_terrain_point_and_pick(sim, target_sim, pick_type, retreat=False):
+    pos = (
+        _compute_retreat_position(sim, target_sim)
+        if retreat
+        else _compute_approach_position(sim, target_sim)
+    )
     if pos is None:
         return None, None
     routing_surface = getattr(target_sim, "routing_surface", None) or getattr(sim, "routing_surface", None)
@@ -1138,11 +1179,16 @@ def _make_terrain_point_and_pick(sim, target_sim, pick_type):
     return terrain_pt, pick
 
 
-def _dispatch_walk_to_sim(sim, target_sim, inter_mgr, priority_name="high", insert_name="next"):
+def _dispatch_walk_to_sim(sim, target_sim, inter_mgr, priority_name="high", insert_name="next", retreat=False):
     if inter_mgr is None or target_sim is None:
         return False, "failed", "walk_unavailable", None
+    order = (
+        (TERRAIN_GOHERE_AFFORDANCE_ID, TERRAIN_GONEAR_AFFORDANCE_ID)
+        if retreat
+        else (TERRAIN_GONEAR_AFFORDANCE_ID, TERRAIN_GOHERE_AFFORDANCE_ID)
+    )
     aff_cands = []
-    for cid in (TERRAIN_GONEAR_AFFORDANCE_ID, TERRAIN_GOHERE_AFFORDANCE_ID):
+    for cid in order:
         cand = inter_mgr.get(cid)
         if cand is not None:
             aff_cands.append(cand)
@@ -1158,7 +1204,7 @@ def _dispatch_walk_to_sim(sim, target_sim, inter_mgr, priority_name="high", inse
     last_reason = None
     for aff in aff_cands:
         for ptype in pick_types:
-            terrain_pt, pick = _make_terrain_point_and_pick(sim, target_sim, ptype)
+            terrain_pt, pick = _make_terrain_point_and_pick(sim, target_sim, ptype, retreat=retreat)
             if terrain_pt is None:
                 last_reason = "terrain_point_unavailable"
                 continue
@@ -1172,6 +1218,25 @@ def _dispatch_walk_to_sim(sim, target_sim, inter_mgr, priority_name="high", inse
                 return True, "queued", None, aff
             last_reason = _reject_reason(res, "push_rejected")
     return False, "failed", last_reason or "walk_unavailable", None
+
+
+def _is_walk_away_action(act, aff_id, affordance, has_other_target_sim):
+    if not has_other_target_sim:
+        return False
+    act_type = str(act.get("action_type") or "").lower()
+    if act_type == "walk_away_from_sim":
+        return True
+    intent = str(act.get("intent") or "").strip().lower()
+    has_away_phrase = any(phrase in intent for phrase in _WALK_AWAY_PHRASES) if intent else False
+    try:
+        aid_int = int(aff_id or 0)
+    except (TypeError, ValueError):
+        aid_int = 0
+    if aid_int == TERRAIN_GOHERE_AFFORDANCE_ID and act_type != "walk_to_sim" and has_away_phrase:
+        return True
+    if affordance is None and has_away_phrase:
+        return True
+    return False
 
 
 def _is_walk_to_sim_action(act, aff_id, affordance, has_other_target_sim):
@@ -2003,6 +2068,12 @@ def _find_live_object_affordances(sim, target, requested_affordance=None, intent
         lname = aname.lower()
         if any(bad in lname for bad in ("debug", "cheat", "setashead", "putdown", "moveaway", "destroy", "upgrade", "repair")):
             continue
+        if (
+            ("sitintimate" in lname or "sittogether" in lname or "generic_sit" in lname)
+            and "intimate" not in desired_raw
+            and "cuddle" not in desired_raw
+        ):
+            continue
         aff_tokens = _split_tokens(aname)
         aff_token_set = set(aff_tokens)
         if desired_verbs and not any(v in aff_token_set or any(v in tok for tok in aff_tokens) for v in desired_verbs):
@@ -2349,6 +2420,72 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
         req_aff_name = getattr(orig_affordance, "__name__", "") if orig_affordance is not None else ""
         missing_obj = bool((target_obj_id or target_obj_tag) and target is None)
         last_reason = None
+
+        # Route away from another Sim for walk-away / step-back actions without falling back to sim_Chat.
+        is_walk_away = _is_walk_away_action(act, aff_id, affordance, has_other_target_sim)
+        if is_walk_away:
+            ok_away, status_away, away_reason, used_away_aff = _dispatch_walk_to_sim(
+                sim,
+                target_sim_obj,
+                inter_mgr,
+                priority_name=priority_name,
+                insert_name=insert_name,
+                retreat=True,
+            )
+            if ok_away:
+                used_away_gid = int(getattr(used_away_aff, "guid64", 0) or 0)
+                away_entry = {
+                    "sim_id": sim_id,
+                    "target_sim_id": int(target_sim_id),
+                    "affordance_id": used_away_gid,
+                    "affordance": getattr(used_away_aff, "__name__", ""),
+                    "status": status_away,
+                    "fallback_used": False,
+                }
+                if sim_name:
+                    away_entry["sim_name"] = sim_name
+                if target_sim_name:
+                    away_entry["target_sim_name"] = target_sim_name
+                try:
+                    req_aid_int = int(aff_id or 0)
+                except (TypeError, ValueError):
+                    req_aid_int = 0
+                if req_aid_int and req_aid_int != used_away_gid:
+                    away_entry["adapted"] = True
+                    away_entry["requested_affordance_id"] = aff_id
+                    if req_aff_name:
+                        away_entry["requested_affordance"] = req_aff_name
+                    away_entry["adapt_reason"] = "affordance_unavailable" if affordance is None else "walk_away_routing"
+                results.append(away_entry)
+                continue
+            last_reason = away_reason
+            err_entry = {
+                "sim_id": sim_id,
+                "target_sim_id": int(target_sim_id),
+                "requested_affordance_id": aff_id,
+                "status": "failed",
+                "reason": last_reason or "walk_unavailable",
+                "fallback_used": False,
+            }
+            if sim_name:
+                err_entry["sim_name"] = sim_name
+            if target_sim_name:
+                err_entry["target_sim_name"] = target_sim_name
+            if req_aff_name:
+                err_entry["requested_affordance"] = req_aff_name
+            log_warn(
+                "action_failed sim={} target_sim={} aff={}({}) loaded={} intent={} reason={}".format(
+                    sim_id,
+                    int(target_sim_id),
+                    req_aff_name,
+                    aff_id,
+                    orig_affordance is not None,
+                    act.get("intent") or "",
+                    err_entry["reason"],
+                )
+            )
+            results.append(err_entry)
+            continue
 
         # Route directly to another Sim for walk/approach actions instead of pushing a bogus affordance.
         if _is_walk_to_sim_action(act, aff_id, affordance, has_other_target_sim):

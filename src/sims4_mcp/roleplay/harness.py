@@ -207,12 +207,14 @@ _NON_OBJECT_TAG_STOP_WORDS = _GENERIC_OBJ_MATCH_STOP_WORDS | frozenset({
 _REAL_SOCIAL_BASELINE: list[dict[str, Any]] = [
     {"id": 13998, "kind": "interaction", "name": "sim_Chat", "display_name": "Chat / Talk", "target_type": "sim", "class": "SocialSuperInteraction", "tags": ["Friendly", "Chat"], "source": "vanilla:curated"},
     {"id": 77365, "kind": "interaction", "name": "terrain-gonear", "display_name": "Walk Towards / Approach", "target_type": "sim", "class": "GoHereSuperInteraction", "tags": ["Walk", "Approach", "Closer", "Move", "Come", "Step", "Over"], "source": "vanilla:curated", "action_type": "walk_to_sim"},
+    {"id": 14410, "kind": "interaction", "name": "terrain-gohere", "display_name": "Walk Away / Step Back", "target_type": "sim", "class": "GoHereSuperInteraction", "tags": ["WalkAway", "StepBack", "BackAway", "MoveAway", "Walk", "Away", "Back", "Distance"], "source": "vanilla:curated", "action_type": "walk_away_from_sim"},
+    {"id": 26408, "kind": "interaction", "name": "mixer_socials_GoofAround_targeted_Funny_alwaysOn", "display_name": "Laugh / Goof Around", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Funny", "Laugh", "Giggle", "Chuckle", "Playful", "Tease"], "source": "vanilla:curated"},
     {"id": 130523, "kind": "interaction", "name": "socialMixer_Greetings_Wave", "display_name": "Wave Hello", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Greeting", "Wave"], "source": "vanilla:curated"},
     {"id": 26909, "kind": "interaction", "name": "mixer_social_AskAboutDay_targeted_Friendly_alwaysOn", "display_name": "Ask About Day / Warm Chat", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Friendly", "Chat"], "source": "vanilla:curated"},
     {"id": 26913, "kind": "interaction", "name": "mixer_social_Flatter_targeted_Friendly_alwaysOn", "display_name": "Compliment / Flatter", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Friendly", "Compliment"], "source": "vanilla:curated"},
     {"id": 24556, "kind": "interaction", "name": "mixer_Social_GetToKnow_Friendly_STC", "display_name": "Get To Know", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Friendly", "SmallTalk"], "source": "vanilla:curated"},
     {"id": 25911, "kind": "interaction", "name": "mixer_social_BrightenDay_targeted_friendly_emotionSpecific", "display_name": "Brighten Day / Cheer Up", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Friendly", "Comfort"], "source": "vanilla:curated"},
-    {"id": 25670, "kind": "interaction", "name": "mixer_socials_TellJoke_group_Funny_alwaysOn", "display_name": "Tell a Joke", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Funny", "Joke"], "source": "vanilla:curated"},
+    {"id": 25670, "kind": "interaction", "name": "mixer_socials_TellJoke_group_Funny_alwaysOn", "display_name": "Tell a Joke / Share a Laugh", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Funny", "Joke", "Laugh"], "source": "vanilla:curated"},
     {"id": 26911, "kind": "interaction", "name": "mixer_social_ExpressAdmiration_targeted_Friendly_MiddleScore", "display_name": "Express Admiration", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Friendly", "Admire"], "source": "vanilla:curated"},
     {"id": 316225, "kind": "interaction", "name": "mixer_social_Hug_Friendly_Middlescore_NoMoodTest", "display_name": "Warm Hug", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Friendly", "Hug"], "source": "vanilla:curated"},
     {"id": 26162, "kind": "interaction", "name": "mixer_social_Flirt_targeted_romance_alwaysOn", "display_name": "Flirt", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Flirt"], "source": "vanilla:curated"},
@@ -1346,6 +1348,37 @@ class RoleplayHarness:
         return interactions, buffs
 
     @staticmethod
+    def _resolve_named_target_sim_id(
+        text: str,
+        scene: dict[str, Any],
+        actor_sim_id: int,
+        default_target_sim_id: int,
+    ) -> int:
+        if not text:
+            return default_target_sim_id
+        others = [
+            s for s in (scene.get("sims") or [])
+            if s.get("sim_id")
+            and s.get("instanced", True)
+            and int(s["sim_id"]) != int(actor_sim_id)
+            and str(s.get("name") or "").strip()
+        ]
+        if not others:
+            return default_target_sim_id
+        for s in others:
+            full_name = str(s["name"]).strip()
+            if re.search(r"\b" + re.escape(full_name) + r"\b", text, re.IGNORECASE):
+                return int(s["sim_id"])
+        first_matches: list[int] = []
+        for s in others:
+            first_name = str(s["name"]).strip().split()[0]
+            if len(first_name) >= 3 and re.search(r"\b" + re.escape(first_name) + r"\b", text, re.IGNORECASE):
+                first_matches.append(int(s["sim_id"]))
+        if len(first_matches) == 1:
+            return first_matches[0]
+        return default_target_sim_id
+
+    @staticmethod
     def _build_sim_action_payload(
         hit: dict[str, Any],
         *,
@@ -1386,10 +1419,15 @@ class RoleplayHarness:
                     )
         elif target_type == "sim" and other_sim_id != actor_sim_id:
             payload["target_sim_id"] = other_sim_id
-            payload["fallback_gesture"] = "sim_Chat"
-            payload["fallback_affordance_id"] = 13998
-            if hit.get("action_type") == "walk_to_sim" or int(hit["id"]) in (77365, 14410):
+            if hit.get("action_type") == "walk_away_from_sim" or int(hit["id"]) == 14410:
+                payload["action_type"] = "walk_away_from_sim"
+            elif hit.get("action_type") == "walk_to_sim" or int(hit["id"]) == 77365:
                 payload["action_type"] = "walk_to_sim"
+                payload["fallback_gesture"] = "sim_Chat"
+                payload["fallback_affordance_id"] = 13998
+            else:
+                payload["fallback_gesture"] = "sim_Chat"
+                payload["fallback_affordance_id"] = 13998
         return payload
 
     async def _run_jev_action_selector(
@@ -1562,11 +1600,14 @@ class RoleplayHarness:
             if p_choice and p_choice in inter_by_key:
                 p_hit = inter_by_key[p_choice]
                 if has_partner or str(p_hit.get("target_type") or "") != "sim":
+                    p_target_sim_id = self._resolve_named_target_sim_id(
+                        p_cue_intent or player_text, scene, p_sim_id, c_sim_id
+                    )
                     chosen_actions.append(
                         self._build_sim_action_payload(
                             p_hit,
                             actor_sim_id=p_sim_id,
-                            other_sim_id=c_sim_id,
+                            other_sim_id=p_target_sim_id,
                             scene=scene,
                             intent=p_cue_intent or str(p_hit.get("display_name") or p_hit.get("name") or ""),
                         )
@@ -1597,8 +1638,8 @@ class RoleplayHarness:
                 and chosen_actions[1].get("target_sim_id") is not None
                 and int(chosen_actions[0]["target_sim_id"]) == int(chosen_actions[1]["sim_id"])
                 and int(chosen_actions[1]["target_sim_id"]) == int(chosen_actions[0]["sim_id"])
-                and chosen_actions[0].get("action_type") != "walk_to_sim"
-                and chosen_actions[1].get("action_type") != "walk_to_sim"
+                and chosen_actions[0].get("action_type") not in ("walk_to_sim", "walk_away_from_sim")
+                and chosen_actions[1].get("action_type") not in ("walk_to_sim", "walk_away_from_sim")
             ):
                 if (
                     int(chosen_actions[0].get("affordance_id") or 0) == 13998

@@ -1420,5 +1420,68 @@ def test_walk_to_sim_stand_up_object_matching_and_live_validation(tmp_path, monk
     assert [c["id"] for c in filtered_legacy] == [999123]
 
 
+def test_laugh_walk_away_and_named_target_sim_resolution(tmp_path, monkeypatch):
+    from sims4_mcp.tuning import catalog
+
+    # 1. "I laugh" cue + candidate includes 26408 and excludes beeSwarm_Self_Attack_Laugh
+    d_laugh = heuristic_classify("I laugh")
+    assert d_laugh.needs_action is True
+    assert any("laugh" in c.intent.lower() for c in d_laugh.action_cues)
+
+    # 2. "I walk away" cue
+    d_away = heuristic_classify("I walk away")
+    assert d_away.needs_action is True
+    assert any("walk away" in c.intent.lower() for c in d_away.action_cues)
+
+    home = init_workspace(tmp_path / "st_traces")
+    cfg = load_config(home)
+    harness = RoleplayHarness(cfg, BridgeRPCClient(), home=home)
+
+    monkeypatch.setattr(catalog, "catalog_status", lambda: {"indexed": True, "items": 5000})
+    monkeypatch.setattr(
+        catalog,
+        "search_catalog",
+        lambda *_a, **kw: {"count": 0, "results": []}
+        if kw.get("kind") == "buff"
+        else {
+            "count": 1,
+            "results": [
+                {"id": 190211, "kind": "interaction", "name": "beeSwarm_Self_Attack_Laugh", "display_name": "Laugh Maniacally", "class": "SuperInteraction", "target_type": "object", "tags": ["Actor", "Object"]},
+            ],
+        },
+    )
+
+    scene = {
+        "sims": [
+            {"sim_id": 1001, "name": "Nova Curious", "age": "YOUNGADULT", "instanced": True},
+            {"sim_id": 2001, "name": "Jane Doe", "age": "YOUNGADULT", "instanced": True},
+            {"sim_id": 3001, "name": "Alex Solano", "age": "YOUNGADULT", "instanced": True},
+        ],
+        "nearby_objects": [],
+    }
+
+    laugh_inters, _ = harness._gather_jev_action_candidates(
+        player_text="I laugh", scene=scene, decision=d_laugh, actor_age="YOUNGADULT", has_partner=True
+    )
+    laugh_ids = {int(h["id"]) for h in laugh_inters}
+    assert 26408 in laugh_ids
+    assert 190211 not in laugh_ids
+
+    away_inters, _ = harness._gather_jev_action_candidates(
+        player_text="I walk away", scene=scene, decision=d_away, actor_age="YOUNGADULT", has_partner=True
+    )
+    assert any(int(h["id"]) == 14410 for h in away_inters)
+    away_hit = next(h for h in away_inters if int(h["id"]) == 14410)
+    away_payload = harness._build_sim_action_payload(away_hit, actor_sim_id=1001, other_sim_id=2001, scene=scene, intent="I walk away")
+    assert away_payload["action_type"] == "walk_away_from_sim"
+    assert away_payload["target_sim_id"] == 2001
+    assert "fallback_affordance_id" not in away_payload
+
+    # 3. Named target Sim resolution chooses Alex Solano over default Jane Doe
+    assert harness._resolve_named_target_sim_id("I walk towards Alex Solano", scene, 1001, 2001) == 3001
+    assert harness._resolve_named_target_sim_id("I walk towards Alex", scene, 1001, 2001) == 3001
+    assert harness._resolve_named_target_sim_id("I walk towards her", scene, 1001, 2001) == 2001
+
+
 
 

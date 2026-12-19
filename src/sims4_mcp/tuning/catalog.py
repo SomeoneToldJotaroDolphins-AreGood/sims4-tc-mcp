@@ -1220,6 +1220,17 @@ _NON_PLAYABLE_INTERACTION_TOKENS = (
     "protestforcause",
     "bringthelightning",
     "sirencall",
+    "terrain-",
+    "terrain_",
+    "beeswarm",
+    "teenpranks",
+    "reactions_",
+    "_reaction_",
+    "socialmediacareer",
+    "possessed",
+    "fairyoccult",
+    "unempathetic",
+    "evillaugh",
 )
 _NON_HUMAN_SPECIES_TAGS = frozenset({
     "FOX", "DOG", "CAT", "HORSE", "SMALLDOG", "LARGE_DOG", "PET",
@@ -1240,6 +1251,18 @@ _NON_PLAYABLE_BUFF_TOKENS = (
     "child",
     "infant",
     "furious_confident",
+    "cooldown",
+    "lockout",
+    "scenario_",
+    "onforeignlot",
+    "route_",
+    "walkstyle",
+    "autonomy",
+    "_timer",
+    "_suppress",
+    "_delay",
+    "_blocked",
+    "_npc_",
 )
 
 
