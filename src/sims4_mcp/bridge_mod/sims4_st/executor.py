@@ -5,7 +5,7 @@ import math
 import re
 import time
 
-from .context import BIT_HAS_MET, _object_name, _resolve_tag_name, _sample_object_affordances
+from .context import BIT_HAS_MET, _object_name, _resolve_tag_name, _safe_name, _sample_object_affordances
 
 SIM_CHAT_AFFORDANCE_ID = 13998
 SMILE_AFFORDANCE_ID = 25824
@@ -46,6 +46,47 @@ _OBJECT_SYNONYMS = {
     "water": ("water", "sink", "glass", "waterglass"),
     "tea": ("tea", "teamaker", "kettle"),
 }
+_SOCIAL_INTENT_SYNONYMS = {
+    "hug": ("hug", "embrace", "cuddle", "warmhug"),
+    "embrace": ("hug", "embrace", "cuddle", "warmhug"),
+    "cuddle": ("cuddle", "hug", "embrace"),
+    "kiss": ("kiss", "kisscheek", "kissneck", "kisslips", "smooch", "makeout"),
+    "smooch": ("kiss", "kisscheek", "smooch"),
+    "flirt": ("flirt", "pickupline", "romance", "seduc", "bold", "sweet"),
+    "wink": ("flirt", "wink", "pickupline"),
+    "seduc": ("seduc", "flirt", "romance", "passionate"),
+    "compliment": ("compliment", "flatter", "admiration", "complimentappearance"),
+    "flatter": ("flatter", "compliment", "admiration"),
+    "joke": ("joke", "telljoke", "funny"),
+    "laugh": ("laugh", "joke", "funny"),
+    "wave": ("wave", "greet", "hello"),
+    "greet": ("greet", "wave", "hello"),
+    "comfort": ("comfort", "brightenday", "cheer", "console", "hug"),
+    "cheer": ("cheer", "brightenday", "comfort"),
+    "console": ("console", "comfort", "brightenday", "hug"),
+    "hold": ("hold", "holdhand", "holdhands", "embrace"),
+    "hand": ("holdhand", "holdhands", "hand"),
+    "highfive": ("highfive", "friendly"),
+    "apologize": ("apologize", "sorry"),
+    "sorry": ("apologize", "sorry"),
+    "argue": ("argue", "yell", "fight", "mean"),
+    "yell": ("yell", "argue", "shout", "mean"),
+    "insult": ("insult", "mean", "mock"),
+    "slap": ("slap", "fight", "mean"),
+    "dance": ("dance", "slowdance"),
+    "whisper": ("whisper", "flirt", "secret", "sweet"),
+    "tease": ("tease", "flirt", "playful", "joke"),
+}
+_BAD_SOCIAL_TOKENS = (
+    "toddler", "infant", "child", "childonly", "pet", "dog", "cat", "horse",
+    "ghost", "vampire", "werewolf", "mermaid", "spellcaster", "alien", "servo",
+    "grim", "death", "carry_hug", "stuffedanimal", "debug", "cheat",
+    "autonomous_only", "_autonomous", "picker", "leave_lot", "leavelot",
+    "saygoodbye", "npc_", "tutorial", "ftue", "askmovein", "invite_to_household",
+    "burglar", "interrogation", "hospital", "liveevents",
+    "clubinteractiongroup", "situationgoal",
+)
+_SOCIAL_INDEX_CACHE = {"mgr_id": None, "size": -1, "items": []}
 _CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _TOKEN_SPLIT_RE = re.compile(r"[^A-Za-z0-9]+")
 
@@ -594,19 +635,28 @@ def _find_object_for_action(sim, target_object_id=None, target_object_tag=None, 
     return best
 
 
-def _find_host_social_si(sim, target_sim):
+def _find_host_social_si(sim, target_sim, require_running=False):
+    best_ready = None
+    best_queued = None
     for si in list(sim.get_all_running_and_queued_interactions() or ()):
         sg = getattr(si, "social_group", None)
         if sg is not None and target_sim in sg:
-            return si
+            best_ready = si
+            break
         si_target = getattr(si, "target", None)
         si_target_sim = getattr(si, "target_sim", None)
         if si_target is target_sim or si_target_sim is target_sim:
             aff = getattr(si, "affordance", None)
             gid = int(getattr(aff, "guid64", 0) or 0)
             if gid == SIM_CHAT_AFFORDANCE_ID or "social" in type(si).__name__.lower():
-                return si
-    return None
+                is_run = bool(getattr(si, "is_running", getattr(si, "running", False)))
+                if is_run and best_ready is None:
+                    best_ready = si
+                elif best_queued is None:
+                    best_queued = si
+    if require_running:
+        return best_ready
+    return best_ready if best_ready is not None else best_queued
 
 
 def _make_context(sim, priority_name="high", insert_name="next"):
@@ -644,14 +694,343 @@ def _reject_reason(res, default_reason="push_rejected"):
     return str(reason) if reason else default_reason
 
 
-def _push_mixer_on_host(host_si, affordance, target, context):
+def _push_mixer_on_host(host_si, affordance, target, context, allow_force_execute=False):
     from interactions.aop import AffordanceObjectPair
     sa = getattr(host_si, "affordance", None)
     aop = AffordanceObjectPair(affordance, target, sa, host_si)
     res = aop.test_and_execute(context)
     if res:
         return True, None
-    return False, _reject_reason(res, "mixer_rejected")
+    err = _reject_reason(res, "mixer_rejected")
+    if allow_force_execute:
+        exec_fn = getattr(aop, "execute", None)
+        if callable(exec_fn):
+            try:
+                exec_res = exec_fn(context)
+                if exec_res:
+                    return True, None
+            except Exception:
+                pass
+        push_fn = getattr(host_si, "push_mixer_interaction", None)
+        if callable(push_fn):
+            try:
+                push_res = push_fn(affordance, target=target)
+                if push_res:
+                    return True, None
+            except Exception:
+                pass
+    return False, err
+
+
+def _try_native_social_mixer_aop(affordance, target, chat_aff, context, allow_force_execute=False):
+    if chat_aff is None:
+        return False, "mixer_failed", "no_social_host"
+    from interactions.aop import AffordanceObjectPair
+    aop = AffordanceObjectPair(affordance, target, chat_aff, None)
+    res = aop.test_and_execute(context)
+    if res:
+        return True, "mixer_queued", None
+    err = _reject_reason(res, "mixer_rejected")
+    if allow_force_execute:
+        exec_fn = getattr(aop, "execute", None)
+        if callable(exec_fn):
+            try:
+                exec_res = exec_fn(context)
+                if exec_res:
+                    return True, "mixer_forced", None
+            except Exception:
+                pass
+    return False, "mixer_failed", err
+
+
+def _get_loaded_social_affordances(inter_mgr):
+    if inter_mgr is None:
+        return []
+    types_map = getattr(inter_mgr, "types", None)
+    if not isinstance(types_map, dict):
+        return []
+    mgr_id = id(inter_mgr)
+    size = len(types_map)
+    if _SOCIAL_INDEX_CACHE["mgr_id"] == mgr_id and _SOCIAL_INDEX_CACHE["size"] == size:
+        return _SOCIAL_INDEX_CACHE["items"]
+    items = []
+    for aff in list(types_map.values()):
+        if aff is None:
+            continue
+        if getattr(aff, "cheat", False) or getattr(aff, "debug", False):
+            continue
+        gid = int(getattr(aff, "guid64", 0) or 0)
+        if not gid or gid == SIM_CHAT_AFFORDANCE_ID:
+            continue
+        aname = str(getattr(aff, "__name__", "") or "")
+        if not aname:
+            continue
+        lname = aname.lower()
+        if "sim_chat" in lname:
+            continue
+        cls_low = type(aff).__name__.lower()
+        is_super = bool(getattr(aff, "is_super", True))
+        if is_super and "social" not in cls_low and "social" not in lname:
+            continue
+        items.append((aff, gid, aname, lname, set(_split_tokens(aname))))
+    _SOCIAL_INDEX_CACHE["mgr_id"] = mgr_id
+    _SOCIAL_INDEX_CACHE["size"] = size
+    _SOCIAL_INDEX_CACHE["items"] = items
+    return items
+
+
+def _expand_social_tokens(intent, req_name=""):
+    raw_tokens = _split_tokens(intent or "") + _split_tokens(req_name or "")
+    expanded = []
+    seen = set()
+    for tok in raw_tokens:
+        if tok in _AGE_AND_NOISE_TOKENS:
+            continue
+        if tok not in seen:
+            seen.add(tok)
+            expanded.append(tok)
+        if tok in _SOCIAL_INTENT_SYNONYMS:
+            for syn in _SOCIAL_INTENT_SYNONYMS[tok]:
+                if syn not in seen:
+                    seen.add(syn)
+                    expanded.append(syn)
+        else:
+            for key, syns in _SOCIAL_INTENT_SYNONYMS.items():
+                if len(key) >= 3 and tok.startswith(key):
+                    if key not in seen:
+                        seen.add(key)
+                        expanded.append(key)
+                    for syn in syns:
+                        if syn not in seen:
+                            seen.add(syn)
+                            expanded.append(syn)
+    return expanded
+
+
+def _find_live_social_affordances(
+    sim,
+    target_sim,
+    requested_affordance=None,
+    intent=None,
+    sim_info=None,
+    inter_mgr=None,
+):
+    if inter_mgr is None:
+        try:
+            import services
+            from sims4.resources import Types
+            inter_mgr = services.get_instance_manager(Types.INTERACTION)
+        except Exception:
+            return []
+    req_gid = int(getattr(requested_affordance, "guid64", 0) or 0) if requested_affordance is not None else 0
+    req_name = str(getattr(requested_affordance, "__name__", "") or "") if requested_affordance is not None else ""
+    desired_keywords = _expand_social_tokens(intent, req_name)
+    if not desired_keywords:
+        return []
+    desired_set = set(desired_keywords)
+    allow_greeting = bool(desired_set.intersection(("wave", "greet", "hello")))
+    allow_wedding = bool(desired_set.intersection(("wedding", "propose", "marry")))
+
+    sinfo = sim_info or getattr(sim, "sim_info", None)
+    age_val = getattr(sinfo, "age", None) if sinfo is not None else None
+    age_str = str(getattr(age_val, "name", age_val or "")).upper()
+    is_yae = age_str in ("YOUNGADULT", "ADULT", "ELDER")
+    is_ct = age_str in ("CHILD", "TEEN")
+    is_toddler = age_str == "TODDLER"
+
+    scored = []
+    for aff, gid, aname, lname, token_set in _get_loaded_social_affordances(inter_mgr):
+        if requested_affordance is not None and (aff is requested_affordance or (req_gid and gid == req_gid)):
+            continue
+        if any(bad in lname and bad.strip("_") not in desired_set for bad in _BAD_SOCIAL_TOKENS):
+            continue
+        if not allow_greeting and "greeting" in lname:
+            continue
+        if not allow_wedding and ("wedding" in lname or "propose" in lname):
+            continue
+
+        match_score = 0
+        for kw in desired_keywords:
+            if kw in token_set:
+                match_score += 20
+            elif len(kw) >= 3 and kw in lname:
+                match_score += 12
+        if match_score <= 0:
+            continue
+
+        score = match_score
+        if "alwayson" in lname:
+            score += 10
+        if "nomoodtest" in lname or "lowscore" in lname:
+            score += 6
+        if "targeted" in lname or "mixer_social" in lname:
+            score += 4
+        if "middlescore" in lname:
+            score -= 6
+        if "highscore" in lname:
+            score -= 10
+        if age_str:
+            if is_yae:
+                if "yae" in token_set or "ctyae" in token_set:
+                    score += 3
+                if token_set.intersection(("ct", "child", "childonly", "toddler", "toddleronly")):
+                    score -= 8
+            elif is_ct:
+                if "ct" in token_set or "ctyae" in token_set:
+                    score += 3
+                if token_set.intersection(("yae", "toddler", "toddleronly")):
+                    score -= 8
+            elif is_toddler:
+                if "toddler" in token_set or "toddleronly" in token_set:
+                    score += 3
+                if token_set.intersection(("yae", "ct", "ctyae")):
+                    score -= 8
+        scored.append((score, aname, aff))
+
+    scored.sort(key=lambda item: (-item[0], item[1].lower()))
+    return [aff for _, _, aff in scored[:6]]
+
+
+class PendingMixerQueue(object):
+    """Defers social mixers until sim_Chat is actively running on the Sim."""
+
+    def __init__(self, poll_interval_s=0.25):
+        self._pending = {}  # sim_id -> entry dict
+        self._poll_interval_s = float(poll_interval_s)
+
+    def enqueue(
+        self,
+        sim_id,
+        target_sim_id,
+        affordance_id,
+        intent=None,
+        fallback_ids=None,
+        priority="high",
+        insert_strategy="next",
+        ttl_seconds=12.0,
+    ):
+        now_ts = time.monotonic()
+        sid = int(sim_id)
+        self._pending[sid] = {
+            "sim_id": sid,
+            "target_sim_id": int(target_sim_id),
+            "affordance_id": int(affordance_id or 0),
+            "intent": intent,
+            "fallback_ids": [int(fid) for fid in (fallback_ids or ()) if fid],
+            "priority": priority or "high",
+            "insert_strategy": insert_strategy or "next",
+            "expire_ts": now_ts + float(ttl_seconds),
+            "next_try_ts": now_ts + 0.15,
+            "attempts": 0,
+        }
+
+    def clear(self):
+        self._pending.clear()
+
+    def pending_count(self):
+        return len(self._pending)
+
+    def tick(self, now=None):
+        if not self._pending:
+            return 0
+        now_ts = time.monotonic() if now is None else float(now)
+        try:
+            import services
+            from sims4.resources import Types
+            sim_mgr = services.sim_info_manager()
+            inter_mgr = services.get_instance_manager(Types.INTERACTION)
+        except Exception:
+            return 0
+        if sim_mgr is None or inter_mgr is None:
+            return 0
+
+        dispatched = 0
+        for sid, entry in list(self._pending.items()):
+            if now_ts >= entry["expire_ts"]:
+                self._pending.pop(sid, None)
+                continue
+            if now_ts < entry["next_try_ts"]:
+                continue
+            entry["next_try_ts"] = now_ts + self._poll_interval_s
+
+            sim_info = sim_mgr.get(int(entry["sim_id"]))
+            target_info = sim_mgr.get(int(entry["target_sim_id"]))
+            sim = sim_info.get_sim_instance() if sim_info is not None else None
+            target_sim = target_info.get_sim_instance() if target_info is not None else None
+            if sim is None or target_sim is None:
+                self._pending.pop(sid, None)
+                continue
+
+            host_si = _find_host_social_si(sim, target_sim, require_running=True)
+            if host_si is None:
+                if _find_host_social_si(sim, target_sim, require_running=False) is None and entry["attempts"] == 0:
+                    chat_aff = inter_mgr.get(SIM_CHAT_AFFORDANCE_ID)
+                    if chat_aff is not None:
+                        try:
+                            ctx = _make_context(sim, entry["priority"], entry["insert_strategy"])
+                            sim.push_super_affordance(chat_aff, target_sim, ctx)
+                        except Exception:
+                            pass
+                    entry["attempts"] += 1
+                continue
+
+            ctx = _make_context(sim, entry["priority"], entry["insert_strategy"])
+            primary = inter_mgr.get(int(entry["affordance_id"])) if entry["affordance_id"] else None
+            raw_cands = []
+            if primary is not None:
+                raw_cands.append(primary)
+            for fid in entry.get("fallback_ids") or ():
+                fb_aff = inter_mgr.get(int(fid))
+                if fb_aff is not None:
+                    raw_cands.append(fb_aff)
+            raw_cands.extend(
+                _find_live_social_affordances(
+                    sim,
+                    target_sim,
+                    requested_affordance=primary,
+                    intent=entry.get("intent"),
+                    sim_info=sim_info,
+                    inter_mgr=inter_mgr,
+                )
+            )
+            candidates = []
+            seen_keys = set()
+            for cand in raw_cands:
+                if cand is None:
+                    continue
+                cgid = int(getattr(cand, "guid64", 0) or 0)
+                key = cgid if cgid else id(cand)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    candidates.append(cand)
+
+            pushed = False
+            for allow_force in (False, True):
+                for cand in candidates:
+                    try:
+                        ok_mix, _err = _push_mixer_on_host(
+                            host_si,
+                            cand,
+                            target_sim,
+                            ctx,
+                            allow_force_execute=allow_force,
+                        )
+                    except Exception:
+                        ok_mix = False
+                    if ok_mix:
+                        pushed = True
+                        break
+                if pushed:
+                    break
+
+            if pushed:
+                self._pending.pop(sid, None)
+                dispatched += 1
+            else:
+                entry["attempts"] += 1
+                if entry["attempts"] >= 6:
+                    self._pending.pop(sid, None)
+        return dispatched
 
 
 def _candidate_targets(target, affordance, claimed_parts=None):
@@ -850,15 +1229,33 @@ def _find_live_object_affordances(sim, target, requested_affordance=None, intent
     return [aff for _, _, aff in scored[:5]]
 
 
-def _dispatch_single(sim, affordance, target, context, kind="auto", claimed_parts=None):
+def _dispatch_single(
+    sim,
+    affordance,
+    target,
+    context,
+    kind="auto",
+    claimed_parts=None,
+    allow_force_execute=False,
+    pending_mixers=None,
+    intent=None,
+    fallback_ids=None,
+):
     is_super = getattr(affordance, "is_super", True)
     if kind == "mixer" or (kind == "auto" and not is_super):
-        host_si = _find_host_social_si(sim, target)
+        host_si = _find_host_social_si(sim, target, require_running=True)
         if host_si is not None:
             try:
-                ok_mix, err = _push_mixer_on_host(host_si, affordance, target, context)
+                ok_mix, err = _push_mixer_on_host(
+                    host_si,
+                    affordance,
+                    target,
+                    context,
+                    allow_force_execute=allow_force_execute,
+                )
                 if ok_mix:
-                    return True, "mixer_queued", None
+                    status_label = "mixer_forced" if allow_force_execute else "mixer_queued"
+                    return True, status_label, None
                 return False, "mixer_failed", err
             except Exception:
                 if hasattr(host_si, "push_mixer_interaction"):
@@ -866,30 +1263,95 @@ def _dispatch_single(sim, affordance, target, context, kind="auto", claimed_part
                     return bool(res), "mixer_queued" if res else "mixer_failed", None if res else "push_rejected"
                 return False, "mixer_failed", "mixer_aop_error"
 
-        # Ensure sim_Chat social group exists before queuing mixer
+        # No running social host yet: try native pie-menu AOP first, then host via sim_Chat
         import services
         from sims4.resources import Types
         chat_aff = services.get_instance_manager(Types.INTERACTION).get(SIM_CHAT_AFFORDANCE_ID)
         if chat_aff is not None:
-            chat_res = sim.push_super_affordance(chat_aff, target, context)
-            if chat_res:
-                new_host = getattr(chat_res, "interaction", None) or _find_host_social_si(sim, target)
-                if new_host is not None:
+            try:
+                ok_nat, nat_status, _nat_err = _try_native_social_mixer_aop(
+                    affordance,
+                    target,
+                    chat_aff,
+                    context,
+                    allow_force_execute=allow_force_execute,
+                )
+                if ok_nat:
+                    return True, nat_status, None
+            except Exception:
+                pass
+
+            queued_host = _find_host_social_si(sim, target, require_running=False)
+            if queued_host is None:
+                chat_res = sim.push_super_affordance(chat_aff, target, context)
+                if not chat_res:
+                    return False, "mixer_failed", _reject_reason(chat_res, "chat_rejected")
+                new_host = getattr(chat_res, "interaction", None) or _find_host_social_si(
+                    sim, target, require_running=False
+                )
+            else:
+                new_host = queued_host
+
+            if new_host is not None and (
+                getattr(new_host, "social_group", None) is not None
+                or bool(getattr(new_host, "is_running", getattr(new_host, "running", False)))
+            ):
+                try:
+                    ok_mix, _ = _push_mixer_on_host(
+                        new_host,
+                        affordance,
+                        target,
+                        context,
+                        allow_force_execute=allow_force_execute,
+                    )
+                    if ok_mix:
+                        status_label = "mixer_forced" if allow_force_execute else "mixer_queued"
+                        return True, status_label, None
+                except Exception:
+                    pass
+                if hasattr(new_host, "push_mixer_interaction"):
                     try:
-                        ok_mix, _ = _push_mixer_on_host(new_host, affordance, target, context)
-                        if ok_mix:
+                        mix_res = new_host.push_mixer_interaction(affordance, target=target)
+                        if mix_res:
                             return True, "mixer_queued", None
                     except Exception:
                         pass
-                    if hasattr(new_host, "push_mixer_interaction"):
-                        try:
-                            mix_res = new_host.push_mixer_interaction(affordance, target=target)
-                            if mix_res:
-                                return True, "mixer_queued", None
-                        except Exception:
-                            pass
-                return True, "mixer_hosted_via_chat", None
-            return False, "mixer_failed", _reject_reason(chat_res, "chat_rejected")
+
+            if pending_mixers is not None:
+                sim_id = int(getattr(sim, "sim_id", 0) or 0)
+                target_id = int(getattr(target, "sim_id", 0) or 0)
+                aff_gid = int(getattr(affordance, "guid64", 0) or 0)
+                if sim_id and target_id:
+                    pending_mixers.enqueue(
+                        sim_id,
+                        target_id,
+                        aff_gid,
+                        intent=intent,
+                        fallback_ids=fallback_ids,
+                    )
+                    return True, "mixer_deferred", None
+
+            if new_host is not None:
+                try:
+                    ok_mix, _ = _push_mixer_on_host(
+                        new_host,
+                        affordance,
+                        target,
+                        context,
+                        allow_force_execute=allow_force_execute,
+                    )
+                    if ok_mix:
+                        return True, "mixer_queued", None
+                except Exception:
+                    pass
+                if hasattr(new_host, "push_mixer_interaction"):
+                    try:
+                        mix_res = new_host.push_mixer_interaction(affordance, target=target)
+                        if mix_res:
+                            return True, "mixer_queued", None
+                    except Exception:
+                        pass
+            return True, "mixer_hosted_via_chat", None
         return False, "mixer_failed", "no_social_host"
 
     ok, status, reason, _used_target = _push_super_with_parts(
@@ -920,7 +1382,7 @@ def _ensure_has_met(sim_info, target_sim_info):
         pass
 
 
-def execute_sim_actions(actions, config=None, autonomy_lock=None):
+def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers=None):
     """Dispatch resolved Tuning IDs to Persona and/or Character Sim(s) on the main thread."""
     import services
     from sims4.resources import Types
@@ -936,20 +1398,29 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None):
         sim_id = int(act.get("sim_id") or 0)
         sim_info = sim_mgr.get(sim_id)
         sim = sim_info.get_sim_instance() if sim_info is not None else None
+        sim_name = _safe_name(sim_info, "Sim {}".format(sim_id)) if sim_info is not None else ""
         if sim is None:
-            results.append({"sim_id": sim_id, "status": "failed", "reason": "sim_not_instanced"})
+            fail_entry = {"sim_id": sim_id, "status": "failed", "reason": "sim_not_instanced"}
+            if sim_name:
+                fail_entry["sim_name"] = sim_name
+            results.append(fail_entry)
             continue
 
         aff_id = act.get("affordance_id")
         target_sim_id = act.get("target_sim_id")
         if target_sim_id and int(target_sim_id) == sim_id:
-            results.append({
+            fail_entry = {
                 "sim_id": sim_id,
+                "target_sim_id": int(target_sim_id),
                 "requested_affordance_id": aff_id,
                 "status": "failed",
                 "reason": "self_target_social",
                 "fallback_used": False,
-            })
+            }
+            if sim_name:
+                fail_entry["sim_name"] = sim_name
+                fail_entry["target_sim_name"] = sim_name
+            results.append(fail_entry)
             continue
 
         target_obj_id = act.get("target_object_id")
@@ -958,18 +1429,25 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None):
         target = None
         target_sim_obj = None
         tinfo = None
+        target_sim_name = ""
         if target_sim_id:
             tinfo = sim_mgr.get(int(target_sim_id))
+            target_sim_name = _safe_name(tinfo, "Sim {}".format(target_sim_id)) if tinfo is not None else ""
             target_sim_obj = tinfo.get_sim_instance() if tinfo is not None else None
             if target_sim_obj is None:
-                results.append({
+                fail_entry = {
                     "sim_id": sim_id,
                     "requested_affordance_id": aff_id,
                     "target_sim_id": int(target_sim_id),
                     "status": "failed",
                     "reason": "target_sim_not_instanced",
                     "fallback_used": False,
-                })
+                }
+                if sim_name:
+                    fail_entry["sim_name"] = sim_name
+                if target_sim_name:
+                    fail_entry["target_sim_name"] = target_sim_name
+                results.append(fail_entry)
                 continue
             target = target_sim_obj
 
@@ -1010,28 +1488,55 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None):
             and int(getattr(target_sim_obj, "sim_id", 0) or 0) != sim_id
         )
         social_pair_key = frozenset((sim_id, int(target_sim_id))) if has_other_target_sim else None
+        req_aff_name = getattr(affordance, "__name__", "") if affordance is not None else ""
         if has_other_target_sim:
             if social_pair_key in dispatched_social_pairs:
-                results.append({
+                skip_entry = {
                     "sim_id": sim_id,
+                    "target_sim_id": int(target_sim_id),
                     "requested_affordance_id": aff_id,
                     "status": "skipped_duplicate_social",
                     "fallback_used": False,
-                })
+                }
+                if sim_name:
+                    skip_entry["sim_name"] = sim_name
+                if target_sim_name:
+                    skip_entry["target_sim_name"] = target_sim_name
+                if req_aff_name:
+                    skip_entry["requested_affordance"] = req_aff_name
+                results.append(skip_entry)
                 continue
             target_sinfo = getattr(target_sim_obj, "sim_info", None) or tinfo
             _ensure_has_met(sim_info, target_sinfo)
 
         if is_obj_target and affordance is not None and _is_already_running_on_target(sim, affordance, target):
-            results.append({
+            active_entry = {
                 "sim_id": sim_id,
                 "affordance_id": int(aff_id),
                 "affordance": getattr(affordance, "__name__", ""),
                 "target_object": _object_name(target),
                 "status": "already_active",
                 "fallback_used": False,
-            })
+            }
+            if sim_name:
+                active_entry["sim_name"] = sim_name
+            results.append(active_entry)
             continue
+
+        orig_affordance = affordance
+        req_aff_name = getattr(orig_affordance, "__name__", "") if orig_affordance is not None else ""
+        adapted_initial = False
+        if has_other_target_sim and affordance is None and act.get("intent"):
+            init_socials = _find_live_social_affordances(
+                sim,
+                target_sim_obj,
+                intent=act.get("intent"),
+                sim_info=sim_info,
+                inter_mgr=inter_mgr,
+            )
+            if init_socials:
+                affordance = init_socials[0]
+                adapted_initial = True
 
         missing_obj = bool((target_obj_id or target_obj_tag) and target is None)
         last_reason = None
@@ -1043,6 +1548,9 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None):
                 context,
                 kind=act.get("interaction_kind", "auto"),
                 claimed_parts=claimed_parts,
+                allow_force_execute=False,
+                pending_mixers=pending_mixers,
+                intent=act.get("intent"),
             )
             last_reason = reason
             if ok:
@@ -1050,18 +1558,132 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None):
                     dispatched_social_pairs.add(social_pair_key)
                 res_entry = {
                     "sim_id": sim_id,
-                    "affordance_id": int(aff_id),
+                    "affordance_id": int(getattr(affordance, "guid64", 0) or aff_id or 0),
                     "affordance": getattr(affordance, "__name__", ""),
                     "status": status,
                     "fallback_used": False,
                 }
+                if sim_name:
+                    res_entry["sim_name"] = sim_name
+                if has_other_target_sim:
+                    res_entry["target_sim_id"] = int(target_sim_id)
+                    if target_sim_name:
+                        res_entry["target_sim_name"] = target_sim_name
+                if adapted_initial:
+                    res_entry["adapted"] = True
+                    res_entry["requested_affordance_id"] = aff_id
+                    if req_aff_name:
+                        res_entry["requested_affordance"] = req_aff_name
+                    res_entry["adapt_reason"] = "affordance_unavailable"
                 if is_obj_target:
                     res_entry["target_object"] = _object_name(target)
                 results.append(res_entry)
                 continue
 
+        # Live social adaptation & soft-gate force execute for explicit roleplay socials
+        if has_other_target_sim and not missing_obj:
+            orig_reason = last_reason
+            live_socials = _find_live_social_affordances(
+                sim,
+                target_sim_obj,
+                requested_affordance=affordance,
+                intent=act.get("intent"),
+                sim_info=sim_info,
+                inter_mgr=inter_mgr,
+            )
+            social_ok = False
+            for live_aff in live_socials:
+                ok_s, status_s, reason_s = _dispatch_single(
+                    sim,
+                    live_aff,
+                    target_sim_obj,
+                    context,
+                    kind=act.get("interaction_kind", "auto"),
+                    claimed_parts=claimed_parts,
+                    allow_force_execute=False,
+                    pending_mixers=pending_mixers,
+                    intent=act.get("intent"),
+                )
+                if ok_s:
+                    dispatched_social_pairs.add(social_pair_key)
+                    adapted_entry = {
+                        "sim_id": sim_id,
+                        "target_sim_id": int(target_sim_id),
+                        "affordance_id": int(getattr(live_aff, "guid64", 0) or 0),
+                        "affordance": getattr(live_aff, "__name__", ""),
+                        "requested_affordance_id": aff_id,
+                        "status": status_s,
+                        "adapted": True,
+                        "fallback_used": False,
+                    }
+                    if sim_name:
+                        adapted_entry["sim_name"] = sim_name
+                    if target_sim_name:
+                        adapted_entry["target_sim_name"] = target_sim_name
+                    if req_aff_name:
+                        adapted_entry["requested_affordance"] = req_aff_name
+                    if orig_reason:
+                        adapted_entry["adapt_reason"] = orig_reason
+                    results.append(adapted_entry)
+                    social_ok = True
+                    break
+                last_reason = reason_s
+            if social_ok:
+                continue
+
+            force_candidates = []
+            seen_force = set()
+            for cand in ([affordance] if affordance is not None else []) + live_socials:
+                if cand is None or getattr(cand, "is_super", True):
+                    continue
+                cgid = int(getattr(cand, "guid64", 0) or 0)
+                key = cgid if cgid else id(cand)
+                if key not in seen_force:
+                    seen_force.add(key)
+                    force_candidates.append(cand)
+            for cand in force_candidates:
+                ok_f, status_f, reason_f = _dispatch_single(
+                    sim,
+                    cand,
+                    target_sim_obj,
+                    context,
+                    kind=act.get("interaction_kind", "auto"),
+                    claimed_parts=claimed_parts,
+                    allow_force_execute=True,
+                    pending_mixers=pending_mixers,
+                    intent=act.get("intent"),
+                )
+                if ok_f:
+                    dispatched_social_pairs.add(social_pair_key)
+                    res_entry = {
+                        "sim_id": sim_id,
+                        "target_sim_id": int(target_sim_id),
+                        "affordance_id": int(getattr(cand, "guid64", 0) or 0),
+                        "affordance": getattr(cand, "__name__", ""),
+                        "requested_affordance_id": aff_id,
+                        "status": status_f,
+                        "fallback_used": False,
+                    }
+                    if sim_name:
+                        res_entry["sim_name"] = sim_name
+                    if target_sim_name:
+                        res_entry["target_sim_name"] = target_sim_name
+                    if req_aff_name:
+                        res_entry["requested_affordance"] = req_aff_name
+                    if cand is not orig_affordance:
+                        res_entry["adapted"] = True
+                        if orig_reason:
+                            res_entry["adapt_reason"] = orig_reason
+                    results.append(res_entry)
+                    social_ok = True
+                    break
+                last_reason = reason_f
+            if social_ok:
+                continue
+
         # Live object affordance adaptation if requested affordance was rejected or missing
         if is_obj_target and not missing_obj and (affordance is not None or act.get("intent")):
+            orig_reason = last_reason
             adapted_ok = False
             for live_aff in _find_live_object_affordances(
                 sim,
@@ -1074,7 +1696,7 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None):
                     sim, live_aff, target, context, claimed_parts=claimed_parts
                 )
                 if ok_live:
-                    results.append({
+                    adapted_entry = {
                         "sim_id": sim_id,
                         "affordance_id": int(getattr(live_aff, "guid64", 0) or 0),
                         "affordance": getattr(live_aff, "__name__", ""),
@@ -1083,7 +1705,14 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None):
                         "status": status_live,
                         "adapted": True,
                         "fallback_used": False,
-                    })
+                    }
+                    if sim_name:
+                        adapted_entry["sim_name"] = sim_name
+                    if req_aff_name:
+                        adapted_entry["requested_affordance"] = req_aff_name
+                    if orig_reason:
+                        adapted_entry["adapt_reason"] = orig_reason
+                    results.append(adapted_entry)
                     adapted_ok = True
                     break
                 last_reason = reason_live
@@ -1092,6 +1721,7 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None):
 
         # Fallback tier: never push a social mixer onto a furniture object or self
         explicit_fb_id = act.get("fallback_affordance_id")
+        fb_reason = "missing_object" if missing_obj else (last_reason or "affordance_unavailable")
         if has_other_target_sim:
             fb_candidates = []
             seen_fb = set()
@@ -1112,14 +1742,24 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None):
                 )
                 if ok:
                     dispatched_social_pairs.add(social_pair_key)
-                    results.append({
+                    fb_entry = {
                         "sim_id": sim_id,
+                        "target_sim_id": int(target_sim_id),
                         "requested_affordance_id": aff_id,
                         "fallback_affordance_id": cid,
+                        "fallback_affordance": getattr(cand_aff, "__name__", ""),
                         "fallback_gesture": act.get("fallback_gesture") or ("sim_Chat" if cid == SIM_CHAT_AFFORDANCE_ID else "smile"),
+                        "fallback_reason": fb_reason,
                         "status": "fallback_queued",
                         "fallback_used": True,
-                    })
+                    }
+                    if sim_name:
+                        fb_entry["sim_name"] = sim_name
+                    if target_sim_name:
+                        fb_entry["target_sim_name"] = target_sim_name
+                    if req_aff_name:
+                        fb_entry["requested_affordance"] = req_aff_name
+                    results.append(fb_entry)
                     fb_dispatched = True
                     break
             if fb_dispatched:
@@ -1130,23 +1770,38 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None):
                 fb_target = target if target is not None else sim
                 ok, _fb_status, _fb_reason = _dispatch_single(sim, cand_fb, fb_target, context, kind="auto")
                 if ok:
-                    results.append({
+                    fb_entry = {
                         "sim_id": sim_id,
                         "requested_affordance_id": aff_id,
                         "fallback_affordance_id": int(explicit_fb_id),
+                        "fallback_affordance": getattr(cand_fb, "__name__", ""),
                         "fallback_gesture": act.get("fallback_gesture") or "smile",
+                        "fallback_reason": fb_reason,
                         "status": "fallback_queued",
                         "fallback_used": True,
-                    })
+                    }
+                    if sim_name:
+                        fb_entry["sim_name"] = sim_name
+                    if req_aff_name:
+                        fb_entry["requested_affordance"] = req_aff_name
+                    results.append(fb_entry)
                     continue
 
         err_entry = {
             "sim_id": sim_id,
             "requested_affordance_id": aff_id,
             "status": "failed",
-            "reason": "missing_object" if missing_obj else (last_reason or "affordance_unavailable"),
+            "reason": fb_reason,
             "fallback_used": False,
         }
+        if sim_name:
+            err_entry["sim_name"] = sim_name
+        if req_aff_name:
+            err_entry["requested_affordance"] = req_aff_name
+        if has_other_target_sim:
+            err_entry["target_sim_id"] = int(target_sim_id)
+            if target_sim_name:
+                err_entry["target_sim_name"] = target_sim_name
         if is_obj_target:
             err_entry["target_object"] = _object_name(target)
             err_entry["available_affordances"] = _sample_object_affordances(target, limit=6)

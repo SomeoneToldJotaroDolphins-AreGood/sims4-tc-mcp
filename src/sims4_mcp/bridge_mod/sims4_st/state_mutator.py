@@ -19,6 +19,265 @@ SAFE_TRAIT_TYPES = set((
     "FEAR",
 ))
 
+_MOOD_ALIASES = {
+    "romantic": "flirty",
+    "seductive": "flirty",
+    "passionate": "flirty",
+    "affectionate": "flirty",
+    "cheerful": "happy",
+    "glad": "happy",
+    "warm": "happy",
+    "pleased": "happy",
+    "funny": "playful",
+    "amused": "playful",
+    "silly": "playful",
+    "goofy": "playful",
+    "awkward": "embarrassed",
+    "shy": "embarrassed",
+    "blushing": "embarrassed",
+    "embarrassing": "embarrassed",
+    "mad": "angry",
+    "furious": "angry",
+    "annoyed": "angry",
+    "irritated": "angry",
+    "upset": "sad",
+    "melancholy": "sad",
+    "heartbroken": "sad",
+    "gloomy": "sad",
+    "stressed": "tense",
+    "anxious": "tense",
+    "nervous": "tense",
+    "uncomfortable": "tense",
+    "proud": "confident",
+    "bold": "confident",
+    "self_assured": "confident",
+    "creative": "inspired",
+    "energetic": "energized",
+    "excited": "energized",
+    "concentrated": "focused",
+    "confused": "dazed",
+}
+
+_PREFERRED_MOOD_BUFF_NAMES = {
+    "flirty": (
+        "e_buff_flirty",
+        "buff_emotion_flirty_high",
+        "buff_emotion_flirty",
+        "buff_flirtyhigh",
+        "buffs_coresocialbuffs_hotnheavy",
+        "buff_coresocial_flirty",
+    ),
+    "happy": (
+        "e_buff_happy",
+        "buff_emotion_happy_high",
+        "buff_emotion_happy",
+        "buff_coresocial_happy",
+        "buffs_coresocialbuffs_flattered",
+    ),
+    "playful": (
+        "e_buff_playful",
+        "buff_emotion_playful_high",
+        "buff_emotion_playful",
+        "buff_coresocial_playful",
+    ),
+    "confident": (
+        "e_buff_confident",
+        "buff_emotion_confident_high",
+        "buff_emotion_confident",
+    ),
+    "embarrassed": (
+        "e_buff_embarrassed",
+        "buff_emotion_embarrassed_high",
+        "buff_emotion_embarrassed",
+        "buff_coresocial_embarrassing",
+    ),
+    "angry": (
+        "e_buff_angry",
+        "buff_emotion_angry_high",
+        "buff_emotion_angry",
+        "buff_coresocial_angry",
+    ),
+    "sad": (
+        "e_buff_sad",
+        "buff_emotion_sad_high",
+        "buff_emotion_sad",
+    ),
+    "tense": (
+        "e_buff_tense",
+        "buff_emotion_tense_high",
+        "buff_emotion_tense",
+    ),
+    "bored": (
+        "e_buff_bored",
+        "buff_emotion_bored_high",
+        "buff_emotion_bored",
+        "buff_coresocial_bored",
+    ),
+    "inspired": (
+        "e_buff_inspired",
+        "buff_emotion_inspired_high",
+        "buff_emotion_inspired",
+    ),
+    "focused": (
+        "e_buff_focused",
+        "buff_emotion_focused_high",
+        "buff_emotion_focused",
+    ),
+    "energized": (
+        "e_buff_energized",
+        "buff_emotion_energized_high",
+        "buff_emotion_energized",
+    ),
+    "dazed": (
+        "e_buff_dazed",
+        "buff_emotion_dazed_high",
+        "buff_emotion_dazed",
+    ),
+}
+
+_EXCLUDED_MOOD_BUFF_TOKENS = (
+    "trait_",
+    "career",
+    "toddler",
+    "infant",
+    "child",
+    "pet_",
+    "dog_",
+    "cat_",
+    "horse_",
+    "ghost",
+    "vampire",
+    "werewolf",
+    "pregnant",
+    "sick",
+    "death",
+    "grim",
+    "lottrait",
+    "weather",
+    "holiday",
+    "hidden",
+    "moodbuff_hidden",
+    "furious_confident",
+    "wedding",
+    "cheating",
+)
+
+_MOOD_BUFF_CACHE = {"mgr_id": None, "size": -1, "by_mood": {}}
+_APPLIED_MOOD_BUFFS = {}  # sim_id -> [(mood_name, buff_type)]
+
+
+def _normalize_mood_name(raw):
+    text = str(raw or "").strip().lower()
+    if not text:
+        return ""
+    if text.startswith("mood_"):
+        text = text[5:]
+    text = text.replace("-", "_").replace(" ", "_")
+    return _MOOD_ALIASES.get(text, text)
+
+
+def _resolve_live_mood_buff(buff_mgr, mood_name):
+    norm_mood = _normalize_mood_name(mood_name)
+    if not norm_mood or buff_mgr is None:
+        return None
+    types_map = getattr(buff_mgr, "types", None)
+    if not isinstance(types_map, dict):
+        return None
+    mgr_id = id(buff_mgr)
+    size = len(types_map)
+    if _MOOD_BUFF_CACHE["mgr_id"] != mgr_id or _MOOD_BUFF_CACHE["size"] != size:
+        _MOOD_BUFF_CACHE["mgr_id"] = mgr_id
+        _MOOD_BUFF_CACHE["size"] = size
+        _MOOD_BUFF_CACHE["by_mood"] = {}
+    cached_by_mood = _MOOD_BUFF_CACHE["by_mood"]
+    if norm_mood in cached_by_mood:
+        return cached_by_mood[norm_mood]
+
+    buffs = [b for b in list(types_map.values()) if b is not None]
+    preferred = _PREFERRED_MOOD_BUFF_NAMES.get(norm_mood, ())
+    if preferred:
+        by_lname = {}
+        for b in buffs:
+            bname = str(getattr(b, "__name__", "") or "").lower()
+            if bname and bname not in by_lname:
+                by_lname[bname] = b
+        for pref_name in preferred:
+            hit = by_lname.get(pref_name)
+            if hit is not None:
+                cached_by_mood[norm_mood] = hit
+                return hit
+
+    target_mood_exact = "mood_" + norm_mood
+    target_mood_suffix = "_" + norm_mood
+    best_buff = None
+    best_score = -1
+    for b in buffs:
+        mood_type = getattr(b, "mood_type", None)
+        if mood_type is None:
+            continue
+        mname = str(getattr(mood_type, "__name__", "") or "").lower()
+        if mname != target_mood_exact and not mname.endswith(target_mood_suffix):
+            continue
+        if getattr(b, "visible", True) is False:
+            continue
+        bname = str(getattr(b, "__name__", "") or "")
+        lname = bname.lower()
+        if any(tok in lname for tok in _EXCLUDED_MOOD_BUFF_TOKENS):
+            continue
+        weight = int(getattr(b, "mood_weight", 0) or 0)
+        if weight <= 0:
+            continue
+        if weight == 2:
+            score = 30
+        elif weight == 3:
+            score = 25
+        elif weight >= 4:
+            score = 18
+        else:
+            score = 10
+        if "e_buff_" in lname or "coresocial" in lname or "emotion" in lname:
+            score += 15
+        if getattr(b, "commodity", None) is not None:
+            score += 6
+        if best_buff is None or score > best_score:
+            best_buff = b
+            best_score = score
+
+    cached_by_mood[norm_mood] = best_buff
+    return best_buff
+
+
+def _apply_buff_to_sim(sim_info, buff, duration_min=None):
+    handle = None
+    if hasattr(sim_info, "add_buff_from_op"):
+        try:
+            handle = sim_info.add_buff_from_op(buff)
+        except Exception:
+            handle = None
+    has_buff_fn = getattr(sim_info, "has_buff", None)
+    if callable(has_buff_fn):
+        if not has_buff_fn(buff):
+            debug_add = getattr(sim_info, "debug_add_buff_by_type", None)
+            if callable(debug_add):
+                try:
+                    debug_add(buff)
+                except Exception:
+                    pass
+        if not has_buff_fn(buff):
+            add_fn = getattr(sim_info, "add_buff", None)
+            if callable(add_fn):
+                try:
+                    res_handle = add_fn(buff)
+                    if res_handle is not None and not handle:
+                        handle = res_handle
+                except Exception:
+                    pass
+    if duration_min and handle:
+        _schedule_buff_removal(sim_info, handle, duration_min)
+    if callable(has_buff_fn):
+        return bool(has_buff_fn(buff))
+    return True
+
 
 def _schedule_buff_removal(owner_or_sim_id, buff_handle, minutes):
     try:
@@ -66,8 +325,11 @@ def mutate_game_state(params, autonomy_lock=None):
     applied = {
         "sim_id": sim_id,
         "relationships": {},
+        "relationship_deltas": {},
         "buffs_added": [],
         "buffs_removed": [],
+        "buffs_missing": [],
+        "buff_names_added": [],
         "traits_added": [],
         "traits_removed": [],
         "skipped_traits": [],
@@ -96,7 +358,8 @@ def mutate_game_state(params, autonomy_lock=None):
             track = stat_mgr.get(track_id)
             if track is not None:
                 tracker.add_relationship_score(tid, float(delta), track)
-                applied["relationships"][str(key)] = float(tracker.get_relationship_score(tid, track) or 0.0)
+                applied["relationships"][str(key)] = round(float(tracker.get_relationship_score(tid, track) or 0.0), 1)
+                applied["relationship_deltas"][str(key)] = round(float(delta), 1)
 
         for bid in params.get("add_rel_bits") or []:
             bit = bit_mgr.get(int(bid))
@@ -127,16 +390,63 @@ def mutate_game_state(params, autonomy_lock=None):
                 loot.apply_to_resolver(resolver)
                 applied["loot_applied"].append(int(lid))
 
-    # 3. Buffs (timed or session-managed)
+    # 3. Mood resolution & Buffs (timed or session-managed)
     buff_mgr = services.get_instance_manager(Types.BUFF)
     duration_min = params.get("buff_duration_minutes")
+    added_buff_ids = set()
+
+    if params.get("mood"):
+        mood_req = _normalize_mood_name(params.get("mood"))
+        if mood_req:
+            applied["mood_requested"] = mood_req
+            prev_entries = _APPLIED_MOOD_BUFFS.get(sim_id) or []
+            kept_entries = []
+            for prev_mood, prev_buff in prev_entries:
+                if prev_mood != mood_req and prev_buff is not None:
+                    try:
+                        if hasattr(sim_info, "remove_buff_by_type"):
+                            sim_info.remove_buff_by_type(prev_buff)
+                            prev_gid = int(getattr(prev_buff, "guid64", 0) or 0)
+                            if prev_gid:
+                                applied["buffs_removed"].append(prev_gid)
+                    except Exception:
+                        pass
+                else:
+                    kept_entries.append((prev_mood, prev_buff))
+            live_mood_buff = _resolve_live_mood_buff(buff_mgr, mood_req)
+            if live_mood_buff is not None:
+                dur = duration_min if duration_min else (
+                    120 if getattr(live_mood_buff, "commodity", None) is None else None
+                )
+                ok_mood = _apply_buff_to_sim(sim_info, live_mood_buff, duration_min=dur)
+                if ok_mood:
+                    mgid = int(getattr(live_mood_buff, "guid64", 0) or 0)
+                    if mgid:
+                        applied["buffs_added"].append(mgid)
+                        added_buff_ids.add(mgid)
+                    mname = str(getattr(live_mood_buff, "__name__", "") or mood_req)
+                    applied["buff_names_added"].append(mname)
+                    _APPLIED_MOOD_BUFFS[sim_id] = [(mood_req, live_mood_buff)]
+                else:
+                    _APPLIED_MOOD_BUFFS[sim_id] = kept_entries
+            else:
+                _APPLIED_MOOD_BUFFS[sim_id] = kept_entries
+
     for bid in params.get("add_buffs") or []:
-        buff = buff_mgr.get(int(bid))
-        if buff is not None:
-            handle = sim_info.add_buff_from_op(buff)
-            applied["buffs_added"].append(int(bid))
-            if duration_min and handle:
-                _schedule_buff_removal(sim_info, handle, duration_min)
+        bid_int = int(bid)
+        if bid_int in added_buff_ids:
+            continue
+        buff = buff_mgr.get(bid_int)
+        if buff is None:
+            applied["buffs_missing"].append(bid_int)
+            continue
+        ok_buff = _apply_buff_to_sim(sim_info, buff, duration_min=duration_min)
+        if ok_buff:
+            applied["buffs_added"].append(bid_int)
+            added_buff_ids.add(bid_int)
+            bname = str(getattr(buff, "__name__", "") or "")
+            if bname:
+                applied["buff_names_added"].append(bname)
     for bid in params.get("remove_buffs") or []:
         buff = buff_mgr.get(int(bid))
         if buff is not None:
@@ -181,6 +491,14 @@ def mutate_game_state(params, autonomy_lock=None):
         else:
             autonomy_lock.unlock_sim(sim_id)
         applied["autonomy_held"] = bool(params["hold_autonomy"])
+
+    if hasattr(sim_info, "get_mood"):
+        try:
+            cur_mood = sim_info.get_mood()
+            if cur_mood is not None:
+                applied["current_mood"] = str(getattr(cur_mood, "__name__", cur_mood))
+        except Exception:
+            pass
 
     applied["applied"] = True
     return applied

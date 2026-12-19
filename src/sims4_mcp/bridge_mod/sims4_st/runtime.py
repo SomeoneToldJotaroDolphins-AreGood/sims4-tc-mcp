@@ -4,7 +4,7 @@
 from .adapters import AdapterRegistry
 from .config import load_bridge_config, log_info
 from .context import get_scene_context
-from .executor import SceneAutonomyLock, execute_sim_actions
+from .executor import PendingMixerQueue, SceneAutonomyLock, execute_sim_actions
 from .ipc import BridgeIPCClient
 from .state_mutator import (
     apply_sim_appearance_rpc,
@@ -28,6 +28,7 @@ class BridgeRuntime(object):
             default_seconds=self.config.scene_lock_seconds,
             freeze_needs=self.config.freeze_needs_while_locked,
         )
+        self.pending_mixers = PendingMixerQueue()
         self.ui = ui or NativeRoleplayUI(ui_mode=self.config.reply_ui_mode)
         self.ipc = BridgeIPCClient(
             host=self.config.host,
@@ -36,12 +37,16 @@ class BridgeRuntime(object):
             adapters_provider=self.adapters.available_names,
             rpc_dispatcher=self.handle_rpc,
             on_connected=self._on_connected,
-            on_tick=self.autonomy_lock.tick,
+            on_tick=self._on_tick,
         )
         self.last_actor_sim_id = 0
         self.last_target_sim_id = 0
         self.last_target_name = ""
         self._pending_picker = None
+
+    def _on_tick(self):
+        self.autonomy_lock.tick()
+        self.pending_mixers.tick()
 
     def start(self):
         self.ipc.install_zone_pump()
@@ -49,6 +54,7 @@ class BridgeRuntime(object):
         log_info("Sims 4-ST BridgeRuntime started")
 
     def stop(self):
+        self.pending_mixers.clear()
         self.autonomy_lock.unlock_all()
         self.ipc.stop()
 
@@ -120,6 +126,7 @@ class BridgeRuntime(object):
         self.ipc.send_event("request_memory", {})
 
     def end_scene(self):
+        self.pending_mixers.clear()
         self.autonomy_lock.unlock_all()
         self.ipc.send_event("end_scene", {})
         self.ui.show_notification("Sims 4-ST", "Scene ended and autonomy restored.")
@@ -141,6 +148,7 @@ class BridgeRuntime(object):
                 params.get("actions") or [],
                 config=self.config,
                 autonomy_lock=self.autonomy_lock,
+                pending_mixers=self.pending_mixers,
             )
 
         if method == "mutate_game_state":

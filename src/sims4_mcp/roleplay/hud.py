@@ -12,12 +12,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import html
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -365,31 +367,407 @@ def select_default_target_sim(
     return first_id
 
 
+def _format_rel_value(value: Any) -> str:
+    """Format a relationship score rounded cleanly to 1 decimal place."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return f"{round(float(value), 1):.1f}"
+    return str(value)
+
+
+def _format_rel_delta(delta: Any) -> str:
+    """Format a signed relationship delta (e.g. ``+3``, ``-4``, ``+2.5``)."""
+    if not isinstance(delta, (int, float)) or isinstance(delta, bool):
+        return str(delta)
+    rounded = round(float(delta), 1)
+    if rounded == int(rounded):
+        return f"{int(rounded):+d}"
+    return f"{rounded:+.1f}"
+
+
+def _classify_trace_status(
+    actions: list[dict[str, Any]],
+    mutations: list[dict[str, Any]],
+    *,
+    action_error: str = "",
+    gate_skipped: bool = False,
+) -> str:
+    if action_error:
+        return "error"
+    if not actions and not mutations:
+        return "skipped_by_router" if gate_skipped else "none_chosen"
+    if not actions:
+        return "state_only"
+    failed_count = sum(1 for a in actions if str(a.get("status") or "") == "failed")
+    if failed_count == len(actions):
+        return "failed"
+    if failed_count > 0:
+        return "partial"
+    if any(str(a.get("status") or "") == "fallback_queued" or bool(a.get("fallback_used")) for a in actions):
+        return "fallback"
+    if any(bool(a.get("adapted")) for a in actions):
+        return "adapted"
+    return "queued"
+
+
+_TRACE_STATUS_META: dict[str, tuple[str, str]] = {
+    "queued": ("Queued", "success"),
+    "adapted": ("Adapted", "accent"),
+    "fallback": ("Fallback", "warning"),
+    "partial": ("Partial", "warning"),
+    "failed": ("Failed", "error"),
+    "error": ("Error", "error"),
+    "state_only": ("State Only", "accent"),
+    "skipped_by_router": ("Gated", "dim-label"),
+    "none_chosen": ("No Action", "dim-label"),
+}
+
+
 def format_action_summary(actions: list[dict[str, Any]], mutations: list[dict[str, Any]]) -> str:
     """Render a compact badge summarizing dispatched in-game actions and state changes."""
     chunks: list[str] = []
     for act in actions[:4]:
-        if act.get("status") == "failed" and act.get("reason"):
-            chunks.append(f"failed:{act['reason']}")
+        status = str(act.get("status") or "")
+        if status == "failed":
+            chunks.append(f"failed:{act.get('reason') or 'error'}")
+            continue
+        if status == "skipped_duplicate_social":
+            chunks.append("skipped:dup_social")
             continue
         aff = act.get("affordance")
         obj = act.get("target_object")
+        is_fallback = status == "fallback_queued" or bool(act.get("fallback_used"))
+        if is_fallback:
+            fb_label = act.get("fallback_gesture") or act.get("fallback_affordance") or aff or act.get("fallback_affordance_id") or "fallback"
+            chunks.append(f"fallback:{fb_label}")
+            continue
         label = (
             act.get("fallback_gesture")
             or (f"{aff}@{obj}" if aff and obj else None)
             or aff
-            or act.get("status")
+            or status
             or act.get("affordance_id")
         )
         if label:
-            chunks.append(str(label))
+            rendered = str(label)
+            if act.get("adapted"):
+                rendered = f"~{rendered}"
+            if status == "already_active":
+                rendered = f"{rendered} (active)"
+            chunks.append(rendered)
     for mut in mutations[:3]:
         rels = mut.get("relationships") or {}
+        deltas = mut.get("relationship_deltas") if isinstance(mut.get("relationship_deltas"), dict) else {}
         for k, v in rels.items():
-            chunks.append(f"{k}: {v}")
-        for b in mut.get("buffs_added") or []:
-            chunks.append(f"+buff {b}")
+            val_str = _format_rel_value(v)
+            delta = deltas.get(k)
+            if isinstance(delta, (int, float)) and not isinstance(delta, bool) and delta != 0:
+                chunks.append(f"{k}: {val_str} ({_format_rel_delta(delta)})")
+            else:
+                chunks.append(f"{k}: {val_str}")
+        mood_label = str(mut.get("mood_requested") or mut.get("current_mood") or "").replace("Mood_", "").strip()
+        if mood_label:
+            chunks.append(f"mood:{mood_label}")
+        buffs_added = mut.get("buffs_added") or []
+        buff_names = mut.get("buff_names_added") or []
+        for idx, b in enumerate(buffs_added):
+            if idx < len(buff_names) and str(buff_names[idx]).strip():
+                chunks.append(f"+buff {buff_names[idx]}")
+            else:
+                chunks.append(f"+buff {b}")
+        if mut.get("outfit_category"):
+            chunks.append(f"outfit:{mut['outfit_category']}")
     return " | ".join(chunks)
+
+
+def format_live_sim_queue_line(sim: dict[str, Any], *, is_active: bool = False) -> str:
+    """Format a compact live simulation status line for the debug tracker drawer."""
+    sid = sim.get("sim_id")
+    name = str(sim.get("name") or (f"Sim {sid}" if sid is not None else "Sim")).strip()
+    if is_active:
+        name = f"{name} [You]"
+    parts: list[str] = [name]
+
+    mood = str(sim.get("mood") or "Fine").replace("Mood_", "").strip()
+    if mood:
+        parts.append(mood)
+
+    posture = str(sim.get("posture") or "").strip()
+    if posture:
+        parts.append(posture)
+
+    if not is_active:
+        fr = sim.get("friendship")
+        if fr is not None:
+            parts.append(f"Friend {_format_rel_value(fr)}")
+        rm = sim.get("romance")
+        if rm is not None:
+            parts.append(f"Rom {_format_rel_value(rm)}")
+
+    if sim.get("autonomy_held"):
+        parts.append("Lock: ON")
+
+    running = [str(r) for r in (sim.get("running_interactions") or []) if str(r).strip()]
+    if running:
+        parts.append(f"Queue: {', '.join(running[:3])}")
+    else:
+        parts.append("Queue: idle")
+    return " · ".join(parts)
+
+
+def build_action_trace_entry(
+    *,
+    turn_index: int,
+    speaker: str,
+    player_text: str = "",
+    actions: list[dict[str, Any]] | None = None,
+    mutations: list[dict[str, Any]] | None = None,
+    router_decision: dict[str, Any] | None = None,
+    model_used: str = "",
+    action_model: str = "",
+    action_error: str = "",
+    action_status: str = "",
+    action_gate_skipped: bool = False,
+    elapsed_ms: int = 0,
+    timestamp: str = "",
+) -> dict[str, Any]:
+    """Build a structured, plain-English debug trace entry for one roleplay turn."""
+    act_list = list(actions or [])
+    mut_list = list(mutations or [])
+    rdec = dict(router_decision or {})
+    gate_skipped = bool(action_gate_skipped or rdec.get("gate_skipped"))
+    status = str(action_status or "").strip() or _classify_trace_status(
+        act_list,
+        mut_list,
+        action_error=action_error,
+        gate_skipped=gate_skipped,
+    )
+    status_label, status_level = _TRACE_STATUS_META.get(status, (status.replace("_", " ").title(), "dim-label"))
+
+    r_parts: list[str] = []
+    if rdec.get("interaction_type"):
+        r_parts.append(str(rdec["interaction_type"]))
+    if rdec.get("recommended_tier"):
+        r_parts.append(str(rdec["recommended_tier"]))
+    cues = rdec.get("action_cues") or []
+    cue_strs: list[str] = []
+    for cue in cues[:3]:
+        if isinstance(cue, dict) and cue.get("intent"):
+            cue_strs.append(str(cue["intent"]))
+        elif isinstance(cue, str) and cue.strip():
+            cue_strs.append(cue.strip())
+    if cue_strs:
+        r_parts.append(f"cues: {', '.join(cue_strs)}")
+    if gate_skipped:
+        r_parts.append("gated")
+    router_summary = " · ".join(r_parts)
+
+    action_lines: list[dict[str, str]] = []
+    for act in act_list:
+        st = str(act.get("status") or "unknown")
+        who = str(act.get("sim_name") or (f"Sim {act['sim_id']}" if act.get("sim_id") is not None else "Sim"))
+        target_name = str(act.get("target_sim_name") or "")
+        target_obj = str(act.get("target_object") or "")
+        target_str = f" → {target_name}" if target_name else (f" @ {target_obj}" if target_obj else "")
+        req_name = str(act.get("requested_display_name") or act.get("requested_affordance") or "")
+        req_id = act.get("requested_affordance_id")
+        eff_name = str(act.get("affordance_display_name") or act.get("affordance") or "")
+        eff_id = act.get("affordance_id")
+        is_fb = st == "fallback_queued" or bool(act.get("fallback_used"))
+
+        details: list[str] = []
+        if st == "failed":
+            reason = str(act.get("reason") or "error")
+            label = req_name or eff_name or (f"#{req_id}" if req_id is not None else "action")
+            summary = f"{who}: failed {label}{target_str} ({reason})"
+            if act.get("affordance") and req_name and act["affordance"] != req_name:
+                details.append(f"Affordance: {act['affordance']}")
+            if req_id is not None:
+                details.append(f"Requested ID: {req_id}")
+            if act.get("intent"):
+                details.append(f"Intent: {act['intent']}")
+            avail = act.get("available_affordances") or []
+            if avail:
+                details.append(f"Available: {', '.join(str(x) for x in avail[:4])}")
+            action_lines.append({"badge": "Failed", "level": "error", "summary": summary, "detail": " · ".join(details)})
+        elif st == "skipped_duplicate_social":
+            label = req_name or eff_name or (f"#{req_id}" if req_id is not None else "social")
+            summary = f"{who}: skipped duplicate {label}{target_str}"
+            if req_id is not None:
+                details.append(f"Requested ID: {req_id}")
+            details.append("Already dispatched a social interaction between this pair on the same turn.")
+            action_lines.append({"badge": "Skipped", "level": "dim-label", "summary": summary, "detail": " · ".join(details)})
+        elif is_fb:
+            fb_label = str(act.get("fallback_gesture") or act.get("fallback_affordance") or eff_name or "fallback")
+            fb_reason = str(act.get("fallback_reason") or "affordance_unavailable")
+            summary = f"{who}: fallback → {fb_label}{target_str} ({fb_reason})"
+            if req_name or req_id is not None:
+                req_part = req_name or str(req_id)
+                if req_id is not None and req_name:
+                    req_part = f"{req_name} (#{req_id})"
+                details.append(f"Requested: {req_part}")
+            fb_aff = act.get("fallback_affordance")
+            fb_id = act.get("fallback_affordance_id")
+            if fb_aff or fb_id is not None:
+                fb_part = f"{fb_aff} (#{fb_id})" if fb_aff and fb_id is not None else str(fb_aff or f"#{fb_id}")
+                details.append(f"Ran: {fb_part}")
+            if act.get("intent"):
+                details.append(f"Intent: {act['intent']}")
+            action_lines.append({"badge": "Fallback", "level": "warning", "summary": summary, "detail": " · ".join(details)})
+        elif act.get("adapted"):
+            eff_label = eff_name or (f"#{eff_id}" if eff_id is not None else "action")
+            summary = f"{who}: adapted → {eff_label}{target_str}"
+            if req_name or req_id is not None:
+                req_part = f"{req_name} (#{req_id})" if req_name and req_id is not None else str(req_name or f"#{req_id}")
+                details.append(f"Requested: {req_part}")
+            if act.get("adapt_reason"):
+                details.append(f"Reason: {act['adapt_reason']}")
+            if eff_id is not None:
+                details.append(f"Ran ID: {eff_id}")
+            if act.get("intent"):
+                details.append(f"Intent: {act['intent']}")
+            action_lines.append({"badge": "Adapted", "level": "accent", "summary": summary, "detail": " · ".join(details)})
+        else:
+            eff_label = eff_name or act.get("fallback_gesture") or (f"#{eff_id}" if eff_id is not None else st)
+            active_suffix = " (already active)" if st == "already_active" else ""
+            summary = f"{who}: {eff_label}{target_str}{active_suffix}"
+            if act.get("affordance") and act["affordance"] != eff_label:
+                details.append(f"Tuning: {act['affordance']}")
+            if eff_id is not None:
+                details.append(f"ID: {eff_id}")
+            details.append(f"Status: {st}")
+            if act.get("intent"):
+                details.append(f"Intent: {act['intent']}")
+            action_lines.append({"badge": "Active" if st == "already_active" else "Queued", "level": "success", "summary": summary, "detail": " · ".join(details)})
+
+    mutation_lines: list[dict[str, str]] = []
+    for mut in mut_list:
+        who = str(mut.get("sim_name") or (f"Sim {mut['sim_id']}" if mut.get("sim_id") is not None else "Sim"))
+        rels = mut.get("relationships") or {}
+        deltas = mut.get("relationship_deltas") if isinstance(mut.get("relationship_deltas"), dict) else {}
+        for rk, rv in rels.items():
+            val_str = _format_rel_value(rv)
+            delta = deltas.get(rk)
+            title = str(rk).replace("_", " ").title()
+            if isinstance(delta, (int, float)) and not isinstance(delta, bool) and delta != 0:
+                d_str = _format_rel_delta(delta)
+                summary = f"{title}: {val_str} ({d_str})"
+                detail = f"New total {rk} score (-100 to +100 scale); changed by {d_str}."
+            else:
+                summary = f"{title}: {val_str}"
+                detail = f"New total {rk} score (-100 to +100 scale)."
+            mutation_lines.append({"badge": "Rel", "level": "accent", "summary": summary, "detail": detail})
+
+        mood_req = str(mut.get("mood_requested") or "").replace("Mood_", "").strip()
+        cur_mood = str(mut.get("current_mood") or "").replace("Mood_", "").strip()
+        if mood_req and cur_mood:
+            mutation_lines.append({
+                "badge": "Mood",
+                "level": "success",
+                "summary": f"{who}: mood {mood_req} → {cur_mood}",
+                "detail": "Requested emotion mapped to a live in-game moodlet.",
+            })
+        elif mood_req or cur_mood:
+            lbl = mood_req or cur_mood
+            mutation_lines.append({
+                "badge": "Mood",
+                "level": "success",
+                "summary": f"{who}: mood {lbl}",
+                "detail": "Current or requested Sim mood state.",
+            })
+
+        buffs_added = mut.get("buffs_added") or []
+        buff_names = mut.get("buff_names_added") or []
+        for idx, bid in enumerate(buffs_added):
+            bname = str(buff_names[idx]).strip() if idx < len(buff_names) else ""
+            if bname and bname != str(bid):
+                summary = f"{who}: +Buff {bname} (#{bid})"
+            else:
+                summary = f"{who}: +Buff #{bid}"
+            mutation_lines.append({"badge": "Buff+", "level": "success", "summary": summary, "detail": "Added buff/moodlet to Sim."})
+
+        for bid in mut.get("buffs_removed") or []:
+            mutation_lines.append({"badge": "Buff-", "level": "dim-label", "summary": f"{who}: -Buff #{bid}", "detail": "Removed buff/moodlet from Sim."})
+
+        missing_buffs = mut.get("buffs_missing") or []
+        if missing_buffs:
+            mutation_lines.append({
+                "badge": "Missing",
+                "level": "warning",
+                "summary": f"{who}: missing buff IDs {', '.join(str(b) for b in missing_buffs[:4])}",
+                "detail": "Buff tuning ID was not found in the running game's instance manager.",
+            })
+
+        if mut.get("outfit_category"):
+            mutation_lines.append({
+                "badge": "Outfit",
+                "level": "accent",
+                "summary": f"{who}: outfit → {mut['outfit_category']}",
+                "detail": "Switched Sim's active outfit category.",
+            })
+
+        for tid in mut.get("traits_added") or []:
+            mutation_lines.append({"badge": "Trait+", "level": "success", "summary": f"{who}: +Trait #{tid}", "detail": "Added trait to Sim."})
+        for tid in mut.get("traits_removed") or []:
+            mutation_lines.append({"badge": "Trait-", "level": "dim-label", "summary": f"{who}: -Trait #{tid}", "detail": "Removed trait from Sim."})
+        for tid in mut.get("skipped_traits") or []:
+            mutation_lines.append({"badge": "Skipped", "level": "warning", "summary": f"{who}: refused unsafe trait #{tid}", "detail": "Guardrail blocked non-gameplay lifecycle/occult trait."})
+
+        if mut.get("autonomy_held") is not None:
+            held_txt = "ON" if mut["autonomy_held"] else "OFF"
+            mutation_lines.append({"badge": "Lock", "level": "dim-label", "summary": f"{who}: autonomy lock {held_txt}", "detail": "Controls whether free-will AI can interrupt roleplay actions."})
+
+    tooltip_lines: list[str] = [f"Turn #{turn_index} · {status_label}"]
+    for line in action_lines:
+        tooltip_lines.append(f"• {line['summary']}")
+        if line["detail"]:
+            tooltip_lines.append(f"  {line['detail']}")
+    for line in mutation_lines:
+        tooltip_lines.append(f"• {line['summary']}")
+        if line["detail"]:
+            tooltip_lines.append(f"  {line['detail']}")
+    if action_error:
+        tooltip_lines.append(f"• Action error: {action_error}")
+    elif not action_lines and not mutation_lines:
+        if gate_skipped:
+            tooltip_lines.append("• Router gated this turn as casual banter (no action call).")
+        else:
+            tooltip_lines.append("• No in-game actions or state changes chosen.")
+    if router_summary:
+        tooltip_lines.append(f"Router: {router_summary}")
+    if action_model:
+        tooltip_lines.append(f"Action model: {action_model}")
+    if elapsed_ms:
+        tooltip_lines.append(f"Elapsed: {elapsed_ms} ms")
+
+    return {
+        "turn_index": int(turn_index),
+        "timestamp": timestamp or time.strftime("%H:%M:%S"),
+        "speaker": str(speaker or "Character"),
+        "player_text": str(player_text or ""),
+        "status": status,
+        "status_label": status_label,
+        "status_level": status_level,
+        "router_summary": router_summary,
+        "model_used": str(model_used or ""),
+        "action_model": str(action_model or ""),
+        "action_error": str(action_error or ""),
+        "elapsed_ms": int(elapsed_ms or 0),
+        "action_lines": action_lines,
+        "mutation_lines": mutation_lines,
+        "plain_tooltip": "\n".join(tooltip_lines),
+        "raw": {
+            "turn_index": int(turn_index),
+            "speaker": str(speaker or "Character"),
+            "status": status,
+            "router_decision": rdec,
+            "model_used": str(model_used or ""),
+            "action_model": str(action_model or ""),
+            "action_error": str(action_error or ""),
+            "elapsed_ms": int(elapsed_ms or 0),
+            "actions": act_list,
+            "mutations": mut_list,
+        },
+    }
 
 
 def short_model_name(model_id: str, max_len: int = 28) -> str:
@@ -493,6 +871,28 @@ _HUD_CSS = """
 .status-dot {
     font-size: 10px;
 }
+
+.tracker-panel {
+    border-top: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+    background-color: color-mix(in srgb, currentColor 3%, transparent);
+    padding: 8px 12px;
+}
+
+.tracker-card {
+    border-radius: 10px;
+    padding: 8px 10px;
+}
+
+.tracker-badge {
+    border-radius: 999px;
+    padding: 1px 7px;
+    background-color: color-mix(in srgb, currentColor 12%, transparent);
+}
+
+.chip-action-btn {
+    padding: 1px 8px;
+    min-height: 20px;
+}
 """
 
 
@@ -582,6 +982,9 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             self._filtered_models: list[dict[str, Any]] = []
             self._tier_rows: dict[str, Any] = {}
             self._scope_keys: list[str] = [k for k, _lbl in _SCOPE_OPTIONS]
+            self._action_traces: list[dict[str, Any]] = []
+            self._turn_counter: int = 0
+            self._last_scene_sims: list[dict[str, Any]] = []
 
             self.set_title("Sims 4-ST HUD")
             self.set_default_size(660, self._expanded_height)
@@ -638,6 +1041,10 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             self.header_bar.pack_start(self.model_pill)
 
             # Header end controls
+            self.tracker_btn = Gtk.ToggleButton(icon_name="utilities-terminal-symbolic")
+            self.tracker_btn.add_css_class("flat")
+            self.tracker_btn.set_tooltip_text("Toggle Action Status Tracker (Debug)")
+
             self.pin_btn = Gtk.ToggleButton(icon_name="view-pin-symbolic")
             self.pin_btn.add_css_class("flat")
             self.pin_btn.set_tooltip_text("Toggle compact toolbar mode")
@@ -648,6 +1055,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
 
             self.header_bar.pack_end(self.collapse_btn)
             self.header_bar.pack_end(self.pin_btn)
+            self.header_bar.pack_end(self.tracker_btn)
 
             # ── Top Bar 2: Native Scene Toolbar ──
             self.toolbar_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -724,10 +1132,18 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             else:
                 self.transcript_scroll.set_child(self.messages_box)
 
+            self.tracker_revealer = self._build_action_tracker_panel()
+
+            self.content_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            self.content_box.set_vexpand(True)
+            self.content_box.set_hexpand(True)
+            self.content_box.append(self.transcript_scroll)
+            self.content_box.append(self.tracker_revealer)
+
             if self.toolbar_view is not None:
-                self.toolbar_view.set_content(self.transcript_scroll)
+                self.toolbar_view.set_content(self.content_box)
             else:
-                root_fallback.append(self.transcript_scroll)
+                root_fallback.append(self.content_box)
 
             # ── Bottom Composer Bar ──
             composer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -762,6 +1178,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
 
             # Signals
             self.model_popover.connect("show", self._on_model_popover_shown)
+            self.tracker_btn.connect("toggled", self._on_tracker_btn_toggled)
             self.pin_btn.connect("toggled", self._on_pin_toggled)
             self.collapse_btn.connect("clicked", lambda _btn: self.toggle_collapsed())
             self.target_combo.connect("notify::selected", self._on_target_changed)
@@ -791,6 +1208,280 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
         @property
         def is_collapsed(self) -> bool:
             return self._collapsed
+
+        @property
+        def is_tracker_visible(self) -> bool:
+            return bool(self.tracker_revealer.get_reveal_child())
+
+        def toggle_action_tracker(self, visible: bool | None = None) -> None:
+            want = (not self.is_tracker_visible) if visible is None else bool(visible)
+            if self._collapsed and want:
+                self.toggle_collapsed()
+            self.tracker_revealer.set_reveal_child(want)
+            if bool(self.tracker_btn.get_active()) != want:
+                prev_sync = self._syncing_ui
+                self._syncing_ui = True
+                try:
+                    self.tracker_btn.set_active(want)
+                finally:
+                    self._syncing_ui = prev_sync
+
+        def _on_tracker_btn_toggled(self, btn: Gtk.ToggleButton) -> None:
+            if self._syncing_ui:
+                return
+            self.toggle_action_tracker(bool(btn.get_active()))
+
+        def _build_action_tracker_panel(self) -> Gtk.Revealer:
+            revealer = Gtk.Revealer()
+            revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_UP)
+            revealer.set_reveal_child(False)
+
+            panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            panel.add_css_class("tracker-panel")
+
+            hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            title = Gtk.Label(label="Action Status Tracker")
+            title.add_css_class("caption-heading")
+            title.set_xalign(0.0)
+            hdr.append(title)
+
+            self.tracker_status_pill = Gtk.Label(label="Idle")
+            self.tracker_status_pill.add_css_class("caption")
+            self.tracker_status_pill.add_css_class("tracker-badge")
+            self.tracker_status_pill.add_css_class("dim-label")
+            hdr.append(self.tracker_status_pill)
+
+            spacer = Gtk.Box()
+            spacer.set_hexpand(True)
+            hdr.append(spacer)
+
+            self.tracker_copy_btn = Gtk.Button(label="Copy JSON")
+            self.tracker_copy_btn.add_css_class("flat")
+            self.tracker_copy_btn.add_css_class("caption")
+            self.tracker_copy_btn.set_tooltip_text("Copy action tracker debug traces as JSON")
+            self.tracker_copy_btn.connect("clicked", lambda _b: self._copy_action_traces())
+            hdr.append(self.tracker_copy_btn)
+
+            self.tracker_clear_btn = Gtk.Button(label="Clear")
+            self.tracker_clear_btn.add_css_class("flat")
+            self.tracker_clear_btn.add_css_class("caption")
+            self.tracker_clear_btn.set_tooltip_text("Clear recorded turn traces")
+            self.tracker_clear_btn.connect("clicked", lambda _b: self._clear_action_traces())
+            hdr.append(self.tracker_clear_btn)
+            panel.append(hdr)
+
+            self.tracker_live_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            live_empty = Gtk.Label(label="Live Sim Queue: waiting for scene data…")
+            live_empty.add_css_class("caption")
+            live_empty.add_css_class("dim-label")
+            live_empty.set_xalign(0.0)
+            self.tracker_live_box.append(live_empty)
+            panel.append(self.tracker_live_box)
+
+            self.tracker_scroll = Gtk.ScrolledWindow()
+            self.tracker_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            self.tracker_scroll.set_min_content_height(150)
+            self.tracker_scroll.set_max_content_height(210)
+            self.tracker_scroll.set_propagate_natural_height(True)
+
+            self.tracker_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            self.tracker_scroll.set_child(self.tracker_list_box)
+            panel.append(self.tracker_scroll)
+
+            revealer.set_child(panel)
+            return revealer
+
+        def _set_tracker_status_pill(self, label: str, level: str = "dim-label") -> None:
+            if not hasattr(self, "tracker_status_pill"):
+                return
+            self.tracker_status_pill.set_text(label)
+            for cls in ("success", "accent", "warning", "error", "dim-label"):
+                self.tracker_status_pill.remove_css_class(cls)
+            if level in ("success", "accent", "warning", "error", "dim-label"):
+                self.tracker_status_pill.add_css_class(level)
+
+        def _clear_box_children(self, box: Gtk.Box) -> None:
+            child = box.get_first_child()
+            while child is not None:
+                nxt = child.get_next_sibling()
+                box.remove(child)
+                child = nxt
+
+        def _refresh_tracker_live(self) -> None:
+            if not hasattr(self, "tracker_live_box"):
+                return
+            self._clear_box_children(self.tracker_live_box)
+            sims = self._last_scene_sims
+            if not sims:
+                lbl = Gtk.Label(label="Live Sim Queue: waiting for scene data…")
+                lbl.add_css_class("caption")
+                lbl.add_css_class("dim-label")
+                lbl.set_xalign(0.0)
+                self.tracker_live_box.append(lbl)
+                return
+            selected_tid = self._selected_target_sim_id()
+            picked: list[dict[str, Any]] = []
+            seen_ids: set[int] = set()
+            for s in sims:
+                sid = int(s.get("sim_id") or 0)
+                if sid == self._active_sim_id or (selected_tid is not None and sid == selected_tid):
+                    picked.append(s)
+                    seen_ids.add(sid)
+            for s in sims:
+                if len(picked) >= 3:
+                    break
+                sid = int(s.get("sim_id") or 0)
+                if sid not in seen_ids:
+                    picked.append(s)
+                    seen_ids.add(sid)
+            for s in picked:
+                sid = int(s.get("sim_id") or 0)
+                line = format_live_sim_queue_line(s, is_active=(self._active_sim_id == sid))
+                lbl = Gtk.Label(label=line)
+                lbl.add_css_class("caption")
+                lbl.add_css_class("dim-label")
+                lbl.set_xalign(0.0)
+                lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                lbl.set_selectable(True)
+                self.tracker_live_box.append(lbl)
+
+        def _record_action_trace(self, trace: dict[str, Any]) -> None:
+            self._action_traces.insert(0, trace)
+            if len(self._action_traces) > 25:
+                del self._action_traces[25:]
+            self._set_tracker_status_pill(
+                str(trace.get("status_label") or "Updated"),
+                str(trace.get("status_level") or "dim-label"),
+            )
+            self._render_action_traces()
+
+        def _render_action_traces(self) -> None:
+            if not hasattr(self, "tracker_list_box"):
+                return
+            self._clear_box_children(self.tracker_list_box)
+            if not self._action_traces:
+                empty = Gtk.Label(label="No turn traces yet. Send a message to inspect actions and state updates.")
+                empty.add_css_class("caption")
+                empty.add_css_class("dim-label")
+                empty.set_xalign(0.0)
+                empty.set_wrap(True)
+                self.tracker_list_box.append(empty)
+                return
+
+            for trace in self._action_traces:
+                card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+                card.add_css_class("card")
+                card.add_css_class("tracker-card")
+
+                top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                t_hdr = Gtk.Label(
+                    label=f"#{trace['turn_index']} · {trace['speaker']} · {trace['timestamp']}"
+                )
+                t_hdr.add_css_class("caption-heading")
+                t_hdr.set_xalign(0.0)
+                t_hdr.set_hexpand(True)
+                top.append(t_hdr)
+
+                if trace.get("elapsed_ms"):
+                    ms_lbl = Gtk.Label(label=f"{trace['elapsed_ms']}ms")
+                    ms_lbl.add_css_class("caption")
+                    ms_lbl.add_css_class("dim-label")
+                    top.append(ms_lbl)
+
+                st_pill = Gtk.Label(label=str(trace.get("status_label") or ""))
+                st_pill.add_css_class("caption")
+                st_pill.add_css_class("tracker-badge")
+                lvl = str(trace.get("status_level") or "dim-label")
+                if lvl in ("success", "accent", "warning", "error", "dim-label"):
+                    st_pill.add_css_class(lvl)
+                top.append(st_pill)
+                card.append(top)
+
+                meta_parts: list[str] = []
+                if trace.get("router_summary"):
+                    meta_parts.append(f"Router: {trace['router_summary']}")
+                if trace.get("action_model"):
+                    meta_parts.append(f"Action AI: {short_model_name(trace['action_model'], max_len=24)}")
+                if meta_parts:
+                    meta_lbl = Gtk.Label(label=" · ".join(meta_parts))
+                    meta_lbl.add_css_class("caption")
+                    meta_lbl.add_css_class("dim-label")
+                    meta_lbl.set_xalign(0.0)
+                    meta_lbl.set_wrap(True)
+                    meta_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                    card.append(meta_lbl)
+
+                if trace.get("action_error"):
+                    err_lbl = Gtk.Label(label=f"Error: {trace['action_error']}")
+                    err_lbl.add_css_class("caption")
+                    err_lbl.add_css_class("error")
+                    err_lbl.set_xalign(0.0)
+                    err_lbl.set_wrap(True)
+                    err_lbl.set_selectable(True)
+                    card.append(err_lbl)
+
+                all_lines = list(trace.get("action_lines") or []) + list(trace.get("mutation_lines") or [])
+                if all_lines:
+                    for item in all_lines:
+                        lrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                        badge = Gtk.Label(label=str(item.get("badge") or "•"))
+                        badge.add_css_class("caption")
+                        badge.add_css_class("tracker-badge")
+                        blvl = str(item.get("level") or "dim-label")
+                        if blvl in ("success", "accent", "warning", "error", "dim-label"):
+                            badge.add_css_class(blvl)
+                        badge.set_valign(Gtk.Align.START)
+                        lrow.append(badge)
+
+                        tcol = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                        sum_lbl = Gtk.Label(label=str(item.get("summary") or ""))
+                        sum_lbl.add_css_class("caption")
+                        sum_lbl.set_xalign(0.0)
+                        sum_lbl.set_wrap(True)
+                        sum_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                        sum_lbl.set_selectable(True)
+                        tcol.append(sum_lbl)
+                        if item.get("detail"):
+                            det_lbl = Gtk.Label(label=str(item["detail"]))
+                            det_lbl.add_css_class("caption")
+                            det_lbl.add_css_class("dim-label")
+                            det_lbl.set_xalign(0.0)
+                            det_lbl.set_wrap(True)
+                            det_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                            det_lbl.set_selectable(True)
+                            tcol.append(det_lbl)
+                        lrow.append(tcol)
+                        card.append(lrow)
+                elif not trace.get("action_error"):
+                    note = (
+                        "Router gated this turn (casual banter) — no action model call."
+                        if trace.get("status") == "skipped_by_router"
+                        else "No actions or state mutations were chosen on this turn."
+                    )
+                    note_lbl = Gtk.Label(label=note)
+                    note_lbl.add_css_class("caption")
+                    note_lbl.add_css_class("dim-label")
+                    note_lbl.set_xalign(0.0)
+                    note_lbl.set_wrap(True)
+                    card.append(note_lbl)
+
+                self.tracker_list_box.append(card)
+
+        def _copy_action_traces(self) -> None:
+            payload = json.dumps([t.get("raw") or t for t in self._action_traces], indent=2, ensure_ascii=False)
+            display_obj = Gdk.Display.get_default()
+            if display_obj is not None:
+                clipboard = display_obj.get_clipboard()
+                if clipboard is not None:
+                    clipboard.set(payload)
+                    self._show_toast("Copied action traces JSON")
+                    return
+            self._show_toast("Clipboard unavailable")
+
+        def _clear_action_traces(self) -> None:
+            self._action_traces.clear()
+            self._set_tracker_status_pill("Idle", "dim-label")
+            self._render_action_traces()
 
         def _show_toast(self, message: str, *, timeout: int = 3) -> None:
             if adw_mod is not None and self.toast_overlay is not None:
@@ -1097,11 +1788,13 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
                     self._expanded_height = h
                 self.toolbar_box.set_visible(False)
                 self.transcript_scroll.set_visible(False)
+                self.tracker_revealer.set_visible(False)
                 self.collapse_btn.set_icon_name("pan-up-symbolic")
                 self.set_default_size(self.get_width() or 660, 112)
             else:
                 self.toolbar_box.set_visible(not self._compact)
                 self.transcript_scroll.set_visible(True)
+                self.tracker_revealer.set_visible(True)
                 self.collapse_btn.set_icon_name("pan-down-symbolic")
                 self.set_default_size(self.get_width() or 660, self._expanded_height)
 
@@ -1156,6 +1849,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             is_user: bool,
             badge: str = "",
             model_used: str = "",
+            trace: dict[str, Any] | None = None,
         ) -> None:
             bubble = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
 
@@ -1193,12 +1887,24 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
                         mchip.set_tooltip_text(f"Model: {model_used}")
                         chips.append(mchip)
                     if badge:
-                        achip = Gtk.Label(label=badge)
+                        achip = Gtk.Button()
+                        achip.add_css_class("flat")
                         achip.add_css_class("chip-meta")
-                        achip.add_css_class("caption")
-                        achip.add_css_class("dim-label")
-                        achip.set_ellipsize(Pango.EllipsizeMode.END)
-                        achip.set_max_width_chars(44)
+                        achip.add_css_class("chip-action-btn")
+                        if trace is not None:
+                            tlvl = str(trace.get("status_level") or "")
+                            if tlvl in ("warning", "error"):
+                                achip.add_css_class(tlvl)
+                            if trace.get("plain_tooltip"):
+                                achip.set_tooltip_text(str(trace["plain_tooltip"]))
+                        albl = Gtk.Label(label=badge)
+                        albl.add_css_class("caption")
+                        if trace is None or str(trace.get("status_level") or "") not in ("warning", "error"):
+                            albl.add_css_class("dim-label")
+                        albl.set_ellipsize(Pango.EllipsizeMode.END)
+                        albl.set_max_width_chars(44)
+                        achip.set_child(albl)
+                        achip.connect("clicked", lambda _b: self.toggle_action_tracker(True))
                         chips.append(achip)
                     bubble.append(chips)
 
@@ -1332,12 +2038,42 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             if not data.get("ok"):
                 return
             for turn in data.get("turns") or []:
-                badge = format_action_summary(turn.get("actions") or [], turn.get("mutations") or [])
+                is_user = turn.get("role") == "user"
+                actions = turn.get("actions") or []
+                mutations = turn.get("mutations") or []
+                badge = format_action_summary(actions, mutations)
+                trace: dict[str, Any] | None = None
+                if not is_user and (
+                    actions
+                    or mutations
+                    or turn.get("action_status")
+                    or turn.get("action_error")
+                    or turn.get("router_summary")
+                ):
+                    self._turn_counter += 1
+                    r_sum = turn.get("router_summary") if isinstance(turn.get("router_summary"), dict) else {}
+                    if not r_sum and turn.get("router_tier"):
+                        r_sum = {"recommended_tier": turn["router_tier"]}
+                    trace = build_action_trace_entry(
+                        turn_index=self._turn_counter,
+                        speaker=str(turn.get("speaker") or "Sim"),
+                        actions=actions,
+                        mutations=mutations,
+                        router_decision=r_sum,
+                        model_used=str(turn.get("model_used") or ""),
+                        action_model=str(turn.get("action_model") or ""),
+                        action_error=str(turn.get("action_error") or ""),
+                        action_status=str(turn.get("action_status") or ""),
+                        action_gate_skipped=bool(r_sum.get("gate_skipped")),
+                    )
+                    self._record_action_trace(trace)
                 self._append_turn(
                     str(turn.get("speaker") or turn.get("role") or "Sim"),
                     str(turn.get("content") or ""),
-                    is_user=(turn.get("role") == "user"),
+                    is_user=is_user,
                     badge=badge,
+                    model_used=str(turn.get("model_used") or ""),
+                    trace=trace,
                 )
 
         def refresh_scene(self) -> None:
@@ -1458,6 +2194,8 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
                             break
                 self._target_items = new_items
                 self._set_dropdown_items(self.target_combo, [lbl for _sid, lbl in new_items], sel_idx)
+            self._last_scene_sims = sims
+            self._refresh_tracker_live()
 
         def _send_chat(self) -> None:
             text = self.input_box.get_text().strip()
@@ -1470,6 +2208,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             self.send_btn.set_child(_make_spinner())
             self._append_turn("You", text, is_user=True)
             self._show_thinking()
+            self._set_tracker_status_pill("Dispatching…", "accent")
 
             target_sim_id = self._selected_target_sim_id()
             card_id = self._selected_card_id()
@@ -1497,6 +2236,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             self.send_btn.set_icon_name("go-up-symbolic")
             self.input_box.grab_focus()
             if not res.get("ok"):
+                self._set_tracker_status_pill("Error", "error")
                 self._append_system(f"Error: {res.get('error', 'unknown')}")
                 self.refresh_scene()
                 return
@@ -1504,16 +2244,32 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
                 self._append_system(f"Action recognizer note: {res['action_error']}")
             if res.get("dialogue_warning"):
                 self._append_system(f"Dialogue note: {res['dialogue_warning']}")
-            badge = format_action_summary(
-                res.get("actions_dispatched") or [],
-                res.get("mutations_applied") or [],
+            actions = res.get("actions_dispatched") or []
+            mutations = res.get("mutations_applied") or []
+            self._turn_counter += 1
+            trace = build_action_trace_entry(
+                turn_index=self._turn_counter,
+                speaker=str(res.get("speaker_name") or "Character"),
+                player_text=_raw_text,
+                actions=actions,
+                mutations=mutations,
+                router_decision=res.get("router_decision") if isinstance(res.get("router_decision"), dict) else None,
+                model_used=str(res.get("model_used") or ""),
+                action_model=str(res.get("action_model_used") or ""),
+                action_error=str(res.get("action_error") or ""),
+                action_status=str(res.get("action_status") or ""),
+                action_gate_skipped=bool(res.get("action_gate_skipped")),
+                elapsed_ms=int(res.get("elapsed_ms") or 0),
             )
+            self._record_action_trace(trace)
+            badge = format_action_summary(actions, mutations)
             self._append_turn(
                 str(res.get("speaker_name") or "Character"),
                 str(res.get("reply_text") or ""),
                 is_user=False,
                 badge=badge,
                 model_used=str(res.get("model_used") or ""),
+                trace=trace,
             )
             self.refresh_scene()
 
@@ -1524,6 +2280,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             if sid is not None:
                 self._preferred_target_sim_id = sid
                 self._user_picked_target = True
+                self._refresh_tracker_live()
 
         def _on_card_changed(self, _dd: Any, _pspec: Any) -> None:
             if self._syncing_ui:

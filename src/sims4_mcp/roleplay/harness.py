@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -110,6 +111,14 @@ RP_TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "remove_buffs": {"type": "array", "items": {"type": "integer"}},
                     "add_traits": {"type": "array", "items": {"type": "integer"}},
                     "remove_traits": {"type": "array", "items": {"type": "integer"}},
+                    "mood": {
+                        "type": "string",
+                        "description": (
+                            "Target emotion/mood name (e.g. 'flirty', 'happy', 'playful', 'confident', "
+                            "'embarrassed', 'sad', 'angry', 'tense', 'bored'). The bridge automatically "
+                            "resolves a visible high-weight moodlet."
+                        ),
+                    },
                 },
                 "required": ["sim_id"],
             },
@@ -213,6 +222,50 @@ _REAL_BUFF_BASELINE: list[dict[str, Any]] = [
 ]
 
 
+_KNOWN_MOODS: tuple[str, ...] = (
+    "flirty",
+    "happy",
+    "playful",
+    "confident",
+    "embarrassed",
+    "angry",
+    "sad",
+    "bored",
+    "tense",
+    "inspired",
+    "focused",
+    "energized",
+    "dazed",
+)
+_MOOD_WORD_ALIASES: dict[str, str] = {
+    "romantic": "flirty",
+    "flattered": "happy",
+    "embarrassing": "embarrassed",
+    "hotnheavy": "flirty",
+}
+
+
+def _infer_mood_from_buff_hit(hit: dict[str, Any]) -> str:
+    meta = hit.get("meta") if isinstance(hit.get("meta"), dict) else {}
+    blobs = [
+        str(meta.get("mood") or ""),
+        " ".join(str(t) for t in (hit.get("tags") or [])),
+        str(hit.get("name") or ""),
+        str(hit.get("display_name") or ""),
+    ]
+    for blob in blobs:
+        low = blob.lower()
+        if not low:
+            continue
+        for mood in _KNOWN_MOODS:
+            if mood in low:
+                return mood
+        for alias, canonical in _MOOD_WORD_ALIASES.items():
+            if alias in low:
+                return canonical
+    return ""
+
+
 def _expand_macros(text: str, char_name: str, user_name: str) -> str:
     if not text:
         return ""
@@ -253,6 +306,32 @@ def _humanize_label(raw: str, prefix: str = "") -> str:
     return text.replace("_", " ").strip().title()
 
 
+def classify_turn_action_status(
+    actions: list[dict[str, Any]],
+    mutations: list[dict[str, Any]],
+    *,
+    action_error: str = "",
+    gate_skipped: bool = False,
+) -> str:
+    """Classify overall action/state execution status for a single roleplay turn."""
+    if action_error:
+        return "error"
+    if not actions and not mutations:
+        return "skipped_by_router" if gate_skipped else "none_chosen"
+    if not actions:
+        return "state_only"
+    failed_count = sum(1 for a in actions if str(a.get("status") or "") == "failed")
+    if failed_count == len(actions):
+        return "failed"
+    if failed_count > 0:
+        return "partial"
+    if any(str(a.get("status") or "") == "fallback_queued" or bool(a.get("fallback_used")) for a in actions):
+        return "fallback"
+    if any(bool(a.get("adapted")) for a in actions):
+        return "adapted"
+    return "queued"
+
+
 class TurnResult(BaseModel):
     reply_text: str
     pages: list[str] = Field(default_factory=list)
@@ -265,6 +344,9 @@ class TurnResult(BaseModel):
     action_model_used: str = ""
     action_provider_used: str = ""
     action_error: str = ""
+    action_gate_skipped: bool = False
+    action_status: str = ""
+    elapsed_ms: int = 0
     dialogue_warning: str = ""
     actions_dispatched: list[dict[str, Any]] = Field(default_factory=list)
     mutations_applied: list[dict[str, Any]] = Field(default_factory=list)
@@ -507,9 +589,26 @@ class RoleplayHarness:
             if len(hits) < 2 and cue.requires_object:
                 extra = catalog.search_catalog(cue.requires_object, kind="interaction", limit=3)
                 _append_hits(extra.get("results") or [])
+            if not cue.requires_object:
+                cue_tokens = {
+                    w.lower()
+                    for w in re.split(r"[^A-Za-z0-9]+", combined_q)
+                    if len(w) >= 3
+                }
+                for base_hit in _REAL_SOCIAL_BASELINE:
+                    blob = " ".join(
+                        [str(base_hit.get("name") or ""), str(base_hit.get("display_name") or "")]
+                        + [str(t) for t in (base_hit.get("tags") or [])]
+                    ).lower()
+                    if any(tok in blob for tok in cue_tokens):
+                        _append_hits([base_hit])
         if decision.needs_state_mutation:
+            _append_hits(list(_REAL_BUFF_BASELINE))
             for hit in catalog.search_catalog("happy flirty", kind="buff", limit=3).get("results") or []:
-                lines.append(f"- buff id={hit['id']} name={hit['name']} display={hit['display_name']!r}")
+                key = (hit["kind"], hit["id"])
+                if key not in seen:
+                    seen.add(key)
+                    lines.append(f"- buff id={hit['id']} name={hit['name']} display={hit['display_name']!r}")
         return "\n".join(lines)
 
     async def _run_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -606,6 +705,11 @@ class RoleplayHarness:
                 "or script-mod triggers implied by the player's message and call the game tools "
                 "(search_game_catalog, execute_sim_actions, mutate_game_state, invoke_mod_adapter).\n"
                 "NEVER write roleplay dialogue (a separate model writes dialogue in parallel). "
+                "Always include a short `intent` verb (e.g. 'hug', 'kiss', 'flirt', 'sit') in "
+                "`execute_sim_actions` so the live bridge can adapt animations if an ID is missing or gated. "
+                "When the scene has emotional, romantic, playful, embarrassing, sad, or tense tone, call "
+                "`mutate_game_state` with `mood` (e.g. 'flirty', 'happy', 'playful', 'embarrassed', 'angry', "
+                "'sad') for BOTH the Persona Sim and/or Character Sim as appropriate. "
                 "After executing any needed tool calls, or if no game action is needed, reply with OK."
             ),
             f"[Live Sims 4 Scene]\n{self._compact_scene_brief(scene, p_sim_id, c_sim_id)}",
@@ -661,12 +765,176 @@ class RoleplayHarness:
             dialogue_warning,
         )
 
+    @staticmethod
+    def _build_scene_sim_names(
+        scene: dict[str, Any],
+        p_sim_id: int,
+        c_sim_id: int,
+        persona: PersonaProfile,
+        card: CharacterCard,
+    ) -> dict[int, str]:
+        names: dict[int, str] = {}
+        for s in scene.get("sims") or []:
+            sid = s.get("sim_id")
+            if sid is not None and s.get("name"):
+                names[int(sid)] = str(s["name"])
+        if p_sim_id and p_sim_id not in names and persona.name:
+            names[int(p_sim_id)] = persona.name
+        if c_sim_id and c_sim_id not in names and card.name:
+            names[int(c_sim_id)] = card.name
+        return names
+
+    @staticmethod
+    def _enrich_action_results(
+        results: list[dict[str, Any]],
+        requested_actions: list[dict[str, Any]],
+        *,
+        sim_names: dict[int, str] | None = None,
+        aff_lookup: dict[int, dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        names = sim_names or {}
+        lookup: dict[int, dict[str, Any]] = {
+            int(item["id"]): item for item in _REAL_SOCIAL_BASELINE if item.get("id") is not None
+        }
+        if aff_lookup:
+            lookup.update({int(k): v for k, v in aff_lookup.items()})
+
+        enriched: list[dict[str, Any]] = []
+        for idx, raw_res in enumerate(results):
+            entry = dict(raw_res) if isinstance(raw_res, dict) else {"status": str(raw_res)}
+            req = requested_actions[idx] if idx < len(requested_actions) and isinstance(requested_actions[idx], dict) else {}
+
+            sid = entry.get("sim_id")
+            if sid is None and req.get("sim_id") is not None:
+                sid = req.get("sim_id")
+                entry["sim_id"] = int(sid)
+            if sid is not None and not entry.get("sim_name"):
+                sname = names.get(int(sid))
+                if sname:
+                    entry["sim_name"] = sname
+
+            tsid = entry.get("target_sim_id")
+            if tsid is None and req.get("target_sim_id") is not None:
+                tsid = req.get("target_sim_id")
+                entry["target_sim_id"] = int(tsid)
+            if tsid is not None and not entry.get("target_sim_name"):
+                tname = names.get(int(tsid))
+                if tname:
+                    entry["target_sim_name"] = tname
+
+            if not entry.get("intent") and req.get("intent"):
+                entry["intent"] = str(req["intent"])
+
+            req_aid = entry.get("requested_affordance_id")
+            if req_aid is None and req.get("affordance_id") is not None:
+                req_aid = req.get("affordance_id")
+                if entry.get("affordance_id") is None or int(entry.get("affordance_id") or 0) != int(req_aid):
+                    entry["requested_affordance_id"] = int(req_aid)
+            if req_aid is not None:
+                req_hit = lookup.get(int(req_aid))
+                if req_hit:
+                    if not entry.get("requested_affordance") and req_hit.get("name"):
+                        entry["requested_affordance"] = str(req_hit["name"])
+                    if not entry.get("requested_display_name") and req_hit.get("display_name"):
+                        entry["requested_display_name"] = str(req_hit["display_name"])
+
+            eff_aid = entry.get("affordance_id")
+            if eff_aid is not None and not entry.get("affordance_display_name"):
+                eff_hit = lookup.get(int(eff_aid))
+                if eff_hit and eff_hit.get("display_name"):
+                    entry["affordance_display_name"] = str(eff_hit["display_name"])
+                elif entry.get("affordance"):
+                    entry["affordance_display_name"] = _humanize_affordance_name(str(entry["affordance"]))
+            elif entry.get("affordance") and not entry.get("affordance_display_name"):
+                entry["affordance_display_name"] = _humanize_affordance_name(str(entry["affordance"]))
+
+            if not entry.get("requested_display_name") and entry.get("requested_affordance"):
+                entry["requested_display_name"] = _humanize_affordance_name(str(entry["requested_affordance"]))
+
+            enriched.append(entry)
+        return enriched
+
+    @staticmethod
+    def _enrich_mutation_result(
+        mut_out: dict[str, Any],
+        requested_args: dict[str, Any] | None,
+        *,
+        sim_names: dict[int, str] | None = None,
+        buff_lookup: dict[int, dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        names = sim_names or {}
+        req = requested_args or {}
+        entry = dict(mut_out) if isinstance(mut_out, dict) else {"applied": False}
+        blookup: dict[int, dict[str, Any]] = {
+            int(item["id"]): item for item in _REAL_BUFF_BASELINE if item.get("id") is not None
+        }
+        if buff_lookup:
+            blookup.update({int(k): v for k, v in buff_lookup.items()})
+
+        sid = entry.get("sim_id")
+        if sid is None and req.get("sim_id") is not None:
+            sid = req.get("sim_id")
+            entry["sim_id"] = int(sid)
+        if sid is not None and not entry.get("sim_name"):
+            sname = names.get(int(sid))
+            if sname:
+                entry["sim_name"] = sname
+
+        tsid = entry.get("target_sim_id")
+        if tsid is None and req.get("target_sim_id") is not None:
+            tsid = req.get("target_sim_id")
+            entry["target_sim_id"] = int(tsid)
+        if tsid is not None and not entry.get("target_sim_name"):
+            tname = names.get(int(tsid))
+            if tname:
+                entry["target_sim_name"] = tname
+
+        if not entry.get("mood_requested") and req.get("mood"):
+            entry["mood_requested"] = str(req["mood"])
+
+        if isinstance(entry.get("relationships"), dict):
+            rounded_rels: dict[str, Any] = {}
+            for rk, rv in entry["relationships"].items():
+                if isinstance(rv, (int, float)) and not isinstance(rv, bool):
+                    rounded_rels[str(rk)] = round(float(rv), 1)
+                else:
+                    rounded_rels[str(rk)] = rv
+            entry["relationships"] = rounded_rels
+
+        if not entry.get("relationship_deltas") and isinstance(req.get("relationship_deltas"), dict):
+            rounded_deltas: dict[str, Any] = {}
+            for dk, dv in req["relationship_deltas"].items():
+                if isinstance(dv, (int, float)) and not isinstance(dv, bool):
+                    rounded_deltas[str(dk)] = round(float(dv), 1)
+                else:
+                    rounded_deltas[str(dk)] = dv
+            entry["relationship_deltas"] = rounded_deltas
+
+        buffs_added = entry.get("buffs_added") or []
+        if buffs_added and not entry.get("buff_names_added"):
+            bnames: list[str] = []
+            for raw_bid in buffs_added:
+                try:
+                    bid_int = int(raw_bid)
+                except (TypeError, ValueError):
+                    bnames.append(str(raw_bid))
+                    continue
+                hit = blookup.get(bid_int)
+                if hit:
+                    bnames.append(str(hit.get("display_name") or hit.get("name") or bid_int))
+                else:
+                    bnames.append(str(bid_int))
+            entry["buff_names_added"] = bnames
+
+        return entry
+
     async def _run_action_recognizer(
         self,
         *,
         messages: list[dict[str, Any]],
         tier_cfg: TierModelConfig,
         provider_cfg: ProviderConfig,
+        sim_names: dict[int, str] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str, str, dict[str, int], str]:
         actions_dispatched: list[dict[str, Any]] = []
         mutations_applied: list[dict[str, Any]] = []
@@ -706,9 +974,15 @@ class RoleplayHarness:
                 for tc in resp.tool_calls:
                     tool_out = await self._run_tool(tc.name, tc.arguments)
                     if tc.name == "execute_sim_actions":
-                        actions_dispatched.extend(tool_out.get("results") or tc.arguments.get("actions") or [])
+                        raw_acts = tool_out.get("results") or tc.arguments.get("actions") or []
+                        req_acts = tc.arguments.get("actions") or []
+                        actions_dispatched.extend(
+                            self._enrich_action_results(raw_acts, req_acts, sim_names=sim_names)
+                        )
                     elif tc.name == "mutate_game_state":
-                        mutations_applied.append(tool_out)
+                        mutations_applied.append(
+                            self._enrich_mutation_result(tool_out, tc.arguments, sim_names=sim_names)
+                        )
                     working_messages.append(
                         {
                             "role": "tool",
@@ -744,60 +1018,73 @@ class RoleplayHarness:
 
         q_words = {
             w.lower()
-            for w in re.split(r"[^A-Za-z0-9]+", player_text + " " + " ".join(c.intent + " " + (c.requires_object or "") for c in decision.action_cues))
+            for w in re.split(
+                r"[^A-Za-z0-9]+",
+                player_text + " " + " ".join(c.intent + " " + (c.requires_object or "") for c in decision.action_cues),
+            )
             if len(w) >= 3
         }
 
-        # 1. Live scene object affordances FIRST (up to 10 slots)
         def _obj_sort_key(obj: dict[str, Any]) -> tuple[int, float]:
             blob = " ".join([str(obj.get("name") or "")] + [str(t) for t in (obj.get("tags") or [])]).lower()
             matched = 0 if any(tok in blob for tok in q_words) else 1
             return (matched, float(obj.get("distance") or 99.0))
 
         nearby_sorted = sorted(list(scene.get("nearby_objects") or []), key=_obj_sort_key)
-        live_added = 0
-        objs_with_live_affs: set[int] = set()
-        for obj in nearby_sorted:
-            if live_added >= 10:
-                break
-            obj_id = obj.get("object_id")
-            if obj_id is None:
-                continue
-            human_obj = _humanize_object_name(str(obj.get("name") or ""), obj.get("tags") or [])
-            if not human_obj:
-                continue
-            for aff in obj.get("affordances") or []:
-                aid = int(aff.get("id") or 0)
-                aname = str(aff.get("name") or "")
-                if not aid or not aname:
-                    continue
-                low_a = aname.lower()
-                if any(tok in low_a and tok not in player_text.lower() for tok in _LIVE_AFF_SKIP_TOKENS):
-                    continue
-                key = (aid, int(obj_id))
-                if key in seen_inter or aid in seen_inter_ids:
-                    continue
-                seen_inter.add(key)
-                seen_inter_ids.add(aid)
-                objs_with_live_affs.add(int(obj_id))
-                human_aff = _humanize_affordance_name(aname)
-                interactions.append({
-                    "id": aid,
-                    "kind": "interaction",
-                    "name": aname,
-                    "display_name": f"{human_aff} on {human_obj}",
-                    "target_type": "object",
-                    "tags": list(obj.get("tags") or []),
-                    "_target_object_id": int(obj_id),
-                    "_target_object_name": human_obj,
-                    "source": "live_scene",
-                })
-                live_added += 1
-                if live_added >= 10 or len(interactions) >= 25:
+        has_obj_cue = any(bool(c.requires_object) for c in decision.action_cues)
+        if not has_obj_cue:
+            for obj in nearby_sorted:
+                obj_blob = " ".join([str(obj.get("name") or "")] + [str(t) for t in (obj.get("tags") or [])]).lower()
+                if any(tok in obj_blob for tok in q_words if tok not in _GENERIC_OBJ_MATCH_STOP_WORDS):
+                    has_obj_cue = True
                     break
 
-        def _append_hit(hit: dict[str, Any]) -> None:
-            if len(interactions) >= 25:
+        is_full_catalog = catalog.catalog_status().get("items", 0) > 100
+        objs_with_live_affs: set[int] = set()
+
+        def _append_live_objects(max_live: int) -> None:
+            live_added = 0
+            for obj in nearby_sorted:
+                if live_added >= max_live or len(interactions) >= 25:
+                    break
+                obj_id = obj.get("object_id")
+                if obj_id is None:
+                    continue
+                human_obj = _humanize_object_name(str(obj.get("name") or ""), obj.get("tags") or [])
+                if not human_obj:
+                    continue
+                for aff in obj.get("affordances") or []:
+                    aid = int(aff.get("id") or 0)
+                    aname = str(aff.get("name") or "")
+                    if not aid or not aname:
+                        continue
+                    low_a = aname.lower()
+                    if any(tok in low_a and tok not in player_text.lower() for tok in _LIVE_AFF_SKIP_TOKENS):
+                        continue
+                    key = (aid, int(obj_id))
+                    if key in seen_inter or aid in seen_inter_ids:
+                        continue
+                    seen_inter.add(key)
+                    seen_inter_ids.add(aid)
+                    objs_with_live_affs.add(int(obj_id))
+                    human_aff = _humanize_affordance_name(aname)
+                    interactions.append({
+                        "id": aid,
+                        "kind": "interaction",
+                        "name": aname,
+                        "display_name": f"{human_aff} on {human_obj}",
+                        "target_type": "object",
+                        "tags": list(obj.get("tags") or []),
+                        "_target_object_id": int(obj_id),
+                        "_target_object_name": human_obj,
+                        "source": "live_scene",
+                    })
+                    live_added += 1
+                    if live_added >= max_live or len(interactions) >= 25:
+                        break
+
+        def _append_hit(hit: dict[str, Any], *, max_cap: int = 25) -> None:
+            if len(interactions) >= max_cap:
                 return
             hid = int(hit["id"])
             if hid in seen_inter_ids:
@@ -816,8 +1103,17 @@ class RoleplayHarness:
             seen_inter.add((hid, hit.get("_target_object_id")))
             interactions.append(hit)
 
-        def _add_interactions(query: str, limit: int, *, filter_playable: bool = True) -> None:
-            if not query.strip() or len(interactions) >= 25:
+        def _score_baseline_social(item: dict[str, Any]) -> tuple[int, int]:
+            blob = " ".join(
+                [str(item.get("name") or ""), str(item.get("display_name") or "")]
+                + [str(t) for t in (item.get("tags") or [])]
+            ).lower()
+            matches = sum(1 for tok in q_words if tok in blob)
+            is_chat = 1 if int(item.get("id") or 0) == 13998 else 0
+            return (-matches, -is_chat)
+
+        def _add_interactions(query: str, limit: int, *, filter_playable: bool = True, max_cap: int = 25) -> None:
+            if not query.strip() or len(interactions) >= max_cap:
                 return
             hits = catalog.search_catalog(query, kind="interaction", limit=limit).get("results") or []
             for hit in hits:
@@ -825,30 +1121,48 @@ class RoleplayHarness:
                     hit, actor_age=actor_age, query_text=player_text
                 ):
                     continue
-                _append_hit(hit)
-                if len(interactions) >= 25:
+                _append_hit(hit, max_cap=max_cap)
+                if len(interactions) >= max_cap:
                     break
 
-        # 2. Cue & player text catalog search
-        for cue in decision.action_cues:
-            _add_interactions(cue.requires_object or cue.intent, 6)
-        _add_interactions(player_text, 8)
-        for obj in nearby_sorted[:4]:
-            obj_id = obj.get("object_id")
-            if obj_id is not None and int(obj_id) in objs_with_live_affs:
-                continue
-            human_obj = _humanize_object_name(str(obj.get("name") or ""), obj.get("tags") or [])
-            if human_obj:
-                _add_interactions(human_obj, 2)
+        baseline_sorted = sorted(_REAL_SOCIAL_BASELINE, key=_score_baseline_social)
 
-        # 3. Social baseline & buffs (real Sims 4 IDs on full catalog; seed fallback for offline tests)
-        is_full_catalog = catalog.catalog_status().get("items", 0) > 100
-        if has_partner:
-            if is_full_catalog:
-                for base_hit in _REAL_SOCIAL_BASELINE:
-                    _append_hit(dict(base_hit))
-            else:
-                _add_interactions("smile chat hug flirt wave nod sit drink", 10, filter_playable=False)
+        if has_obj_cue:
+            # Object-directed turn: live scene object affordances FIRST (up to 10 slots)
+            _append_live_objects(10)
+            search_cap = 18 if has_partner else 25
+            for cue in decision.action_cues:
+                _add_interactions(cue.requires_object or cue.intent, 6, max_cap=search_cap)
+            _add_interactions(player_text, 8, max_cap=search_cap)
+            for obj in nearby_sorted[:4]:
+                obj_id = obj.get("object_id")
+                if obj_id is not None and int(obj_id) in objs_with_live_affs:
+                    continue
+                human_obj = _humanize_object_name(str(obj.get("name") or ""), obj.get("tags") or [])
+                if human_obj:
+                    _add_interactions(human_obj, 2, max_cap=search_cap)
+            if has_partner:
+                if is_full_catalog:
+                    for base_hit in baseline_sorted:
+                        _append_hit(dict(base_hit))
+                else:
+                    _add_interactions("smile chat hug flirt wave nod sit drink", 10, filter_playable=False)
+        else:
+            # Social turn: query-matching curated socials FIRST so furniture never crowds them out
+            if has_partner and is_full_catalog:
+                for base_hit in baseline_sorted:
+                    if _score_baseline_social(base_hit)[0] < 0 or int(base_hit["id"]) == 13998:
+                        _append_hit(dict(base_hit))
+            for cue in decision.action_cues:
+                _add_interactions(cue.intent, 6, max_cap=16)
+            _add_interactions(player_text, 8, max_cap=16)
+            if has_partner:
+                if is_full_catalog:
+                    for base_hit in baseline_sorted:
+                        _append_hit(dict(base_hit), max_cap=21)
+                else:
+                    _add_interactions("smile chat hug flirt wave nod sit drink", 10, filter_playable=False, max_cap=21)
+            _append_live_objects(4)
 
         buffs: list[dict[str, Any]] = []
         seen_buffs: set[int] = set()
@@ -978,7 +1292,7 @@ class RoleplayHarness:
                 has_partner=has_partner,
             )
             inter_by_key = {f"id_{int(h['id'])}": h for h in interactions}
-            buff_by_key = {f"id_{int(b['id'])}": int(b["id"]) for b in buffs}
+            buff_by_key = {f"id_{int(b['id'])}": b for b in buffs}
 
             state = {
                 "persona": {"name": persona.name, "sim_id": p_sim_id},
@@ -1021,9 +1335,24 @@ class RoleplayHarness:
                         **inter_options,
                     },
                 },
+                "persona_buff": {
+                    "type": "choice",
+                    "instructions": (
+                        f"Pick a mood buff for {persona.name} matching how they feel from their action "
+                        "or this moment (e.g. Flirty when flirting or romantic, Happy when warm/friendly, "
+                        "Playful when joking), or none."
+                    ),
+                    "criteria": {
+                        "none": "No mood buff change",
+                        **buff_options,
+                    },
+                },
                 "character_buff": {
                     "type": "choice",
-                    "instructions": f"Pick a mood buff for {card.name} matching this turn, or none.",
+                    "instructions": (
+                        f"Pick a mood buff for {card.name} matching how they feel from this turn "
+                        "(e.g. Flirty, Happy, Playful, Embarrassed, Angry, Bored), or none."
+                    ),
                     "criteria": {
                         "none": "No mood buff change",
                         **buff_options,
@@ -1125,9 +1454,21 @@ class RoleplayHarness:
                 else:
                     chosen_actions = [chosen_actions[0]]
 
+            sim_names = self._build_scene_sim_names(scene, p_sim_id, c_sim_id, persona, card)
+            aff_lookup = {int(h["id"]): h for h in interactions if h.get("id") is not None}
+            buff_lookup = {int(b["id"]): b for b in buffs if b.get("id") is not None}
+
             if chosen_actions:
                 act_out = await self._run_tool("execute_sim_actions", {"actions": chosen_actions})
-                actions_dispatched.extend(act_out.get("results") or chosen_actions)
+                raw_acts = act_out.get("results") or chosen_actions
+                actions_dispatched.extend(
+                    self._enrich_action_results(
+                        raw_acts,
+                        chosen_actions,
+                        sim_names=sim_names,
+                        aff_lookup=aff_lookup,
+                    )
+                )
 
             f_map = {"down": -4, "none": 0, "up_small": 3, "up_large": 7}
             r_map = {"down": -4, "none": 0, "up_small": 4, "up_large": 9}
@@ -1143,9 +1484,11 @@ class RoleplayHarness:
                 rel_deltas["romance"] = r_val
 
             b_choice = answers.get("character_buff").choice if "character_buff" in answers else None
-            add_buffs = [buff_by_key[b_choice]] if b_choice and b_choice in buff_by_key else []
+            c_buff_hit = buff_by_key.get(b_choice) if b_choice else None
+            add_buffs = [int(c_buff_hit["id"])] if c_buff_hit is not None else []
+            c_mood = _infer_mood_from_buff_hit(c_buff_hit) if c_buff_hit is not None else ""
 
-            if rel_deltas or add_buffs:
+            if rel_deltas or add_buffs or c_mood:
                 mut_args: dict[str, Any] = {
                     "sim_id": c_sim_id,
                     "target_sim_id": p_sim_id,
@@ -1154,8 +1497,54 @@ class RoleplayHarness:
                     mut_args["relationship_deltas"] = rel_deltas
                 if add_buffs:
                     mut_args["add_buffs"] = add_buffs
+                if c_mood:
+                    mut_args["mood"] = c_mood
                 mut_out = await self._run_tool("mutate_game_state", mut_args)
-                mutations_applied.append(mut_out)
+                mutations_applied.append(
+                    self._enrich_mutation_result(
+                        mut_out,
+                        mut_args,
+                        sim_names=sim_names,
+                        buff_lookup=buff_lookup,
+                    )
+                )
+
+            pb_choice = answers.get("persona_buff").choice if "persona_buff" in answers else None
+            p_buff_hit = buff_by_key.get(pb_choice) if pb_choice else None
+            if p_buff_hit is not None:
+                p_mood = _infer_mood_from_buff_hit(p_buff_hit)
+                p_mut_args: dict[str, Any] = {
+                    "sim_id": p_sim_id,
+                    "add_buffs": [int(p_buff_hit["id"])],
+                }
+                if p_mood:
+                    p_mut_args["mood"] = p_mood
+                p_mut_out = await self._run_tool("mutate_game_state", p_mut_args)
+                mutations_applied.append(
+                    self._enrich_mutation_result(
+                        p_mut_out,
+                        p_mut_args,
+                        sim_names=sim_names,
+                        buff_lookup=buff_lookup,
+                    )
+                )
+            elif "persona_buff" in answers and r_val >= 4:
+                p_mut_args = {"sim_id": p_sim_id, "mood": "flirty"}
+                flirty_buff = next(
+                    (b for b in buffs if _infer_mood_from_buff_hit(b) == "flirty"),
+                    None,
+                )
+                if flirty_buff is not None:
+                    p_mut_args["add_buffs"] = [int(flirty_buff["id"])]
+                p_mut_out = await self._run_tool("mutate_game_state", p_mut_args)
+                mutations_applied.append(
+                    self._enrich_mutation_result(
+                        p_mut_out,
+                        p_mut_args,
+                        sim_names=sim_names,
+                        buff_lookup=buff_lookup,
+                    )
+                )
 
             return (
                 actions_dispatched,
@@ -1185,6 +1574,7 @@ class RoleplayHarness:
         persona_id: str | None = None,
         suppress_game_reply: bool = False,
     ) -> TurnResult:
+        t0 = time.monotonic()
         persona = self._load_persona(persona_id)
         card = self._load_card(card_id)
         p_sim_id = actor_sim_id or persona.sim_id or 1001
@@ -1300,6 +1690,10 @@ class RoleplayHarness:
         action_tier = profile.action_recognizer
         action_provider = self._resolve_provider(action_tier.provider)
 
+        sim_names = self._build_scene_sim_names(scene, p_sim_id, c_sim_id, persona, card)
+        action_gate_skipped = is_decision_protocol(action_provider) and (
+            not decision.needs_action and not decision.needs_state_mutation and not decision.action_cues
+        )
         if is_decision_protocol(action_provider):
             action_coro = self._run_jev_action_selector(
                 player_text=player_text,
@@ -1318,6 +1712,7 @@ class RoleplayHarness:
                 messages=action_messages,
                 tier_cfg=action_tier,
                 provider_cfg=action_provider,
+                sim_names=sim_names,
             )
 
         (final_text, model_used, provider_used, dlg_usage, dialogue_warning), (
@@ -1359,6 +1754,23 @@ class RoleplayHarness:
                 },
             )
 
+        action_status = classify_turn_action_status(
+            actions_dispatched,
+            mutations_applied,
+            action_error=action_error,
+            gate_skipped=action_gate_skipped,
+        )
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        router_summary = {
+            "interaction_type": decision.interaction_type,
+            "recommended_tier": decision.recommended_tier,
+            "needs_action": decision.needs_action,
+            "needs_state_mutation": decision.needs_state_mutation,
+            "action_cues": [c.intent for c in decision.action_cues if c.intent],
+            "reasoning": decision.reasoning,
+            "gate_skipped": action_gate_skipped,
+        }
+
         # Persist turn + Marinara memory (avoid poisoning history with fallback replies)
         mem.total_prompt_tokens += total_prompt
         mem.total_completion_tokens += total_completion
@@ -1371,6 +1783,11 @@ class RoleplayHarness:
                 actions=actions_dispatched,
                 mutations=mutations_applied,
                 router_tier=decision.recommended_tier,
+                model_used=model_used,
+                action_model=action_model_used,
+                action_error=action_error,
+                action_status=action_status,
+                router_summary=router_summary,
             )
             store.append_turn(user_turn)
             store.append_turn(char_turn)
@@ -1393,6 +1810,9 @@ class RoleplayHarness:
             action_model_used=action_model_used,
             action_provider_used=action_provider_used,
             action_error=action_error,
+            action_gate_skipped=action_gate_skipped,
+            action_status=action_status,
+            elapsed_ms=elapsed_ms,
             dialogue_warning=dialogue_warning,
             actions_dispatched=actions_dispatched,
             mutations_applied=mutations_applied,

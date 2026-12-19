@@ -1089,3 +1089,170 @@ def test_saved_look_sidecar_blueprint_daemon_and_mcp_tools(tmp_path, monkeypatch
     assert [m for m, _p in mcp_calls] == ["capture_sim_appearance", "apply_sim_appearance", "open_sim_in_cas"]
 
 
+def test_social_turn_hug_priority_and_router_mood_triggers(tmp_path, monkeypatch):
+    from sims4_mcp.tuning import catalog
+
+    # Router heuristic catches hug/plain-action/flirty cues while leaving neutral banter alone
+    d_hug_star = heuristic_classify("*I hug her*")
+    assert d_hug_star.needs_action is True
+    assert d_hug_star.needs_state_mutation is True
+
+    d_hug_plain = heuristic_classify("I hug her")
+    assert d_hug_plain.needs_action is True
+    assert d_hug_plain.needs_state_mutation is True
+    assert len(d_hug_plain.action_cues) == 1
+
+    d_flirt = heuristic_classify("*winks and leans close* You look gorgeous")
+    assert d_flirt.needs_action is True
+    assert d_flirt.needs_state_mutation is True
+
+    d_neutral = heuristic_classify("How is your afternoon going?")
+    assert d_neutral.interaction_type == "casual_banter"
+    assert d_neutral.needs_action is False
+    assert d_neutral.needs_state_mutation is False
+
+    # Short mood words shouldn't false-match inside unrelated words ("nothing" != "hot")
+    d_nothing = heuristic_classify("Nothing much, just reading.")
+    assert d_nothing.needs_state_mutation is False
+
+    # Social turn with 12 nearby furniture objects still prioritizes Warm Hug near top (<= 25 total)
+    home = init_workspace(tmp_path / "st_hug_prio")
+    cfg = load_config(home)
+    harness = RoleplayHarness(cfg, BridgeRPCClient(), home=home)
+
+    monkeypatch.setattr(catalog, "catalog_status", lambda: {"indexed": True, "items": 5000})
+    monkeypatch.setattr(catalog, "search_catalog", lambda *_a, **_kw: {"count": 0, "results": []})
+
+    nearby = [
+        {
+            "object_id": 6000 + i,
+            "name": f"object_chair_{i}",
+            "tags": ["func_chair"],
+            "distance": float(i + 1),
+            "affordances": [{"id": 7000 + i, "name": f"seating_Sit_{i}"}],
+        }
+        for i in range(12)
+    ]
+    interactions, _buffs = harness._gather_jev_action_candidates(
+        player_text="*I hug her*",
+        scene={"nearby_objects": nearby},
+        decision=d_hug_star,
+        actor_age="YOUNGADULT",
+        has_partner=True,
+    )
+    assert len(interactions) <= 25
+    inter_ids = [int(h["id"]) for h in interactions]
+    assert 316225 in inter_ids  # Warm Hug
+    assert inter_ids.index(316225) < 5
+
+
+def test_classify_turn_action_status_and_trace_enrichment(tmp_path):
+    from sims4_mcp.roleplay.harness import classify_turn_action_status
+    from sims4_mcp.roleplay.memory import SessionStore
+
+    assert classify_turn_action_status([], [], action_error="boom") == "error"
+    assert classify_turn_action_status([], [], gate_skipped=True) == "skipped_by_router"
+    assert classify_turn_action_status([], []) == "none_chosen"
+    assert classify_turn_action_status([], [{"applied": True}]) == "state_only"
+    assert classify_turn_action_status([{"status": "failed"}], []) == "failed"
+    assert classify_turn_action_status([{"status": "failed"}, {"status": "queued"}], []) == "partial"
+    assert classify_turn_action_status([{"status": "fallback_queued"}], []) == "fallback"
+    assert classify_turn_action_status([{"status": "queued", "fallback_used": True}], []) == "fallback"
+    assert classify_turn_action_status([{"status": "queued", "adapted": True}], []) == "adapted"
+    assert classify_turn_action_status([{"status": "queued"}], []) == "queued"
+
+    home = init_workspace(tmp_path / "st_trace_enrich")
+    cfg = load_config(home)
+    cfg.active_profile = "dry_run"
+
+    class _NoisyBridge:
+        async def call_async(self, method, params=None, timeout=15.0):
+            if method == "get_scene_context":
+                return {
+                    "ok": True,
+                    "lot": {"name": "Cafe"},
+                    "sims": [
+                        {"sim_id": 1001, "name": "Alex Player", "mood": "Fine"},
+                        {"sim_id": 2001, "name": "Jane Doe", "mood": "Happy"},
+                    ],
+                    "nearby_objects": [],
+                    "adapters": [],
+                }
+            if method == "execute_sim_actions":
+                return {
+                    "results": [
+                        {
+                            "sim_id": 1001,
+                            "target_sim_id": 2001,
+                            "requested_affordance_id": 316225,
+                            "fallback_affordance_id": 13998,
+                            "fallback_gesture": "sim_Chat",
+                            "status": "fallback_queued",
+                            "fallback_used": True,
+                        }
+                    ]
+                }
+            if method == "mutate_game_state":
+                return {
+                    "applied": True,
+                    "sim_id": 2001,
+                    "target_sim_id": 1001,
+                    "relationships": {"friendship": 8.399999999999},
+                    "buffs_added": [10655],
+                }
+            return {"ok": True}
+
+    harness = RoleplayHarness(cfg, _NoisyBridge(), home=home, llm=DryRunLLMClient())
+
+    async def _run():
+        # Force an action + mutation enrichment check directly via helpers & process_turn
+        enriched_acts = harness._enrich_action_results(
+            [
+                {
+                    "sim_id": 1001,
+                    "requested_affordance_id": 316225,
+                    "fallback_gesture": "sim_Chat",
+                    "status": "fallback_queued",
+                    "fallback_used": True,
+                }
+            ],
+            [{"sim_id": 1001, "target_sim_id": 2001, "affordance_id": 316225, "intent": "hug"}],
+            sim_names={1001: "Alex Player", 2001: "Jane Doe"},
+        )
+        assert enriched_acts[0]["sim_name"] == "Alex Player"
+        assert enriched_acts[0]["target_sim_name"] == "Jane Doe"
+        assert enriched_acts[0]["requested_display_name"] == "Warm Hug"
+        assert enriched_acts[0]["intent"] == "hug"
+
+        enriched_mut = harness._enrich_mutation_result(
+            {"applied": True, "sim_id": 2001, "relationships": {"friendship": 8.399999999999}, "buffs_added": [10655]},
+            {"sim_id": 2001, "target_sim_id": 1001, "relationship_deltas": {"friendship": 3}, "mood": "happy"},
+            sim_names={1001: "Alex Player", 2001: "Jane Doe"},
+        )
+        assert enriched_mut["sim_name"] == "Jane Doe"
+        assert enriched_mut["target_sim_name"] == "Alex Player"
+        assert enriched_mut["relationships"]["friendship"] == 8.4
+        assert enriched_mut["relationship_deltas"]["friendship"] == 3.0
+        assert enriched_mut["mood_requested"] == "happy"
+        assert enriched_mut["buff_names_added"] == ["Happy Conversation"]
+
+        res = await harness.process_turn(
+            "*smiles warmly*",
+            actor_sim_id=1001,
+            target_sim_id=2001,
+            suppress_game_reply=True,
+        )
+        assert res.action_status in {"queued", "adapted", "fallback", "partial", "failed", "state_only", "none_chosen"}
+        assert res.elapsed_ms >= 0
+        store = SessionStore(f"{cfg.active_persona}__{cfg.active_character}", home)
+        turns = store.recent_turns(4)
+        assistant_turn = turns[-1]
+        assert assistant_turn.model_used == res.model_used
+        assert assistant_turn.action_status == res.action_status
+        assert isinstance(assistant_turn.router_summary, dict)
+        assert assistant_turn.router_summary["recommended_tier"] == res.router_decision.recommended_tier
+
+    asyncio.run(_run())
+
+
+

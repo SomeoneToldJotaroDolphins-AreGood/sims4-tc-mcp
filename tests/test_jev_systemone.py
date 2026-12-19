@@ -298,3 +298,101 @@ def test_jev_action_selector_error_isolated_from_dialogue(tmp_path):
     assert res.action_model_used == "typesafe/jev-latest"
     assert "RuntimeError: Decisions HTTP 503" in res.action_error
     assert res.actions_dispatched == []
+
+
+def test_jev_dispatches_mood_for_both_persona_and_character(tmp_path, monkeypatch):
+    from sims4_mcp.roleplay.systemone import SystemOneAnswer, SystemOneResponse
+    from sims4_mcp.tuning import catalog
+
+    home = init_workspace(tmp_path / "st_jev_both_moods")
+    cfg = load_config(home)
+    cfg.active_profile = "nanogpt_jev"
+
+    world = MockWorldState()
+    bridge = BridgeRPCClient()
+    bridge.bind_local_handler(world.handle_rpc)
+
+    monkeypatch.setattr(catalog, "catalog_status", lambda: {"indexed": True, "items": 5000})
+    monkeypatch.setattr(catalog, "search_catalog", lambda *_a, **_kw: {"count": 0, "results": []})
+
+    seen_questions: list[dict] = []
+
+    async def sys_decide(*, provider, tier, state, questions):
+        seen_questions.append(questions)
+        if "recommended_tier" in questions:
+            return SystemOneResponse(
+                model="typesafe/jev-latest",
+                provider="nanogpt_decisions",
+                answers={
+                    "interaction_type": SystemOneAnswer(type="choice", choice="physical_scene"),
+                    "recommended_tier": SystemOneAnswer(type="choice", choice="standard"),
+                    "needs_action": SystemOneAnswer(type="noul", noul=0.92),
+                    "needs_state_mutation": SystemOneAnswer(type="noul", noul=0.95),
+                    "emotional_intensity": SystemOneAnswer(type="score", score=2.2),
+                },
+            )
+        assert "persona_buff" in questions
+        assert "character_buff" in questions
+        return SystemOneResponse(
+            model="typesafe/jev-latest",
+            provider="nanogpt_decisions",
+            answers={
+                "persona_action": SystemOneAnswer(type="choice", choice="id_26162"),
+                "character_action": SystemOneAnswer(type="choice", choice="none"),
+                "persona_buff": SystemOneAnswer(type="choice", choice="id_10658"),
+                "character_buff": SystemOneAnswer(type="choice", choice="id_10658"),
+                "friendship_delta": SystemOneAnswer(type="choice", choice="up_small"),
+                "romance_delta": SystemOneAnswer(type="choice", choice="up_small"),
+            },
+        )
+
+    class DialogueLLM:
+        async def chat(self, provider, tier, messages, tools=None, response_format=None):
+            return LLMResponse(content="*blushes softly*", model=tier.model, provider=tier.provider)
+
+    sys_client = SystemOneClient()
+    sys_client.decide = sys_decide  # type: ignore[method-assign]
+
+    harness = RoleplayHarness(cfg, bridge, home=home, llm=DialogueLLM(), systemone=sys_client)
+    res = asyncio.run(harness.process_turn("*winks and leans close* You look gorgeous", suppress_game_reply=True))
+
+    assert world.sims[1001].mood == "Flirty"
+    assert world.sims[2001].mood == "Flirty"
+    assert 10658 in world.sims[1001].buffs
+    assert 10658 in world.sims[2001].buffs
+    assert len(res.mutations_applied) == 2
+
+    # When Jev leaves persona_buff='none' on a romantic turn (r_val >= 4), Persona still turns Flirty
+    world.sims[1001].mood = "Fine"
+    world.sims[2001].mood = "Fine"
+
+    async def sys_decide_mirror(*, provider, tier, state, questions):
+        if "recommended_tier" in questions:
+            return SystemOneResponse(
+                model="typesafe/jev-latest",
+                provider="nanogpt_decisions",
+                answers={
+                    "interaction_type": SystemOneAnswer(type="choice", choice="physical_scene"),
+                    "recommended_tier": SystemOneAnswer(type="choice", choice="standard"),
+                    "needs_action": SystemOneAnswer(type="noul", noul=0.80),
+                    "needs_state_mutation": SystemOneAnswer(type="noul", noul=0.90),
+                    "emotional_intensity": SystemOneAnswer(type="score", score=2.0),
+                },
+            )
+        return SystemOneResponse(
+            model="typesafe/jev-latest",
+            provider="nanogpt_decisions",
+            answers={
+                "persona_action": SystemOneAnswer(type="choice", choice="none"),
+                "character_action": SystemOneAnswer(type="choice", choice="none"),
+                "persona_buff": SystemOneAnswer(type="choice", choice="none"),
+                "character_buff": SystemOneAnswer(type="choice", choice="id_10658"),
+                "friendship_delta": SystemOneAnswer(type="choice", choice="none"),
+                "romance_delta": SystemOneAnswer(type="choice", choice="up_small"),
+            },
+        )
+
+    sys_client.decide = sys_decide_mirror  # type: ignore[method-assign]
+    asyncio.run(harness.process_turn("*smiles playfully* Kiss me?", suppress_game_reply=True))
+    assert world.sims[1001].mood == "Flirty"
+    assert world.sims[2001].mood == "Flirty"

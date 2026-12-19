@@ -51,30 +51,59 @@ class RouterDecision(BaseModel):
 
 _CUE_RE = re.compile(r"\*([^*]+)\*")
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+_OBJECT_HINT_WORDS = (
+    "water", "coffee", "tea", "bench", "sofa", "couch", "chair", "seat",
+    "bed", "table", "desk", "sink", "fridge", "bar", "book", "tv",
+    "computer", "shower", "toilet", "plant", "garden",
+)
+_MOOD_TRIGGER_WORDS = (
+    "flirt", "wink", "blush", "gorgeous", "handsome", "sexy", "cute", "hot",
+    "darling", "sweetheart", "babe", "hug", "embrace", "cuddle", "caress",
+    "hold hand", "closer", "whisper", "bite my lip", "compliment", "flatter",
+    "joke", "laugh", "giggle", "tease", "angry", "mad", "furious", "yell",
+    "slap", "insult", "hate", "sad", "cry", "tears", "sorry", "apologize",
+    "embarrass", "awkward", "nervous", "shy", "tense", "bored",
+)
+_MOOD_TRIGGER_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(w) for w in _MOOD_TRIGGER_WORDS) + r")(?:s|es|ed|ing|y|er|ly|ous|ful)?\b",
+    re.IGNORECASE,
+)
+_PLAIN_ACTION_RE = re.compile(
+    r"\b(?:i|let'?s)\s+(hug|kiss|embrace|cuddle|flirt|wave|sit|nap|sleep|drink|eat|slap|dance|hold\s+hands?|high\s*five|comfort|apologize|compliment|tell\s+a\s+joke)\b",
+    re.IGNORECASE,
+)
+
+
+def _infer_object_hint(text: str) -> str | None:
+    low = text.lower()
+    for obj in _OBJECT_HINT_WORDS:
+        if obj in low:
+            return obj
+    return None
+
+
+def _has_mood_trigger(text: str) -> bool:
+    return bool(_MOOD_TRIGGER_RE.search(text))
 
 
 def extract_action_cues(player_text: str) -> list[ActionCue]:
     """Parse ``*action cue*`` spans and obvious object hints from player input."""
     cues: list[ActionCue] = []
     for raw in _CUE_RE.findall(player_text):
-        rl = raw.lower()
-        req_obj = None
-        for obj in (
-            "water", "coffee", "tea", "bench", "sofa", "couch", "chair", "seat",
-            "bed", "table", "desk", "sink", "fridge", "bar", "book", "tv",
-            "computer", "shower", "toilet", "plant", "garden",
-        ):
-            if obj in rl:
-                req_obj = obj
-                break
-        cues.append(ActionCue(actor="persona", intent=raw.strip(), requires_object=req_obj))
+        cues.append(ActionCue(actor="persona", intent=raw.strip(), requires_object=_infer_object_hint(raw)))
     return cues
 
 
 def heuristic_classify(player_text: str, scene_context: dict | None = None) -> RouterDecision:
     """Fast local fallback classifier when the router model fails or returns malformed output."""
     cues = extract_action_cues(player_text)
+    if not cues:
+        plain_match = _PLAIN_ACTION_RE.search(player_text)
+        if plain_match:
+            span = plain_match.group(0).strip()
+            cues.append(ActionCue(actor="persona", intent=span, requires_object=_infer_object_hint(span)))
     lower = player_text.lower()
+    has_mood = _has_mood_trigger(lower)
 
     if any(w in lower for w in ("love", "kiss", "propose", "break up", "heartbreak", "confess")):
         return RouterDecision(
@@ -115,8 +144,20 @@ def heuristic_classify(player_text: str, scene_context: dict | None = None) -> R
             needs_catalog_lookup=True,
             needs_action=True,
             action_cues=cues,
-            emotional_intensity=1.0,
+            needs_state_mutation=has_mood,
+            emotional_intensity=1.8 if has_mood else 1.0,
             reasoning="heuristic physical cues",
+        )
+    if has_mood:
+        return RouterDecision(
+            interaction_type="casual_banter",
+            recommended_tier="standard",
+            needs_catalog_lookup=True,
+            needs_action=True,
+            action_cues=[],
+            needs_state_mutation=True,
+            emotional_intensity=1.6,
+            reasoning="heuristic emotional/mood cue",
         )
     return RouterDecision(
         interaction_type="casual_banter",
@@ -222,12 +263,17 @@ async def _classify_with_systemone(
     action_prob = float(action_ans.noul) if (action_ans and action_ans.noul is not None) else 0.0
     needs_action = (action_prob >= 0.5) or bool(cues)
 
-    mut_ans = answers.get("needs_state_mutation")
-    mut_prob = float(mut_ans.noul) if (mut_ans and mut_ans.noul is not None) else 0.0
-    needs_mutation = (mut_prob >= 0.5) or (itype == "emotional_milestone")
-
     score_ans = answers.get("emotional_intensity")
     intensity = float(score_ans.score) if (score_ans and score_ans.score is not None) else 0.0
+
+    mut_ans = answers.get("needs_state_mutation")
+    mut_prob = float(mut_ans.noul) if (mut_ans and mut_ans.noul is not None) else 0.0
+    needs_mutation = (
+        (mut_prob >= 0.5)
+        or (itype == "emotional_milestone")
+        or (intensity >= 1.5)
+        or _has_mood_trigger(player_text.lower())
+    )
 
     mod_hint = None
     if itype == "mod_event":

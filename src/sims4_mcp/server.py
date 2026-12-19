@@ -808,8 +808,9 @@ def mutate_game_state(
     buff_duration_minutes: Optional[float] = None,
     outfit_category: Optional[str] = None,
     hold_autonomy: Optional[bool] = None,
+    mood: Optional[str] = None,
 ) -> dict:
-    """Update relationship tracks/bits/sentiments, loot, buffs, traits, outfits, or autonomy hold."""
+    """Update relationship tracks/bits/sentiments, loot, buffs, mood, traits, outfits, or autonomy hold."""
     return get_bridge_client().call_sync(
         "mutate_game_state",
         {
@@ -827,6 +828,7 @@ def mutate_game_state(
             "buff_duration_minutes": buff_duration_minutes,
             "outfit_category": outfit_category,
             "hold_autonomy": hold_autonomy,
+            "mood": mood,
         },
     )
 

@@ -253,6 +253,25 @@ class RoleplayDaemon:
                         acts_summary = f"{len(acts)}(ok:{ok_count})"
                 else:
                     acts_summary = "0"
+                muts = result.mutations_applied
+                if muts:
+                    m_parts: list[str] = []
+                    for m in muts:
+                        mood_lbl = str(m.get("mood_requested") or m.get("current_mood") or "").strip()
+                        buffs_added = m.get("buffs_added") or []
+                        buffs_missing = m.get("buffs_missing") or []
+                        bits = []
+                        if mood_lbl:
+                            bits.append(f"mood={mood_lbl}")
+                        if buffs_added:
+                            bits.append(f"+{len(buffs_added)}b")
+                        if buffs_missing:
+                            bits.append(f"miss={len(buffs_missing)}")
+                        if bits:
+                            m_parts.append(",".join(bits))
+                    muts_summary = f"{len(muts)}(" + ";".join(m_parts) + ")" if m_parts else str(len(muts))
+                else:
+                    muts_summary = "0"
                 self._log(
                     f"daemon.chat ok elapsed_ms={elapsed_ms:.0f} "
                     f"target={result.speaker_sim_id} "
@@ -260,6 +279,7 @@ class RoleplayDaemon:
                     f"reply_len={len(result.reply_text)} "
                     f"tokens={result.usage.get('prompt_tokens', 0)}/{result.usage.get('completion_tokens', 0)} "
                     f"actions={acts_summary} "
+                    f"mutations={muts_summary} "
                     f"dialogue_warning={result.dialogue_warning or 'none'} "
                     f"action_error={result.action_error or 'none'}"
                 )

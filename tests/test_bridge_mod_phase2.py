@@ -1907,4 +1907,464 @@ def test_capture_apply_reuse_sim_appearance_and_open_cas(monkeypatch):
     ]
 
 
+def test_social_mixer_deferred_queue_and_live_social_adaptation(monkeypatch):
+    import sys
+    import time
+    import types
+
+    from sims4_mcp.bridge_mod.sims4_st import context as ctx_mod
+    from sims4_mcp.bridge_mod.sims4_st import executor as exec_mod
+
+    exec_mod._SOCIAL_INDEX_CACHE.update({"mgr_id": None, "size": -1, "items": []})
+
+    class FakeTracker:
+        def __init__(self):
+            self.bits = set()
+
+        def has_bit(self, other_id, bit):
+            return (other_id, bit) in self.bits
+
+        def add_relationship_bit(self, other_id, bit):
+            self.bits.add((other_id, bit))
+
+    class FakeSimObj:
+        def __init__(self, sim_id):
+            self.sim_id = sim_id
+            self.is_sim = True
+            self.position = types.SimpleNamespace(x=0.0, z=0.0)
+            self.routing_surface = 0
+            self.running_sis = []
+            self.pushed_supers = []
+            self.sim_info = None
+
+        def get_all_running_and_queued_interactions(self):
+            return list(self.running_sis)
+
+        def push_super_affordance(self, aff, target, _ctx):
+            self.pushed_supers.append((aff, target))
+            si = types.SimpleNamespace(
+                affordance=aff,
+                target=target,
+                target_sim=target,
+                social_group=None,
+                is_running=False,
+            )
+            self.running_sis.append(si)
+            return types.SimpleNamespace(interaction=si)
+
+    class FakeSimInfo:
+        def __init__(self, sim_id, inst):
+            self.sim_id = sim_id
+            self.age = types.SimpleNamespace(name="YOUNGADULT")
+            self._inst = inst
+            self.relationship_tracker = FakeTracker()
+            inst.sim_info = self
+
+        def get_sim_instance(self):
+            return self._inst
+
+    sim_a = FakeSimObj(1001)
+    sim_b = FakeSimObj(2001)
+    info_a = FakeSimInfo(1001, sim_a)
+    info_b = FakeSimInfo(2001, sim_b)
+
+    aff_chat = type("sim_Chat", (), {"is_super": True, "guid64": 13998, "cheat": False, "debug": False})
+    aff_hug_missing_gate = type(
+        "mixer_social_Hug_Friendly_Middlescore_NoMoodTest",
+        (),
+        {"is_super": False, "guid64": 316225, "cheat": False, "debug": False},
+    )
+    aff_hug_live = type(
+        "mixer_social_Hug_targeted_Friendly_alwaysOn",
+        (),
+        {"is_super": False, "guid64": 25691, "cheat": False, "debug": False},
+    )
+    aff_hug_toddler = type(
+        "mixer_social_Hug_toddler",
+        (),
+        {"is_super": False, "guid64": 25692, "cheat": False, "debug": False},
+    )
+
+    aop_log = []
+    reject_modes = {"nat": True, "test": False}
+
+    class FakeAOP:
+        def __init__(self, affordance, target, sa, si):
+            self.affordance = affordance
+            self.target = target
+            self.sa = sa
+            self.si = si
+
+        def test_and_execute(self, _ctx):
+            aop_log.append(("test", self.affordance.guid64, self.si is not None))
+            if self.si is None and reject_modes["nat"]:
+                return False
+            if reject_modes["test"]:
+                return False
+            return True
+
+        def execute(self, _ctx):
+            aop_log.append(("force", self.affordance.guid64, self.si is not None))
+            return True
+
+    class FakeMgr:
+        def __init__(self, mapping):
+            self.types = dict(mapping)
+
+        def get(self, k):
+            return self.types.get(k)
+
+    sim_mgr = FakeMgr({1001: info_a, 2001: info_b})
+    inter_mgr = FakeMgr({
+        13998: aff_chat,
+        316225: aff_hug_missing_gate,
+        25691: aff_hug_live,
+        25692: aff_hug_toddler,
+    })
+    bit_mgr = FakeMgr({ctx_mod.BIT_HAS_MET: object()})
+
+    services_mod = types.ModuleType("services")
+    services_mod.sim_info_manager = lambda: sim_mgr
+    services_mod.get_instance_manager = lambda t: (
+        inter_mgr if t == 1 else bit_mgr
+    )
+
+    mods = {
+        "services": services_mod,
+        "sims4": types.ModuleType("sims4"),
+        "sims4.resources": types.SimpleNamespace(Types=types.SimpleNamespace(INTERACTION=1, RELATIONSHIP_BIT=2)),
+        "interactions": types.ModuleType("interactions"),
+        "interactions.aop": types.SimpleNamespace(AffordanceObjectPair=FakeAOP),
+        "interactions.context": types.SimpleNamespace(
+            InteractionContext=type(
+                "IC",
+                (),
+                {
+                    "SOURCE_SCRIPT": 4,
+                    "SOURCE_SCRIPT_WITH_USER_INTENT": 10,
+                    "__init__": lambda self, s, src, pri, insert_strategy=None: setattr(self, "source", src),
+                },
+            ),
+            QueueInsertStrategy=types.SimpleNamespace(NEXT=1, FIRST=2, LAST=0),
+        ),
+        "interactions.priority": types.SimpleNamespace(Priority=types.SimpleNamespace(Low=1, High=2, Critical=3)),
+    }
+    for k, v in mods.items():
+        monkeypatch.setitem(sys.modules, k, v)
+
+    # Case 1: Sims not yet in sim_Chat -> mixer_deferred -> tick fires Hug once social_group is ready
+    pq = exec_mod.PendingMixerQueue(poll_interval_s=0.1)
+    res_def = exec_mod.execute_sim_actions(
+        [{"sim_id": 1001, "affordance_id": 316225, "target_sim_id": 2001, "intent": "hug"}],
+        pending_mixers=pq,
+    )
+    assert res_def["results"][0]["status"] == "mixer_deferred"
+    assert pq.pending_count() == 1
+    assert sim_a.pushed_supers and sim_a.pushed_supers[0][0] is aff_chat
+
+    # Not running yet -> tick waits
+    assert pq.tick(now=time.monotonic() + 0.5) == 0
+    assert pq.pending_count() == 1
+
+    # sim_Chat transitions to active social_group -> tick dispatches Hug on host_si
+    sim_a.running_sis[0].social_group = {sim_a, sim_b}
+    sim_a.running_sis[0].is_running = True
+    assert pq.tick(now=time.monotonic() + 1.0) == 1
+    assert pq.pending_count() == 0
+    assert any(kind == "test" and gid == 316225 and has_si for kind, gid, has_si in aop_log)
+
+    # Case 2: Missing Hug ID adapts to live alwaysOn Hug (skipping toddler) + soft-gate force execute
+    inter_mgr.types.pop(316225)
+    exec_mod._SOCIAL_INDEX_CACHE.update({"mgr_id": None, "size": -1, "items": []})
+    reject_modes["test"] = True
+    aop_log.clear()
+
+    res_adapt = exec_mod.execute_sim_actions(
+        [{"sim_id": 1001, "affordance_id": 316225, "target_sim_id": 2001, "intent": "I hug her"}],
+        pending_mixers=pq,
+    )
+    item = res_adapt["results"][0]
+    assert item["status"] == "mixer_forced"
+    assert item["affordance_id"] == 25691
+    assert item["adapted"] is True
+    assert item["fallback_used"] is False
+    assert any(kind == "force" and gid == 25691 and has_si for kind, gid, has_si in aop_log)
+    assert not any(gid == 25692 for _k, gid, _h in aop_log)
+
+
+def test_live_mood_resolution_and_reliable_buff_application(monkeypatch):
+    import sys
+    import types
+
+    from sims4_mcp.bridge_mod.sims4_st import state_mutator as mut_mod
+
+    mut_mod._MOOD_BUFF_CACHE.update({"mgr_id": None, "size": -1, "by_mood": {}})
+    mut_mod._APPLIED_MOOD_BUFFS.clear()
+
+    mood_flirty = type("Mood_Flirty", (), {})
+    mood_playful = type("Mood_Playful", (), {})
+
+    buff_flirty_hidden = type(
+        "MoodBuff_Hidden_Flirty",
+        (),
+        {"guid64": 12838, "mood_type": mood_flirty, "mood_weight": 2, "visible": False},
+    )
+    buff_flirty_toddler = type(
+        "buff_Toddler_Flirty",
+        (),
+        {"guid64": 90001, "mood_type": mood_flirty, "mood_weight": 2, "visible": True},
+    )
+    buff_flirty_weak = type(
+        "buff_Random_Flirty_Low",
+        (),
+        {"guid64": 90002, "mood_type": mood_flirty, "mood_weight": 1, "visible": True},
+    )
+    buff_flirty_good = type(
+        "buff_Custom_Flirty_Spark",
+        (),
+        {"guid64": 90003, "mood_type": mood_flirty, "mood_weight": 2, "visible": True},
+    )
+    buff_playful_good = type(
+        "e_buff_playful",
+        (),
+        {"guid64": 90004, "mood_type": mood_playful, "mood_weight": 2, "visible": True},
+    )
+
+    class FakeSimInfo:
+        def __init__(self):
+            self.sim_id = 1001
+            self.active_buffs = set()
+            self.debug_calls = []
+            self.removed = []
+
+        def add_buff_from_op(self, _buff):
+            # Simulate op silently refusing / failing to apply
+            return None
+
+        def debug_add_buff_by_type(self, buff):
+            self.debug_calls.append(buff)
+            self.active_buffs.add(buff)
+
+        def remove_buff_by_type(self, buff):
+            self.removed.append(buff)
+            self.active_buffs.discard(buff)
+
+        def has_buff(self, buff):
+            return buff in self.active_buffs
+
+        def get_mood(self):
+            if buff_playful_good in self.active_buffs:
+                return mood_playful
+            if buff_flirty_good in self.active_buffs:
+                return mood_flirty
+            return type("Mood_Fine", (), {})
+
+    sinfo = FakeSimInfo()
+
+    class FakeMgr:
+        def __init__(self, mapping):
+            self.types = dict(mapping)
+
+        def get(self, k):
+            return self.types.get(k)
+
+    sim_mgr = FakeMgr({1001: sinfo})
+    buff_mgr = FakeMgr({
+        12838: buff_flirty_hidden,
+        90001: buff_flirty_toddler,
+        90002: buff_flirty_weak,
+        90003: buff_flirty_good,
+        90004: buff_playful_good,
+    })
+
+    services_mod = types.ModuleType("services")
+    services_mod.sim_info_manager = lambda: sim_mgr
+    services_mod.get_instance_manager = lambda _t: buff_mgr
+    services_mod.current_zone = lambda: None
+
+    mods = {
+        "services": services_mod,
+        "sims4": types.ModuleType("sims4"),
+        "sims4.resources": types.SimpleNamespace(Types=types.SimpleNamespace(BUFF=2, TRAIT=3, STATISTIC=4, RELATIONSHIP_BIT=5, ACTION=6)),
+    }
+    for k, v in mods.items():
+        monkeypatch.setitem(sys.modules, k, v)
+
+    # 1. mood='flirty' picks visible weight-2 buff and falls back to debug_add_buff_by_type
+    res1 = mut_mod.mutate_game_state({"sim_id": 1001, "mood": "flirty", "add_buffs": [999999]})
+    assert res1["applied"] is True
+    assert res1["mood_requested"] == "flirty"
+    assert res1["buffs_added"] == [90003]
+    assert res1["buffs_missing"] == [999999]
+    assert res1["current_mood"] == "Mood_Flirty"
+    assert buff_flirty_good in sinfo.debug_calls
+    assert buff_flirty_hidden not in sinfo.active_buffs
+    assert buff_flirty_toddler not in sinfo.active_buffs
+
+    # 2. Switching to mood='playful' removes previous tracked flirty mood buff
+    res2 = mut_mod.mutate_game_state({"sim_id": 1001, "mood": "playful"})
+    assert res2["applied"] is True
+    assert res2["mood_requested"] == "playful"
+    assert res2["buffs_added"] == [90004]
+    assert 90003 in res2["buffs_removed"]
+    assert buff_flirty_good in sinfo.removed
+    assert res2["current_mood"] == "Mood_Playful"
+
+
+def test_action_and_mutation_debug_metadata_enrichment(monkeypatch):
+    import sys
+    import types
+
+    from sims4_mcp.bridge_mod.sims4_st import context as ctx_mod
+    from sims4_mcp.bridge_mod.sims4_st import executor as exec_mod
+    from sims4_mcp.bridge_mod.sims4_st import state_mutator as mut_mod
+
+    class FakeSim:
+        def __init__(self, sim_id):
+            self.sim_id = sim_id
+            self.is_sim = True
+            self.running_sis = []
+            self.posture = None
+
+        def get_all_running_and_queued_interactions(self):
+            return list(self.running_sis)
+
+        def push_super_affordance(self, _aff, _target, _ctx):
+            return types.SimpleNamespace(success=True, execute_result=True)
+
+    class FakeRelTracker:
+        def __init__(self):
+            self.scores = {}
+            self.bits = set()
+
+        def has_bit(self, tid, bit):
+            return (tid, bit) in self.bits
+
+        def add_relationship_bit(self, tid, bit):
+            self.bits.add((tid, bit))
+
+        def add_relationship_score(self, tid, delta, track):
+            key = (tid, track)
+            # Simulate float noise like 8.399999999999
+            self.scores[key] = self.scores.get(key, 5.4) + float(delta)
+
+        def get_relationship_score(self, tid, track):
+            return self.scores.get((tid, track), 0.0)
+
+    class FakeSimInfo:
+        def __init__(self, sim_id, full_name):
+            self.sim_id = sim_id
+            self.full_name = full_name
+            self.sim = FakeSim(sim_id)
+            self.relationship_tracker = FakeRelTracker()
+
+        def get_sim_instance(self):
+            return self.sim
+
+        def get_mood(self):
+            return type("Mood_Happy", (), {})
+
+    info_a = FakeSimInfo(1001, "Alex Player")
+    info_b = FakeSimInfo(2001, "Jane Doe")
+
+    aff_missing = type("si_BrokenSocial", (), {"guid64": 555001, "is_super": True})
+    aff_chat = type("sim_Chat", (), {"guid64": exec_mod.SIM_CHAT_AFFORDANCE_ID, "is_super": True})
+    track_friendship = object()
+    buff_happy = type("Buff_Happy", (), {"guid64": 10655})
+
+    class FakeSimFailSuper(FakeSim):
+        def push_super_affordance(self, aff, _target, _ctx):
+            if aff is aff_missing:
+                return False
+            return True
+
+    info_a.sim = FakeSimFailSuper(1001)
+
+    class FakeAOP:
+        def __init__(self, affordance, target, si=None, **_kw):
+            self.affordance = affordance
+            self.target = target
+            self.si = si
+
+        def test(self, _ctx):
+            if self.affordance is aff_missing:
+                return False
+            return True
+
+        def execute(self, _ctx):
+            return self.affordance is aff_chat
+
+    class FakeMgr:
+        def __init__(self, mapping):
+            self.types = dict(mapping)
+
+        def get(self, k):
+            return self.types.get(k)
+
+    sim_mgr = FakeMgr({1001: info_a, 2001: info_b})
+    inter_mgr = FakeMgr({555001: aff_missing, exec_mod.SIM_CHAT_AFFORDANCE_ID: aff_chat})
+    stat_mgr = FakeMgr({ctx_mod.TRACK_FRIENDSHIP: track_friendship})
+    bit_mgr = FakeMgr({ctx_mod.BIT_HAS_MET: object()})
+    buff_mgr = FakeMgr({10655: buff_happy})
+
+    services_mod = types.ModuleType("services")
+    services_mod.sim_info_manager = lambda: sim_mgr
+    services_mod.current_zone = lambda: None
+    services_mod.get_instance_manager = lambda t: {
+        1: inter_mgr,
+        2: buff_mgr,
+        4: stat_mgr,
+        5: bit_mgr,
+    }.get(t)
+
+    mods = {
+        "services": services_mod,
+        "sims4": types.ModuleType("sims4"),
+        "sims4.resources": types.SimpleNamespace(
+            Types=types.SimpleNamespace(INTERACTION=1, BUFF=2, TRAIT=3, STATISTIC=4, RELATIONSHIP_BIT=5, ACTION=6)
+        ),
+        "interactions": types.ModuleType("interactions"),
+        "interactions.aop": types.SimpleNamespace(AffordanceObjectPair=FakeAOP),
+        "interactions.context": types.SimpleNamespace(
+            InteractionContext=type(
+                "IC",
+                (),
+                {
+                    "SOURCE_SCRIPT": 4,
+                    "SOURCE_SCRIPT_WITH_USER_INTENT": 10,
+                    "__init__": lambda self, s, src, pri, insert_strategy=None: setattr(self, "source", src),
+                },
+            ),
+            QueueInsertStrategy=types.SimpleNamespace(NEXT=1, FIRST=2, LAST=0),
+        ),
+        "interactions.priority": types.SimpleNamespace(Priority=types.SimpleNamespace(Low=1, High=2, Critical=3)),
+    }
+    for k, v in mods.items():
+        monkeypatch.setitem(sys.modules, k, v)
+
+    act_res = exec_mod.execute_sim_actions([
+        {"sim_id": 1001, "affordance_id": 555001, "target_sim_id": 2001},
+    ])
+    entry = act_res["results"][0]
+    assert entry["status"] == "fallback_queued"
+    assert entry["sim_name"] == "Alex Player"
+    assert entry["target_sim_name"] == "Jane Doe"
+    assert entry["requested_affordance"] == "si_BrokenSocial"
+    assert entry["fallback_affordance"] == "sim_Chat"
+    assert entry["fallback_reason"]
+
+    # Force float precision artifact like 5.3999999999999 + 3.0 = 8.3999999999999
+    info_b.relationship_tracker.scores[(1001, track_friendship)] = 5.399999999999
+    mut_res = mut_mod.mutate_game_state({
+        "sim_id": 2001,
+        "target_sim_id": 1001,
+        "relationship_deltas": {"friendship": 3},
+        "add_buffs": [10655],
+    })
+    assert mut_res["relationships"]["friendship"] == 8.4
+    assert mut_res["relationship_deltas"]["friendship"] == 3.0
+    assert mut_res["buff_names_added"] == ["Buff_Happy"]
+
+
+
 

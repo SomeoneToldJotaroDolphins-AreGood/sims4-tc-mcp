@@ -220,13 +220,24 @@ class MockWorldState:
                 sim.friendship = max(-100, min(100, sim.friendship + int(deltas["friendship"])))
             if "romance" in deltas:
                 sim.romance = max(-100, min(100, sim.romance + int(deltas["romance"])))
+            if params.get("mood"):
+                sim.mood = str(params["mood"]).strip().replace("Mood_", "").title()
             for b in params.get("add_buffs") or []:
-                if b not in sim.buffs:
-                    sim.buffs.append(int(b))
-                if int(b) == 12488:
+                bid = int(b)
+                if bid not in sim.buffs:
+                    sim.buffs.append(bid)
+                if bid in (12488, 10658, 37657):
                     sim.mood = "Flirty"
-                elif int(b) == 12490 and sim.mood == "Fine":
+                elif bid in (12490, 10655, 37684, 37658) and sim.mood == "Fine":
                     sim.mood = "Happy"
+                elif bid == 10649:
+                    sim.mood = "Playful"
+                elif bid == 10651:
+                    sim.mood = "Embarrassed"
+                elif bid == 10647:
+                    sim.mood = "Angry"
+                elif bid == 10653:
+                    sim.mood = "Bored"
             for b in params.get("remove_buffs") or []:
                 if int(b) in sim.buffs:
                     sim.buffs.remove(int(b))
