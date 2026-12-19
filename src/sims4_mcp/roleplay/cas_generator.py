@@ -73,11 +73,11 @@ _SLOT_GARMENT_KEYWORDS: dict[str, tuple[str, ...]] = {
         "coat", "robe", "pajama", "swimsuit", "bikini",
     ),
     "hair": (
-        "long", "short", "medium", "wavy", "curly", "straight", "bob", "ponytail",
+        "hair", "long", "short", "medium", "wavy", "curly", "straight", "bob", "ponytail",
         "braid", "braids", "bun", "bangs", "pixie", "afro", "locs", "updo",
         "messy", "layered", "chestnut", "auburn", "blonde", "brunette", "ginger",
     ),
-    "eyes": ("hazel", "amber", "green", "blue", "brown", "gray", "grey", "dark", "light", "violet", "gold"),
+    "eyes": ("eyes", "eye", "hazel", "amber", "green", "blue", "brown", "gray", "grey", "dark", "light", "violet", "gold"),
     "lipstick": ("matte", "gloss", "natural", "nude", "rose", "red", "pink", "berry", "plum", "peach", "coral", "black", "brown", "goth", "glam"),
     "eyeshadow": ("matte", "gloss", "natural", "nude", "smokey", "rose", "red", "pink", "berry", "plum", "peach", "coral", "black", "brown", "goth", "glam"),
     "eyeliner": ("matte", "natural", "winged", "cat", "rose", "red", "pink", "black", "brown", "goth", "glam"),
@@ -90,13 +90,45 @@ _SLOT_GARMENT_KEYWORDS: dict[str, tuple[str, ...]] = {
     "eyebrows": ("thick", "thin", "arched", "natural", "bushy", "dark", "light"),
 }
 _COLOR_KEYWORDS: tuple[str, ...] = (
-    "black", "white", "blue", "navy", "red", "crimson", "burgundy", "wine",
+    "black", "white", "cream", "ivory", "offwhite", "oatmeal", "ecru", "taupe",
+    "blue", "navy", "red", "crimson", "burgundy", "wine",
     "green", "olive", "emerald", "brown", "tan", "camel", "saddle", "beige",
     "khaki", "gray", "grey", "charcoal", "silver", "gold", "yellow", "orange",
     "rust", "pink", "rose", "purple", "lilac", "violet", "indigo", "denim",
-    "chestnut", "auburn", "blonde",
+    "chestnut", "auburn", "blonde", "dark", "light",
 )
 _COLOR_KEYWORD_SET: frozenset[str] = frozenset(_COLOR_KEYWORDS)
+_COLOR_QUERY_EXPANSIONS: dict[str, tuple[str, ...]] = {
+    "cream": ("cream", "beige", "white"),
+    "ivory": ("ivory", "cream", "white"),
+    "offwhite": ("white", "cream", "beige"),
+    "oatmeal": ("beige", "cream", "tan"),
+    "brunette": ("brown", "dark"),
+    "chestnut": ("brown",),
+    "auburn": ("red", "brown"),
+    "ginger": ("red", "orange"),
+}
+_NATURAL_HAIR_COLORS: frozenset[str] = frozenset((
+    "brown", "dark", "black", "blonde", "blond", "brunette", "chestnut",
+    "auburn", "ginger", "red", "gray", "grey", "silver", "white", "salt",
+))
+_UNNATURAL_HAIR_COLORS: frozenset[str] = frozenset((
+    "green", "blue", "pink", "purple", "turquoise", "teal", "violet",
+    "magenta", "cyan", "aqua", "neon", "rainbow", "pastel", "lime", "mint", "emerald",
+))
+_BOLD_CLOTHING_COLORS: frozenset[str] = frozenset((
+    "green", "red", "crimson", "purple", "violet", "lilac", "pink", "rose",
+    "orange", "yellow", "turquoise", "teal", "neon", "lime", "magenta", "cyan",
+))
+_HAIR_TEXTURE_WORDS: frozenset[str] = frozenset((
+    "long", "short", "medium", "wavy", "curly", "straight", "bob", "ponytail",
+    "braid", "braids", "bun", "bangs", "pixie", "afro", "locs", "updo", "messy", "layered",
+))
+_CLAUSE_SPLIT_RE = re.compile(
+    r"[,.;:\n]+|\b(?:and|with|over|under|wearing|paired\s+with)\b",
+    re.IGNORECASE,
+)
+_SLOT_ANCHOR_ONLY_TOKENS: frozenset[str] = frozenset(("hair", "eye", "eyes"))
 
 #: Verified base-game Sims 4 ``TONE`` (0x0354796A) IDs extracted from ``ClientFullBuild0.package``.
 BASE_SKIN_TONES: tuple[dict[str, Any], ...] = (
@@ -138,12 +170,12 @@ def _prioritize_available_hits(hits: list[dict[str, Any]]) -> list[dict[str, Any
 def _full_card_text(card: cards.CharacterCard, style_prompt: str = "") -> str:
     parts = [
         style_prompt.strip(),
-        " ".join(card.sidecar.appearance_tags),
-        " ".join(card.tags),
+        *[str(t).strip() for t in card.sidecar.appearance_tags],
+        *[str(t).strip() for t in card.tags],
         card.description,
         card.personality,
     ]
-    return " ".join(p for p in parts if p)
+    return ", ".join(p for p in parts if p)
 
 
 def _card_query_text(card: cards.CharacterCard, style_prompt: str = "") -> str:
@@ -151,13 +183,36 @@ def _card_query_text(card: cards.CharacterCard, style_prompt: str = "") -> str:
     return " ".join(tokens[:8])
 
 
+def _slot_clauses(full_text: str, slot: str) -> list[list[str]]:
+    """Split ``full_text`` into isolated clauses relevant only to ``slot``."""
+    slot_kws = set(_SLOT_GARMENT_KEYWORDS.get(slot, ()))
+    if not slot_kws:
+        return []
+    matched: list[list[str]] = []
+    for raw_clause in _CLAUSE_SPLIT_RE.split(full_text or ""):
+        clause = raw_clause.strip()
+        if not clause:
+            continue
+        tokens = catalog.tokenize_identifier(clause).split()
+        if not tokens:
+            continue
+        tok_set = set(tokens)
+        if not (tok_set & slot_kws):
+            continue
+        if slot == "hair" and (tok_set & {"eye", "eyes"}) and "hair" not in tok_set and not (tok_set & _HAIR_TEXTURE_WORDS):
+            continue
+        if slot == "eyes" and "hair" in tok_set and not (tok_set & {"eye", "eyes"}):
+            continue
+        matched.append(tokens)
+    return matched
+
+
 def _extract_slot_query_terms(full_text: str, slot: str) -> list[str]:
-    """Extract garment/style keywords + nearby color tokens for ``slot`` from the full bio."""
-    raw_tokens = catalog.tokenize_identifier(full_text).split()
-    if not raw_tokens:
+    """Extract garment/style keywords + same-clause color tokens for ``slot``."""
+    clauses = _slot_clauses(full_text, slot)
+    if not clauses:
         return []
     slot_kws = set(_SLOT_GARMENT_KEYWORDS.get(slot, ()))
-    matched_positions: list[int] = []
     terms: list[str] = []
     seen: set[str] = set()
 
@@ -166,30 +221,24 @@ def _extract_slot_query_terms(full_text: str, slot: str) -> list[str]:
             seen.add(tok)
             terms.append(tok)
 
-    for idx, tok in enumerate(raw_tokens):
-        if tok in slot_kws:
-            matched_positions.append(idx)
-            if tok == "boot":
-                _add("boots")
-            else:
-                _add(tok)
-            if tok == "jeans" and slot == "bottom":
-                _add("pants")
+    for tokens in clauses:
+        for tok in tokens:
+            if tok in slot_kws and tok not in _SLOT_ANCHOR_ONLY_TOKENS:
+                if tok == "boot":
+                    _add("boots")
+                else:
+                    _add(tok)
+                if tok == "jeans" and slot == "bottom":
+                    _add("pants")
 
-    if matched_positions:
-        for pos in matched_positions:
-            lo = max(0, pos - 4)
-            hi = min(len(raw_tokens), pos + 5)
-            for j in range(lo, hi):
-                cand = raw_tokens[j]
-                if cand in _COLOR_KEYWORD_SET:
-                    _add(cand)
-    else:
-        for tok in raw_tokens[:12]:
-            if tok in _COLOR_KEYWORD_SET:
-                _add(tok)
-                if len(terms) >= 3:
-                    break
+    for tokens in clauses:
+        clause_colors = [t for t in tokens if t in _COLOR_KEYWORD_SET]
+        has_hue = any(t not in ("dark", "light") for t in clause_colors)
+        for tok in clause_colors:
+            if tok in ("dark", "light") and not has_hue:
+                continue
+            for exp in _COLOR_QUERY_EXPANSIONS.get(tok, (tok,)):
+                _add(exp)
 
     return terms[:6]
 
@@ -220,23 +269,33 @@ def _prioritize_slot_matches(
         return []
     text_tokens = set(catalog.tokenize_identifier(full_text).split())
     slot_terms = set(_extract_slot_query_terms(full_text, slot))
+    slot_clause_tokens: set[str] = set()
+    for c_toks in _slot_clauses(full_text, slot):
+        slot_clause_tokens.update(c_toks)
+    slot_requested_colors: set[str] = set()
+    for tok in slot_clause_tokens:
+        if tok in _COLOR_KEYWORD_SET:
+            slot_requested_colors.update(_COLOR_QUERY_EXPANSIONS.get(tok, (tok,)))
+    slot_hues = {c for c in slot_requested_colors if c not in ("dark", "light")}
 
     wants_pants = bool(text_tokens.intersection(("jeans", "pants", "trousers", "slacks", "leggings", "joggers", "sweatpants", "cargo")))
     wants_skirt = bool(text_tokens.intersection(("skirt", "miniskirt", "kilt")))
     wants_boots = bool(text_tokens.intersection(("boot", "boots", "ankleboots", "combat", "hiking", "chelsea")))
     wants_heels = bool(text_tokens.intersection(("heel", "heels", "stiletto", "stilettos", "pump", "pumps", "wedge", "wedges")))
     wants_flat_shoes = bool(text_tokens.intersection(("sneaker", "sneakers", "trainer", "trainers", "flat", "flats", "loafer", "loafers", "oxford", "oxfords", "sandal", "sandals")))
+    wants_unnatural_hair = bool(slot_clause_tokens & _UNNATURAL_HAIR_COLORS)
 
     heel_tokens = ("heel", "heels", "stiletto", "stilettos", "pump", "pumps", "wedge", "wedges", "sandal", "sandals", "flipflop", "flipflops", "slipper", "slippers")
     flat_heel_conflicts = ("heel", "heels", "stiletto", "stilettos", "pump", "pumps", "wedge", "wedges")
     pants_tokens = ("pants", "jeans", "trouser", "trousers", "legging", "leggings", "jogger", "joggers", "sweatpants", "slacks", "cargo")
 
-    scored: list[tuple[tuple[int, int, int, int, int], dict[str, Any]]] = []
+    scored: list[tuple[tuple[int, int, int, int, int, int], dict[str, Any]]] = []
     for idx, hit in enumerate(hits):
         blob = _hit_text_blob(hit)
         blob_tokens = set(blob.split())
         conflict = 0
         preferred = 1
+        color_rank = 2
 
         if slot == "bottom":
             is_skirt = "skirt" in blob or "miniskirt" in blob
@@ -270,10 +329,38 @@ def _prioritize_slot_matches(
                     conflict = 1
                 elif any(t in blob for t in ("sneaker", "trainer", "flat", "loafer", "oxford", "sandal")):
                     preferred = 0
+        elif slot == "hair":
+            if not wants_unnatural_hair and (blob_tokens & _UNNATURAL_HAIR_COLORS):
+                conflict = 1
+            if slot_hues:
+                matches_hue = bool(blob_tokens & slot_hues)
+                matches_all_requested = slot_requested_colors.issubset(blob_tokens)
+                if matches_all_requested:
+                    preferred = 0
+                    color_rank = 0
+                elif matches_hue:
+                    preferred = 0
+                    color_rank = 1
+                else:
+                    color_rank = 2
+
+        if slot in ("top", "bottom", "full_body", "shoes") and slot_hues:
+            matches_req = bool(blob_tokens & slot_hues)
+            unrequested_bold = (blob_tokens & _BOLD_CLOTHING_COLORS) - slot_hues
+            if matches_req and not unrequested_bold:
+                color_rank = 0
+            elif matches_req and unrequested_bold:
+                color_rank = 1
+            elif not matches_req and not unrequested_bold:
+                color_rank = 2
+            else:
+                color_rank = 3
+        elif slot not in ("hair",):
+            color_rank = 0
 
         overlap = len(slot_terms & blob_tokens)
         is_non_base = 0 if _is_base_or_mod_hit(hit) else 1
-        rank = (conflict, preferred, is_non_base, -overlap, idx)
+        rank = (conflict, preferred, is_non_base, color_rank, -overlap, idx)
         scored.append((rank, hit))
 
     has_non_conflict = any(rank[0] == 0 for rank, _h in scored)
@@ -1088,6 +1175,8 @@ async def auto_generate_card_look(
                 "ALWAYS pick hair, skin_tone, physique, eyes, eyebrows, shoes, and either top+bottom or full_body (never both). "
                 "Match exact garment subtypes for EVERYDAY: pick Pants/Jeans CASPs (NEVER a Skirt or SkirtMiniDenim) when jeans or pants are described, "
                 "and pick flat/ankle Boots CASPs (NEVER Heels, Pumps, or Stilettos) when boots are described. "
+                "Strictly match hair and garment colors to each feature (never pick dyed green/blue/pink hair for natural hair colors, "
+                "and never pick green-striped tops for a cream/white/beige cardigan). "
                 "Omit glasses and hat unless the character wears them. Copy hair/eyes/eyebrows across categories."
             )
             user_prompt = (

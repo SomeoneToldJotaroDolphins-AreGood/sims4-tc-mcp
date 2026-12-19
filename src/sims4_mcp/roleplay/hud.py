@@ -335,7 +335,7 @@ def format_auto_look_report(res: dict[str, Any]) -> list[str]:
     if body_parts:
         lines.append(" · ".join(body_parts))
 
-    rejected_slots: dict[str, str] = {}
+    rejected_pairs: set[tuple[str, str]] = set()
     applied = res.get("applied")
     if isinstance(applied, dict):
         for w in (applied.get("warnings") or []):
@@ -344,8 +344,9 @@ def format_auto_look_report(res: dict[str, Any]) -> list[str]:
                 # Format: "invalid_casp hair: 215869"
                 rest = w_str[len("invalid_casp "):]
                 slot_part, _sep, id_part = rest.partition(":")
-                rejected_slots[slot_part.strip().lower()] = id_part.strip()
+                rejected_pairs.add((slot_part.strip().lower(), id_part.strip()))
 
+    matched_pairs: set[tuple[str, str]] = set()
     slots = list(picked.get("everyday_slots") or [])
     if slots:
         slot_lines = ["Picked slots:"]
@@ -353,9 +354,20 @@ def format_auto_look_report(res: dict[str, Any]) -> list[str]:
             slot_name = str(entry.get("slot") or "")
             pid = entry.get("id")
             pname = str(entry.get("name") or f"CASP {pid}")
-            suffix = "  [rejected in-game]" if slot_name.lower() in rejected_slots else ""
+            pair = (slot_name.lower(), str(pid))
+            if pair in rejected_pairs:
+                matched_pairs.add(pair)
+                suffix = "  [rejected in-game]"
+            else:
+                suffix = ""
             slot_lines.append(f"  {slot_name}: {pname} ({pid}){suffix}")
         lines.append("\n".join(slot_lines))
+
+    other_rejected = rejected_pairs - matched_pairs
+    if other_rejected:
+        lines.append(
+            f"Note: {len(other_rejected)} unavailable pack part(s) skipped in other outfit categories."
+        )
 
     return lines
 
@@ -2688,6 +2700,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
                     str(cid) if cid else None,
                     style_prompt=style_prompt,
                     apply_to_sim_id=int(sid) if sid else None,
+                    replace=True,
                 )
                 self._post_ui(lambda: self._on_auto_look_done(res, cid))
 

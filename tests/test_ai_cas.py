@@ -1486,3 +1486,160 @@ def test_stylist_extracts_full_description_jeans_and_boots_excluding_skirt_and_h
     assert picked["cas_parts_by_slot"]["shoes"] in (17425, 17422)
 
 
+def test_stylist_isolates_eye_color_from_hair_and_matches_cream_cardigan_and_exact_rejected_ids(tmp_path, monkeypatch):
+    from sims4_mcp.roleplay import cas_generator, hud
+
+    monkeypatch.setenv("SIMS4_CACHE_DIR", str(tmp_path / "cache"))
+    catalog.upsert_records([
+        {
+            "record": "casp",
+            "instance": 50053,
+            "name": "yfHair_LongWavySubtlePart_Green",
+            "body_type": 2,
+            "age_gender": 0x2078,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+        {
+            "record": "casp",
+            "instance": 17017,
+            "name": "yfHair_LongWavy_DarkBrown",
+            "body_type": 2,
+            "age_gender": 0x2078,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+        {
+            "record": "casp",
+            "instance": 10968,
+            "name": "yfMakeupEyeColor_HazelGreen",
+            "body_type": 35,
+            "age_gender": 0x2078,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+        {
+            "record": "casp",
+            "instance": 49596,
+            "name": "yfTop_CardiganRolled_StripeGreenWhite",
+            "body_type": 6,
+            "age_gender": 0x2078,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+        {
+            "record": "casp",
+            "instance": 49592,
+            "name": "yfTop_CardiganRolled_StripeBeigeBrown",
+            "body_type": 6,
+            "age_gender": 0x2078,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+        {
+            "record": "casp",
+            "instance": 40941,
+            "name": "yfTop_Cardigan_HoundstoothWhite",
+            "body_type": 6,
+            "age_gender": 0x2078,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+        {
+            "record": "casp",
+            "instance": 16814,
+            "name": "yfBottom_PantsSkinny_JeansBlue",
+            "body_type": 7,
+            "age_gender": 0x2078,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+        {
+            "record": "casp",
+            "instance": 17422,
+            "name": "yfShoes_AnkleBoots_Brown",
+            "body_type": 8,
+            "age_gender": 0x2078,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+    ])
+
+    home = tmp_path / "rp_home"
+    (home / "characters").mkdir(parents=True, exist_ok=True)
+    (home / "characters" / "jane_doe.json").write_text(
+        json.dumps({
+            "spec": "chara_card_v2",
+            "spec_version": "2.0",
+            "data": {
+                "name": "Jane Doe",
+                "description": (
+                    "Jane is a warm, perceptive coffee-shop regular with long wavy dark brown hair, "
+                    "hazel-green eyes, and a cozy cream cardigan over denim jeans."
+                ),
+                "personality": "Cheerful, witty",
+                "tags": ["female", "young_adult", "hair_long_brown", "cozy_casual"],
+                "extensions": {"sims4_st": {"age": "young_adult", "gender": "female"}},
+            },
+        }),
+        encoding="utf-8",
+    )
+    card = cards.find_character_card("jane_doe", home)
+    full_text = cas_generator._full_card_text(card)
+
+    hair_terms = cas_generator._extract_slot_query_terms(full_text, "hair")
+    assert {"long", "wavy", "dark", "brown"}.issubset(set(hair_terms))
+    assert "green" not in hair_terms
+
+    top_terms = cas_generator._extract_slot_query_terms(full_text, "top")
+    assert "cardigan" in top_terms
+    assert {"cream", "beige", "white"}.intersection(set(top_terms))
+    assert "green" not in top_terms
+
+    cands, allowed = cas_generator._gather_casp_candidates(card)
+    hair_ids = [int(h["id"]) for h in cands["hair"]]
+    assert 50053 not in hair_ids
+    assert 50053 not in allowed
+    assert hair_ids[0] == 17017
+
+    top_ids = [int(h["id"]) for h in cands["top"]]
+    assert top_ids[0] in (49592, 40941)
+    assert top_ids.index(49592) < top_ids.index(49596)
+
+    picked = cas_generator._heuristic_select_look(card, cands)
+    assert picked["cas_parts_by_slot"]["hair"] == 17017
+    assert picked["cas_parts_by_slot"]["top"] in (49592, 40941)
+
+    # HUD report matches rejected warnings by exact (slot, id)
+    report = hud.format_auto_look_report({
+        "picked_details": {
+            "everyday_slots": [
+                {"slot": "hair", "id": 17017, "name": "yfHair_LongWavy_DarkBrown"},
+                {"slot": "shoes", "id": 17422, "name": "yfShoes_AnkleBoots_Brown"},
+            ],
+        },
+        "applied": {
+            "ok": True,
+            "warnings": [
+                "invalid_casp hair: 215869",
+                "invalid_casp lipstick: 421022",
+                "invalid_casp shoes: 17422",
+            ],
+        },
+    })
+    joined = "\n".join(report)
+    assert "hair: yfHair_LongWavy_DarkBrown (17017)" in joined
+    assert "hair: yfHair_LongWavy_DarkBrown (17017)  [rejected in-game]" not in joined
+    assert "shoes: yfShoes_AnkleBoots_Brown (17422)  [rejected in-game]" in joined
+    assert "2 unavailable pack part(s) skipped in other outfit categories." in joined
+
+
+
