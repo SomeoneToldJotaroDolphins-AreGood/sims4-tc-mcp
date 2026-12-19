@@ -207,6 +207,13 @@ _REAL_SOCIAL_BASELINE: list[dict[str, Any]] = [
     {"id": 26163, "kind": "interaction", "name": "mixer_social_ComplimentAppearance_targeted_romance_alwaysOn", "display_name": "Compliment Appearance", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Compliment"], "source": "vanilla:curated"},
     {"id": 26918, "kind": "interaction", "name": "mixer_social_ExpressFondness_targeted_Romance_alwaysOn", "display_name": "Express Fondness", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Affection"], "source": "vanilla:curated"},
     {"id": 97070, "kind": "interaction", "name": "mixer_social_KissCheek_targeted_romance_alwaysOn", "display_name": "Kiss Cheek", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Kiss"], "source": "vanilla:curated"},
+    {"id": 28612, "kind": "interaction", "name": "mixer_social_Kiss_targeted_romance_middleScore", "display_name": "Kiss", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Kiss"], "source": "vanilla:curated"},
+    {"id": 26131, "kind": "interaction", "name": "mixer_social_FirstKiss_targeted_romance_STC", "display_name": "First Kiss", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Kiss"], "source": "vanilla:curated"},
+    {"id": 25865, "kind": "interaction", "name": "mixer_social_PassionateKiss_targeted_romance_emotionSpecific", "display_name": "Passionate Kiss", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Kiss"], "source": "vanilla:curated"},
+    {"id": 25872, "kind": "interaction", "name": "mixer_social_SuaveKiss_targeted_romance_emotionSpecific", "display_name": "Suave Kiss", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Kiss"], "source": "vanilla:curated"},
+    {"id": 98293, "kind": "interaction", "name": "mixer_social_KissHands_targeted_romance_emotionSpecific", "display_name": "Kiss Hands", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Kiss"], "source": "vanilla:curated"},
+    {"id": 26167, "kind": "interaction", "name": "mixer_social_CaressCheek_targeted_romance_highScore", "display_name": "Caress Cheek", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Caress"], "source": "vanilla:curated"},
+    {"id": 26168, "kind": "interaction", "name": "mixer_social_BlowAKiss_targeted_romance_highScore", "display_name": "Blow a Kiss", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Kiss"], "source": "vanilla:curated"},
 ]
 
 _REAL_BUFF_BASELINE: list[dict[str, Any]] = [
@@ -1329,7 +1336,10 @@ class RoleplayHarness:
             questions: dict[str, dict[str, Any]] = {
                 "persona_action": {
                     "type": "choice",
-                    "instructions": f"Pick the physical Sims 4 interaction for {persona.name}, or none.",
+                    "instructions": (
+                        f"Pick the exact physical Sims 4 interaction for {persona.name} matching the requested "
+                        "action (do NOT substitute an unrelated gesture such as Offer Rose for Kiss), or none if no option matches."
+                    ),
                     "criteria": {
                         "none": "No physical action for the player Sim",
                         **inter_options,
@@ -1362,7 +1372,10 @@ class RoleplayHarness:
             if has_partner:
                 questions["character_action"] = {
                     "type": "choice",
-                    "instructions": f"Pick the physical Sims 4 interaction for {card.name}, or none.",
+                    "instructions": (
+                        f"Pick the exact physical Sims 4 interaction for {card.name} matching the requested "
+                        "action (do NOT substitute an unrelated gesture such as Offer Rose for Kiss), or none if no option matches."
+                    ),
                     "criteria": {
                         "none": "No physical action for the character Sim",
                         **inter_options,
@@ -1417,7 +1430,7 @@ class RoleplayHarness:
                             actor_sim_id=p_sim_id,
                             other_sim_id=c_sim_id,
                             scene=scene,
-                            intent=p_cue_intent or player_text,
+                            intent=p_cue_intent or str(p_hit.get("display_name") or p_hit.get("name") or ""),
                         )
                     )
             c_choice = answers.get("character_action").choice if (has_partner and "character_action" in answers) else None
@@ -1429,7 +1442,7 @@ class RoleplayHarness:
                         actor_sim_id=c_sim_id,
                         other_sim_id=p_sim_id,
                         scene=scene,
-                        intent=c_cue_intent or player_text,
+                        intent=c_cue_intent or str(c_hit.get("display_name") or c_hit.get("name") or ""),
                     )
                 )
 
@@ -1596,6 +1609,14 @@ class RoleplayHarness:
             card,
             explicit_target_sim_id=target_sim_id,
         )
+        if scene_sims:
+            lock_ids = [int(p_sim_id)]
+            if int(c_sim_id) != int(p_sim_id):
+                lock_ids.append(int(c_sim_id))
+            try:
+                await self.bridge.call_async("hold_autonomy", {"sim_ids": lock_ids}, timeout=3.0)
+            except Exception:  # noqa: BLE001 - older bridges may not implement hold_autonomy
+                pass
 
         decision = await classify_turn(
             player_text,

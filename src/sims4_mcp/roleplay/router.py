@@ -69,7 +69,9 @@ _MOOD_TRIGGER_RE = re.compile(
     re.IGNORECASE,
 )
 _PLAIN_ACTION_RE = re.compile(
-    r"\b(?:i|let'?s)\s+(hug|kiss|embrace|cuddle|flirt|wave|sit|nap|sleep|drink|eat|slap|dance|hold\s+hands?|high\s*five|comfort|apologize|compliment|tell\s+a\s+joke)\b",
+    r"\b(?:(?:i|let'?s)\s+(?:(?:try|tries|tried|want|wants|lean|leans|go|going|gonna)\s+(?:in\s+)?to\s+|give\s+(?:her|him|them|you)\s+a\s+)?)"
+    r"(hug|kiss|embrace|cuddle|flirt|wave|sit|nap|sleep|drink|eat|slap|dance|hold\s+hands?|high\s*five|comfort|apologize|compliment|tell\s+a\s+joke|caress|offer\s+a?\s*rose)\b"
+    r"|\b(hug|kiss|embrace|cuddle|slap|comfort|caress)\s+(?:her|him|them|you)\b",
     re.IGNORECASE,
 )
 
@@ -86,6 +88,14 @@ def _has_mood_trigger(text: str) -> bool:
     return bool(_MOOD_TRIGGER_RE.search(text))
 
 
+def _extract_plain_action_cues(player_text: str) -> list[ActionCue]:
+    match = _PLAIN_ACTION_RE.search(player_text)
+    if not match:
+        return []
+    span = (match.group(1) or match.group(2) or match.group(0)).strip()
+    return [ActionCue(actor="persona", intent=span, requires_object=_infer_object_hint(span))]
+
+
 def extract_action_cues(player_text: str) -> list[ActionCue]:
     """Parse ``*action cue*`` spans and obvious object hints from player input."""
     cues: list[ActionCue] = []
@@ -98,10 +108,7 @@ def heuristic_classify(player_text: str, scene_context: dict | None = None) -> R
     """Fast local fallback classifier when the router model fails or returns malformed output."""
     cues = extract_action_cues(player_text)
     if not cues:
-        plain_match = _PLAIN_ACTION_RE.search(player_text)
-        if plain_match:
-            span = plain_match.group(0).strip()
-            cues.append(ActionCue(actor="persona", intent=span, requires_object=_infer_object_hint(span)))
+        cues = _extract_plain_action_cues(player_text)
     lower = player_text.lower()
     has_mood = _has_mood_trigger(lower)
 
@@ -259,6 +266,8 @@ async def _classify_with_systemone(
     rec_tier = raw_tier if raw_tier in _VALID_TIERS else "standard"
 
     cues = extract_action_cues(player_text)
+    if not cues:
+        cues = _extract_plain_action_cues(player_text)
     action_ans = answers.get("needs_action")
     action_prob = float(action_ans.noul) if (action_ans and action_ans.noul is not None) else 0.0
     needs_action = (action_prob >= 0.5) or bool(cues)

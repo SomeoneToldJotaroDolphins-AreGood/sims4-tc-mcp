@@ -686,7 +686,7 @@ def test_ts4_api_contracts_mocked(tmp_path, monkeypatch):
     # Check A: AutonomyComponent settings lock & unlock
     lock = exec_mod.SceneAutonomyLock(default_seconds=60)
     assert lock.lock_sim(1001)
-    assert sim_a.autonomy_component.settings.values[0] == AutonomyState.LIMITED_ONLY
+    assert sim_a.autonomy_component.settings.values[0] == AutonomyState.DISABLED
     assert lock.unlock_sim(1001)
     assert sim_a.autonomy_component.settings.values[0] == AutonomyState.FULL
 
@@ -1235,7 +1235,7 @@ def test_autonomy_lock_fills_and_freezes_needs(monkeypatch):
     #    and freezes decay only on visible motives that weren't already frozen.
     lock = SceneAutonomyLock(default_seconds=60, freeze_needs=True, need_fill_interval_s=5.0)
     assert lock.lock_sim(1001)
-    assert sim_a.autonomy_component.settings.values[0] == AutonomyState.LIMITED_ONLY
+    assert sim_a.autonomy_component.settings.values[0] == AutonomyState.DISABLED
     assert tracker_a.best_value_calls == [True]
     assert hunger.value == 100.0
     assert energy.value == 100.0
@@ -1266,8 +1266,8 @@ def test_autonomy_lock_fills_and_freezes_needs(monkeypatch):
     rt = BridgeRuntime(config=BridgeConfig({"scene_lock_seconds": 60, "freeze_needs_while_locked": True}))
     rt.autonomy_lock.lock_sim(1001)
     rt.autonomy_lock.lock_sim(2001)
-    assert sim_a.autonomy_component.settings.values[0] == AutonomyState.LIMITED_ONLY
-    assert sim_b.autonomy_component.settings.values[0] == AutonomyState.LIMITED_ONLY
+    assert sim_a.autonomy_component.settings.values[0] == AutonomyState.DISABLED
+    assert sim_b.autonomy_component.settings.values[0] == AutonomyState.DISABLED
     assert fb_bladder.value == 100.0  # fallback fill path
     assert fb_hidden.value == 12.0
     assert fb_bladder.modifiers == [0]
@@ -1300,7 +1300,7 @@ def test_autonomy_lock_fills_and_freezes_needs(monkeypatch):
     now_holder["t"] = 106.0
     ipc.pump_main_thread()
     assert hunger.value == 100.0
-    assert sim_a.autonomy_component.settings.values[0] == AutonomyState.LIMITED_ONLY
+    assert sim_a.autonomy_component.settings.values[0] == AutonomyState.DISABLED
 
     # After expiry, tick unlocks and restores autonomy + decay even with no incoming RPCs
     now_holder["t"] = 121.0
@@ -1314,7 +1314,7 @@ def test_autonomy_lock_fills_and_freezes_needs(monkeypatch):
     prog_before = hunger.progress_calls
     lock_off = SceneAutonomyLock(default_seconds=60, freeze_needs=False)
     assert lock_off.lock_sim(1001)
-    assert sim_a.autonomy_component.settings.values[0] == AutonomyState.LIMITED_ONLY
+    assert sim_a.autonomy_component.settings.values[0] == AutonomyState.DISABLED
     assert hunger.value == -33.0
     assert hunger.modifiers == []
     assert lock_off.unlock_sim(1001)
@@ -1902,6 +1902,7 @@ def test_capture_apply_reuse_sim_appearance_and_open_cas(monkeypatch):
     cas_res = mut_mod.open_sim_in_cas({"sim_id": 2001, "full_edit": True})
     assert cas_res == {"ok": True, "sim_id": 2001, "full_edit": True}
     assert cheat_calls == [
+        ("testingcheats on", 7),
         ("cas.fulleditmode", 7),
         ("sims.modify_in_cas_with_householdId 2001", 7),
     ]
@@ -2364,6 +2365,398 @@ def test_action_and_mutation_debug_metadata_enrichment(monkeypatch):
     assert mut_res["relationships"]["friendship"] == 8.4
     assert mut_res["relationship_deltas"]["friendship"] == 3.0
     assert mut_res["buff_names_added"] == ["Buff_Happy"]
+
+
+def test_kiss_never_adapts_to_offer_rose_and_prefers_exact_force(monkeypatch):
+    import sys
+    import time
+    import types
+
+    from sims4_mcp.bridge_mod.sims4_st import context as ctx_mod
+    from sims4_mcp.bridge_mod.sims4_st import executor as exec_mod
+
+    exec_mod._SOCIAL_INDEX_CACHE.update({"mgr_id": None, "size": -1, "items": []})
+
+    aff_chat = type("sim_Chat", (), {"guid64": 13998, "is_super": True, "cheat": False, "debug": False})
+    aff_kiss = type(
+        "mixer_social_Kiss_targeted_romance_middleScore",
+        (),
+        {"guid64": 28612, "is_super": False, "cheat": False, "debug": False},
+    )
+    aff_kiss_cheek = type(
+        "mixer_social_KissCheek_targeted_romance_alwaysOn",
+        (),
+        {"guid64": 97070, "is_super": False, "cheat": False, "debug": False},
+    )
+    aff_offer_rose = type(
+        "mixer_social_OfferRose_targeted_romance_emotionSpeficic",
+        (),
+        {"guid64": 25864, "is_super": False, "cheat": False, "debug": False},
+    )
+    aff_flirt = type(
+        "mixer_social_Flirt_targeted_romance_alwaysOn",
+        (),
+        {"guid64": 26162, "is_super": False, "cheat": False, "debug": False},
+    )
+    aff_jealousy = type(
+        "reaction_Jealousy_Kiss_LovedOne",
+        (),
+        {"guid64": 125245, "is_super": True, "cheat": False, "debug": False},
+    )
+    aff_wedding_auto = type(
+        "Wedding_BrideGroom_Kiss_Auto",
+        (),
+        {"guid64": 14565, "is_super": False, "cheat": False, "debug": False},
+    )
+
+    class FakeHostSI:
+        def __init__(self, target):
+            self.affordance = aff_chat
+            self.target = target
+            self.target_sim = target
+            self.social_group = {target}
+            self.is_running = True
+
+    class FakeSim:
+        def __init__(self, sim_id):
+            self.sim_id = sim_id
+            self.is_sim = True
+            self.running_sis = []
+            self.pushed_supers = []
+
+        def get_all_running_and_queued_interactions(self):
+            return list(self.running_sis)
+
+        def push_super_affordance(self, aff, target, _ctx):
+            self.pushed_supers.append((aff, target))
+            si = FakeHostSI(target)
+            self.running_sis.append(si)
+            return types.SimpleNamespace(success=True, interaction=si)
+
+    class FakeRelTracker:
+        def __init__(self):
+            self.bits = set()
+
+        def has_bit(self, tid, bit):
+            return (tid, bit) in self.bits
+
+        def add_relationship_bit(self, tid, bit):
+            self.bits.add((tid, bit))
+
+    class FakeSimInfo:
+        def __init__(self, sim_id, sim_obj):
+            self.sim_id = sim_id
+            self.age = types.SimpleNamespace(name="YOUNGADULT")
+            self._sim_obj = sim_obj
+            self.relationship_tracker = FakeRelTracker()
+
+        def get_sim_instance(self):
+            return self._sim_obj
+
+    sim_a = FakeSim(1001)
+    sim_b = FakeSim(2001)
+    sim_a.running_sis.append(FakeHostSI(sim_b))
+    info_a = FakeSimInfo(1001, sim_a)
+    info_b = FakeSimInfo(2001, sim_b)
+
+    aop_log = []
+
+    class FakeAOP:
+        def __init__(self, affordance, target, sa, si=None):
+            self.affordance = affordance
+            self.target = target
+            self.sa = sa
+            self.si = si
+
+        def test_and_execute(self, _ctx):
+            aop_log.append(("test", self.affordance.guid64))
+            # Romance gate rejects Kiss (28612) while OfferRose (25864) would pass if tried
+            if self.affordance.guid64 == 28612:
+                return False
+            return True
+
+        def execute(self, _ctx):
+            aop_log.append(("force", self.affordance.guid64))
+            return True
+
+    class FakeMgr:
+        def __init__(self, mapping):
+            self.types = dict(mapping)
+
+        def get(self, k):
+            return self.types.get(k)
+
+    sim_mgr = FakeMgr({1001: info_a, 2001: info_b})
+    inter_mgr = FakeMgr({
+        13998: aff_chat,
+        28612: aff_kiss,
+        97070: aff_kiss_cheek,
+        25864: aff_offer_rose,
+        26162: aff_flirt,
+        125245: aff_jealousy,
+        14565: aff_wedding_auto,
+    })
+    bit_mgr = FakeMgr({ctx_mod.BIT_HAS_MET: object()})
+
+    services_mod = types.ModuleType("services")
+    services_mod.sim_info_manager = lambda: sim_mgr
+    services_mod.get_instance_manager = lambda t: inter_mgr if t == 1 else bit_mgr
+
+    mods = {
+        "services": services_mod,
+        "sims4": types.ModuleType("sims4"),
+        "sims4.resources": types.SimpleNamespace(Types=types.SimpleNamespace(INTERACTION=1, RELATIONSHIP_BIT=2)),
+        "interactions": types.ModuleType("interactions"),
+        "interactions.aop": types.SimpleNamespace(AffordanceObjectPair=FakeAOP),
+        "interactions.context": types.SimpleNamespace(
+            InteractionContext=type(
+                "IC",
+                (),
+                {
+                    "SOURCE_SCRIPT": 4,
+                    "SOURCE_SCRIPT_WITH_USER_INTENT": 10,
+                    "__init__": lambda self, s, src, pri, insert_strategy=None: setattr(self, "source", src),
+                },
+            ),
+            QueueInsertStrategy=types.SimpleNamespace(NEXT=1, FIRST=2, LAST=0),
+        ),
+        "interactions.priority": types.SimpleNamespace(Priority=types.SimpleNamespace(Low=1, High=2, Critical=3)),
+    }
+    for k, v in mods.items():
+        monkeypatch.setitem(sys.modules, k, v)
+
+    # 1. Strict stem matching never returns OfferRose, Flirt, Jealousy, or Wedding Auto for "I try to kiss her"
+    matches = exec_mod._find_live_social_affordances(
+        sim_a,
+        sim_b,
+        requested_affordance=aff_kiss_cheek,
+        intent="I try to kiss her",
+        sim_info=info_a,
+        inter_mgr=inter_mgr,
+    )
+    match_ids = [m.guid64 for m in matches]
+    assert match_ids == [28612]
+    assert 25864 not in match_ids
+    assert 26162 not in match_ids
+    assert 125245 not in match_ids
+    assert 14565 not in match_ids
+
+    # 2. execute_sim_actions force-executes Kiss (28612) instead of swapping to OfferRose (25864)
+    res = exec_mod.execute_sim_actions([
+        {"sim_id": 1001, "affordance_id": 28612, "target_sim_id": 2001, "intent": "kiss"},
+    ])
+    item = res["results"][0]
+    assert item["status"] == "mixer_forced"
+    assert item["affordance_id"] == 28612
+    assert item.get("adapted", False) is False
+    assert aop_log == [("test", 28612), ("test", 28612), ("force", 28612)]
+
+    # 3. PendingMixerQueue.tick() also force-executes primary Kiss (28612) before trying any fallback
+    aop_log.clear()
+    pq = exec_mod.PendingMixerQueue(poll_interval_s=0.1)
+    pq.enqueue(1001, 2001, 28612, intent="kiss", fallback_ids=[25864])
+    assert pq.tick(now=time.monotonic() + 0.5) == 1
+    assert aop_log == [("test", 28612), ("test", 28612), ("force", 28612)]
+
+
+def test_complete_autonomy_suppression_hooks_and_sweeps(monkeypatch):
+    import enum
+    import sys
+    import types
+
+    from sims4_mcp.bridge_mod.sims4_st import executor as exec_mod
+    from sims4_mcp.bridge_mod.sims4_st.config import BridgeConfig
+    from sims4_mcp.bridge_mod.sims4_st.runtime import BridgeRuntime
+
+    class AutonomyState(enum.IntEnum):
+        DISABLED = 0
+        LIMITED_ONLY = 1
+        FULL = 3
+
+    class InteractionSource(enum.IntEnum):
+        PIE_MENU = 1
+        AUTONOMY = 2
+        SCRIPT_WITH_USER_INTENT = 10
+
+    class FinishingType(enum.IntEnum):
+        USER_CANCEL = 3
+        SITUATIONS = 17
+
+    class TestResult:
+        def __init__(self, result, reason=None):
+            self.result = result
+            self.reason = reason
+
+        def __bool__(self):
+            return bool(self.result)
+
+    class EnqueueResult:
+        NONE = "NONE"
+
+    class PushInteractionResult:
+        PUSHED = 0
+        NO_RESULT = 2
+
+    class FakeAutonomySettings:
+        def __init__(self):
+            self.values = {0: AutonomyState.FULL}
+
+        def get_setting(self, _cls, group):
+            return self.values[group]
+
+        def set_setting(self, val, group):
+            self.values[group] = val
+
+    class AutonomyComponent:
+        def __init__(self, owner):
+            self.owner = owner
+            self.settings = FakeAutonomySettings()
+            self.calls = []
+
+        def get_autonomy_settings(self):
+            return self.settings
+
+        def get_autonomy_settings_group(self):
+            return 0
+
+        def cancel_actively_running_full_autonomy_request(self, long_delay=False):
+            self.calls.append(("cancel_full", long_delay))
+
+        def _destroy_full_autonomy_alarm(self):
+            self.calls.append(("destroy_full_alarm",))
+
+        def _destroy_get_comfortable_alarm(self):
+            self.calls.append(("destroy_comfort_alarm",))
+
+        def start_autonomy_alarm(self):
+            self.calls.append(("start_alarm",))
+
+        def _test_full_autonomy(self):
+            return TestResult(True, "allowed")
+
+        def run_subaction_autonomy(self):
+            return "RAN_SUBACTION"
+
+        def push_get_comfortable_interaction(self):
+            return "PUSHED_COMFORT"
+
+        def _push_interaction(self, _sel):
+            return PushInteractionResult.PUSHED
+
+        def queue_autonomy_request(self, _req):
+            return "QUEUED"
+
+    class FakeSI:
+        def __init__(self, name, source, is_carry=False):
+            self.affordance = type(name, (), {})
+            self.context = types.SimpleNamespace(source=source)
+            self.is_carry_interaction = is_carry
+            self.cancelled = []
+
+        def cancel(self, finishing_type, cancel_reason_msg=""):
+            self.cancelled.append((finishing_type, cancel_reason_msg))
+
+    class FakeSim:
+        def __init__(self, sim_id):
+            self.sim_id = sim_id
+            self.autonomy_component = AutonomyComponent(self)
+            self.interactions = []
+
+        def get_all_running_and_queued_interactions(self):
+            return list(self.interactions)
+
+    class FakeSimInfo:
+        def __init__(self, sim_id, sim_obj):
+            self.sim_id = sim_id
+            self._sim_obj = sim_obj
+
+        def get_sim_instance(self):
+            return self._sim_obj
+
+    sim_locked = FakeSim(1001)
+    sim_partner = FakeSim(2001)
+    sim_other = FakeSim(3001)
+
+    si_auto = FakeSI("fridge_GrabSnack", InteractionSource.AUTONOMY)
+    si_stand = FakeSI("sim_Stand", InteractionSource.AUTONOMY)
+    si_pie = FakeSI("mixer_social_Kiss", InteractionSource.PIE_MENU)
+    si_script = FakeSI("sim_Chat", InteractionSource.SCRIPT_WITH_USER_INTENT)
+    sim_locked.interactions.extend([si_auto, si_stand, si_pie, si_script])
+
+    sim_map = {
+        1001: FakeSimInfo(1001, sim_locked),
+        2001: FakeSimInfo(2001, sim_partner),
+        3001: FakeSimInfo(3001, sim_other),
+    }
+    services_mod = types.ModuleType("services")
+    services_mod.sim_info_manager = lambda: types.SimpleNamespace(get=lambda sid: sim_map.get(sid))
+
+    autonomy_comp_mod = types.SimpleNamespace(
+        AutonomyComponent=AutonomyComponent,
+        PushInteractionResult=PushInteractionResult,
+    )
+    mods = {
+        "services": services_mod,
+        "autonomy": types.ModuleType("autonomy"),
+        "autonomy.settings": types.SimpleNamespace(AutonomyState=AutonomyState),
+        "autonomy.autonomy_component": autonomy_comp_mod,
+        "event_testing": types.ModuleType("event_testing"),
+        "event_testing.results": types.SimpleNamespace(TestResult=TestResult, EnqueueResult=EnqueueResult),
+        "interactions": types.ModuleType("interactions"),
+        "interactions.context": types.SimpleNamespace(InteractionSource=InteractionSource),
+        "interactions.interaction_finisher": types.SimpleNamespace(FinishingType=FinishingType),
+    }
+    for k, v in mods.items():
+        monkeypatch.setitem(sys.modules, k, v)
+
+    exec_mod._ACTIVE_AUTONOMY_LOCKS.clear()
+    try:
+        rt = BridgeRuntime(config=BridgeConfig({"scene_lock_seconds": 600, "freeze_needs_while_locked": False}))
+        held = rt.handle_rpc("hold_autonomy", {"sim_ids": [1001, 2001]})
+        assert held == {"held": [1001, 2001]}
+
+        # 1. DISABLED set, alarms cancelled, autonomous interaction cancelled while stand/pie/script kept
+        assert sim_locked.autonomy_component.settings.values[0] == AutonomyState.DISABLED
+        assert sim_partner.autonomy_component.settings.values[0] == AutonomyState.DISABLED
+        assert sim_other.autonomy_component.settings.values[0] == AutonomyState.FULL
+        assert ("cancel_full", True) in sim_locked.autonomy_component.calls
+        assert ("destroy_full_alarm",) in sim_locked.autonomy_component.calls
+        assert ("destroy_comfort_alarm",) in sim_locked.autonomy_component.calls
+        assert si_auto.cancelled == [(FinishingType.USER_CANCEL, "Sims4ST autonomy locked")]
+        assert si_stand.cancelled == []
+        assert si_pie.cancelled == []
+        assert si_script.cancelled == []
+
+        # 2. Guarded AutonomyComponent methods blocked for locked Sim, untouched for unlocked Sim
+        assert bool(sim_locked.autonomy_component._test_full_autonomy()) is False
+        assert sim_locked.autonomy_component.run_subaction_autonomy() == EnqueueResult.NONE
+        assert sim_locked.autonomy_component.push_get_comfortable_interaction() is None
+        assert sim_locked.autonomy_component._push_interaction(object()) == PushInteractionResult.NO_RESULT
+        assert sim_locked.autonomy_component.queue_autonomy_request(object()) is None
+
+        assert bool(sim_other.autonomy_component._test_full_autonomy()) is True
+        assert sim_other.autonomy_component.run_subaction_autonomy() == "RAN_SUBACTION"
+        assert sim_other.autonomy_component.push_get_comfortable_interaction() == "PUSHED_COMFORT"
+        assert sim_other.autonomy_component._push_interaction(object()) == PushInteractionResult.PUSHED
+        assert sim_other.autonomy_component.queue_autonomy_request(object()) == "QUEUED"
+
+        # 3. tick() sweeps newly queued autonomous interactions
+        late_auto = FakeSI("tv_Watch", InteractionSource.AUTONOMY)
+        sim_locked.interactions.append(late_auto)
+        now_val = rt.autonomy_lock._last_autonomy_sweep_ts + 2.0
+        rt.autonomy_lock.tick(now=now_val)
+        assert late_auto.cancelled == [(FinishingType.USER_CANCEL, "Sims4ST autonomy locked")]
+
+        # 4. unlock restores state, restarts alarm, and unblocks methods
+        assert rt.autonomy_lock.unlock_sim(1001) is True
+        assert sim_locked.autonomy_component.settings.values[0] == AutonomyState.FULL
+        assert ("start_alarm",) in sim_locked.autonomy_component.calls
+        assert bool(sim_locked.autonomy_component._test_full_autonomy()) is True
+        assert sim_locked.autonomy_component.run_subaction_autonomy() == "RAN_SUBACTION"
+        rt.autonomy_lock.unlock_all()
+    finally:
+        exec_mod._ACTIVE_AUTONOMY_LOCKS.clear()
+        exec_mod._uninstall_autonomy_component_hooks(AutonomyComponent)
 
 
 

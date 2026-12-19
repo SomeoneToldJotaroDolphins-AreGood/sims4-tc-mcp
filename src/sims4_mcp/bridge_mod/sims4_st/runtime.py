@@ -136,6 +136,10 @@ class BridgeRuntime(object):
         params = params if isinstance(params, dict) else {}
 
         if method == "get_scene_context":
+            if params.get("hold_autonomy"):
+                for cid in (params.get("actor_sim_id"), params.get("target_sim_id")):
+                    if cid:
+                        self.autonomy_lock.lock_sim(int(cid))
             return get_scene_context(
                 params,
                 adapters=self.adapters,
@@ -153,6 +157,24 @@ class BridgeRuntime(object):
 
         if method == "mutate_game_state":
             return mutate_game_state(params, autonomy_lock=self.autonomy_lock)
+
+        if method == "hold_autonomy":
+            held = []
+            seen_ids = set()
+            raw_ids = list(params.get("sim_ids") or ())
+            if params.get("sim_id") is not None:
+                raw_ids.append(params.get("sim_id"))
+            dur = params.get("seconds")
+            for raw_id in raw_ids:
+                if not raw_id:
+                    continue
+                sid = int(raw_id)
+                if sid in seen_ids:
+                    continue
+                seen_ids.add(sid)
+                self.autonomy_lock.lock_sim(sid, seconds=dur)
+                held.append(sid)
+            return {"held": held}
 
         if method == "release_autonomy":
             self.autonomy_lock.unlock_all()

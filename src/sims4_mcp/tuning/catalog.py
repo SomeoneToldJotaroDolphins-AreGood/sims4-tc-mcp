@@ -587,6 +587,9 @@ _QUERY_STOP_WORDS = frozenset({
     "i", "me", "my", "myself", "you", "your", "the", "a", "an", "at", "on",
     "in", "into", "onto", "to", "of", "for", "with", "by", "from", "up", "down",
     "over", "her", "his", "their", "our", "and", "then", "just",
+    "try", "tries", "tried", "trying", "want", "wants", "wanted",
+    "lean", "leans", "leaning", "going", "gonna", "give", "gives",
+    "maybe", "really", "softly", "gently", "slowly",
 })
 
 
@@ -791,6 +794,22 @@ _NON_PLAYABLE_INTERACTION_TOKENS = (
     "harvest_unit",
     "askmovein",
     "invite_to_household",
+    "reaction_",
+    "crib_",
+    "bassinet_",
+    "highchair_",
+    "changingtable_",
+    "paireddancing",
+    "sitintimate",
+    "sittogether",
+    "immediate_",
+    "vampire_",
+    "werewolf_",
+    "spellcaster_",
+    "mermaid_",
+    "alien_",
+    "servo_",
+    "grim_",
 )
 _YOUNG_AGE_RE = re.compile(r"(^|_)(infant|toddler|child|childonly|ct|teen)($|_)")
 _YOUNG_AGE_TOKENS = frozenset({"infant", "toddler", "child", "childonly", "ct", "teen"})
@@ -819,6 +838,8 @@ def is_playable_interaction_hit(hit: dict, *, actor_age: str = "YOUNGADULT", que
     for tok in _NON_PLAYABLE_INTERACTION_TOKENS:
         if tok in lname and tok.strip("_") not in qlow:
             return False
+    if (lname.endswith("_auto") or "_auto_" in lname) and "auto" not in qlow:
+        return False
     age_up = (actor_age or "YOUNGADULT").upper()
     if age_up in ("YOUNGADULT", "ADULT", "ELDER"):
         m = _YOUNG_AGE_RE.search(lname)

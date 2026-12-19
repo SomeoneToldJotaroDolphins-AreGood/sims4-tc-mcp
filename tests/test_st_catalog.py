@@ -95,7 +95,7 @@ def test_catalog_ingestion_and_search(tmp_path):
             "instance": 0x80000000000000BB,
             "name": "yfHair_AuburnWaves",
             "body_type": 2,
-            "age_gender": 0x2088,
+            "age_gender": 0x2078,
             "part_flags": 0x04,
             "tags": [[65, 3]],
             "tag_labels": ["hair", "auburn", "wavy"],
@@ -216,3 +216,24 @@ def test_catalog_fts_uses_primary_key_index_and_multiword_or(tmp_path, monkeypat
     hits = catalog.search_catalog("smile chat hug flirt wave nod sit drink", kind="interaction", limit=10)
     assert hits["count"] >= 5
     assert catalog.catalog_status()["indexed"] is True
+
+
+def test_is_playable_interaction_hit_filters_context_locked_kisses():
+    assert "try" in catalog._QUERY_STOP_WORDS
+    blocked = [
+        {"name": "reaction_Jealousy_Kiss_LovedOne", "class": "SuperInteraction"},
+        {"name": "crib_Socials_KissGoodnight", "class": "SuperInteraction"},
+        {"name": "Wedding_BrideGroom_Kiss_Auto", "class": "SocialMixerInteraction"},
+        {"name": "mixer_social_SitIntimate_Kiss_targeted_looping", "class": "SocialMixerInteraction"},
+        {"name": "socialMixerInteraction_PairedDancing_UserDirected_Kiss", "class": "SocialMixerInteraction"},
+    ]
+    for hit in blocked:
+        assert catalog.is_playable_interaction_hit(hit, query_text="I try to kiss her") is False
+
+    allowed = [
+        {"name": "mixer_social_Kiss_targeted_romance_middleScore", "class": "SocialMixerInteraction"},
+        {"name": "mixer_social_KissCheek_targeted_romance_alwaysOn", "class": "SocialMixerInteraction"},
+        {"name": "mixer_social_PassionateKiss_targeted_romance_emotionSpecific", "class": "SocialMixerInteraction"},
+    ]
+    for hit in allowed:
+        assert catalog.is_playable_interaction_hit(hit, query_text="I try to kiss her") is True

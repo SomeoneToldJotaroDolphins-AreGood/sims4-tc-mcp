@@ -316,6 +316,24 @@ class MockWorldState:
             self.errors.append(str(params.get("error") or ""))
             return {"shown": True}
 
+        if method == "hold_autonomy":
+            held = []
+            seen_ids = set()
+            raw_ids = list(params.get("sim_ids") or ())
+            if params.get("sim_id") is not None:
+                raw_ids.append(params.get("sim_id"))
+            for raw_id in raw_ids:
+                if not raw_id:
+                    continue
+                sid = int(raw_id)
+                if sid not in seen_ids:
+                    seen_ids.add(sid)
+                    held.append(sid)
+            return {"held": held}
+
+        if method == "release_autonomy":
+            return {"released": True}
+
         if method == "assets_list":
             return {"received": True, **params}
 

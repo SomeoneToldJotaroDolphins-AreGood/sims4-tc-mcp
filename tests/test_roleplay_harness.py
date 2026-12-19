@@ -1255,4 +1255,50 @@ def test_classify_turn_action_status_and_trace_enrichment(tmp_path):
     asyncio.run(_run())
 
 
+def test_process_turn_holds_autonomy_even_on_casual_banter(tmp_path):
+    home = init_workspace(tmp_path / "st_hold_autonomy")
+    cfg = load_config(home)
+    cfg.active_profile = "dry_run"
+
+    calls = []
+
+    class _TrackingBridge:
+        async def call_async(self, method, params=None, timeout=15.0):
+            calls.append((method, params or {}))
+            if method == "get_scene_context":
+                return {
+                    "ok": True,
+                    "lot": {"name": "Park"},
+                    "sims": [
+                        {"sim_id": 1001, "name": "Alex Player", "mood": "Fine", "instanced": True},
+                        {"sim_id": 2001, "name": "Jane Doe", "mood": "Fine", "instanced": True},
+                    ],
+                    "nearby_objects": [],
+                    "adapters": [],
+                }
+            if method == "hold_autonomy":
+                return {"held": list((params or {}).get("sim_ids") or [])}
+            return {"ok": True}
+
+    from sims4_mcp.roleplay.llm_client import LLMResponse
+
+    class _NoToolLLM:
+        async def chat(self, provider, tier, messages, tools=None, response_format=None):
+            return LLMResponse(content="It really is lovely out.", model=tier.model, provider=tier.provider)
+
+    harness = RoleplayHarness(cfg, _TrackingBridge(), home=home, llm=_NoToolLLM())
+    res = asyncio.run(
+        harness.process_turn(
+            "Nice weather today, isn't it?",
+            actor_sim_id=1001,
+            target_sim_id=2001,
+            suppress_game_reply=True,
+        )
+    )
+    assert res.router_decision.interaction_type == "casual_banter"
+    assert calls[0][0] == "get_scene_context"
+    assert calls[1] == ("hold_autonomy", {"sim_ids": [1001, 2001]})
+    assert not any(m == "execute_sim_actions" for m, _p in calls)
+
+
 

@@ -396,3 +396,36 @@ def test_jev_dispatches_mood_for_both_persona_and_character(tmp_path, monkeypatc
     asyncio.run(harness.process_turn("*smiles playfully* Kiss me?", suppress_game_reply=True))
     assert world.sims[1001].mood == "Flirty"
     assert world.sims[2001].mood == "Flirty"
+
+
+def test_jev_router_extracts_plain_text_kiss_cue():
+    from sims4_mcp.roleplay.config import ProviderConfig, TierModelConfig
+    from sims4_mcp.roleplay.router import _classify_with_systemone
+    from sims4_mcp.roleplay.systemone import SystemOneAnswer, SystemOneResponse
+
+    class _FakeSysOne:
+        async def decide(self, *, provider, tier, state, questions):
+            return SystemOneResponse(
+                model="typesafe/jev-latest",
+                provider="nanogpt_decisions",
+                answers={
+                    "interaction_type": SystemOneAnswer(type="choice", choice="physical_scene"),
+                    "recommended_tier": SystemOneAnswer(type="choice", choice="standard"),
+                    "needs_action": SystemOneAnswer(type="noul", noul=0.4),
+                    "needs_state_mutation": SystemOneAnswer(type="noul", noul=0.7),
+                    "emotional_intensity": SystemOneAnswer(type="score", score=2.2),
+                },
+            )
+
+    decision = asyncio.run(
+        _classify_with_systemone(
+            "I try to kiss her softly",
+            {"lot": {"name": "Park"}, "sims": [], "nearby_objects": [], "adapters": []},
+            ProviderConfig(base_url="https://nano-gpt.com/api/v1", protocol="decisions"),
+            TierModelConfig(provider="nanogpt_decisions", model="typesafe/jev-latest"),
+            _FakeSysOne(),  # type: ignore[arg-type]
+        )
+    )
+    assert decision.needs_action is True
+    assert len(decision.action_cues) == 1
+    assert decision.action_cues[0].intent.lower() == "kiss"

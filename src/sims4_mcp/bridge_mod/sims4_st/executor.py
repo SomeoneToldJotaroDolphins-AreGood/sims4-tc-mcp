@@ -4,6 +4,7 @@
 import math
 import re
 import time
+import weakref
 
 from .context import BIT_HAS_MET, _object_name, _resolve_tag_name, _safe_name, _sample_object_affordances
 
@@ -46,36 +47,59 @@ _OBJECT_SYNONYMS = {
     "water": ("water", "sink", "glass", "waterglass"),
     "tea": ("tea", "teamaker", "kettle"),
 }
+_SOCIAL_STRUCTURAL_TOKENS = frozenset((
+    "mixer", "social", "socials", "socialmixer", "socialmixerinteraction",
+    "targeted", "group", "romance", "romantic", "friendly", "funny",
+    "mischief", "mean", "always", "on", "alwayson", "emotion", "specific",
+    "emotionspecific", "emotionspeficic", "middle", "middlescore", "high",
+    "highscore", "low", "lowscore", "score", "stc", "nomoodtest", "no",
+    "mood", "test", "looping", "si", "touching", "user", "directed",
+    "userdirected", "sim", "interaction", "super", "auto", "autonomous",
+    "target", "actor", "basic", "success", "fail", "failure", "succeed",
+    "greeting", "greetings", "paired", "sitintimate", "sittogether",
+    "ct", "yae", "ctyae", "child", "teen", "toddler", "adult", "elder",
+    "infant", "single", "only", "notvisible", "seating",
+    "try", "tries", "tried", "trying", "want", "wants", "wanted",
+    "lean", "leans", "leaned", "leaning", "go", "goes", "going",
+    "give", "gives", "giving", "make", "makes", "making",
+    "get", "gets", "getting", "let", "lets",
+    "softly", "gently", "warmly", "sweetly", "slowly", "quickly",
+    "passionately", "playfully", "quietly", "closer", "close",
+))
 _SOCIAL_INTENT_SYNONYMS = {
-    "hug": ("hug", "embrace", "cuddle", "warmhug"),
-    "embrace": ("hug", "embrace", "cuddle", "warmhug"),
+    "hug": ("hug", "embrace", "warmhug", "cuddle"),
+    "embrace": ("embrace", "hug", "warmhug", "cuddle"),
     "cuddle": ("cuddle", "hug", "embrace"),
-    "kiss": ("kiss", "kisscheek", "kissneck", "kisslips", "smooch", "makeout"),
-    "smooch": ("kiss", "kisscheek", "smooch"),
-    "flirt": ("flirt", "pickupline", "romance", "seduc", "bold", "sweet"),
-    "wink": ("flirt", "wink", "pickupline"),
-    "seduc": ("seduc", "flirt", "romance", "passionate"),
+    "kiss": ("kiss", "kisscheek", "kissneck", "kisslips", "firstkiss", "passionatekiss", "suavekiss", "makeout", "smooch"),
+    "smooch": ("kiss", "kisscheek", "smooch", "makeout"),
+    "makeout": ("makeout", "kiss", "passionatekiss"),
+    "flirt": ("flirt", "pickupline", "fondness", "seduc", "complimentappearance"),
+    "wink": ("wink", "flirt", "pickupline"),
+    "seduc": ("seduc", "flirt", "pickupline"),
     "compliment": ("compliment", "flatter", "admiration", "complimentappearance"),
     "flatter": ("flatter", "compliment", "admiration"),
-    "joke": ("joke", "telljoke", "funny"),
-    "laugh": ("laugh", "joke", "funny"),
+    "joke": ("joke", "telljoke"),
+    "laugh": ("laugh", "joke", "telljoke"),
     "wave": ("wave", "greet", "hello"),
     "greet": ("greet", "wave", "hello"),
     "comfort": ("comfort", "brightenday", "cheer", "console", "hug"),
     "cheer": ("cheer", "brightenday", "comfort"),
     "console": ("console", "comfort", "brightenday", "hug"),
-    "hold": ("hold", "holdhand", "holdhands", "embrace"),
-    "hand": ("holdhand", "holdhands", "hand"),
-    "highfive": ("highfive", "friendly"),
+    "hold": ("holdhand", "holdhands", "embrace"),
+    "hand": ("holdhand", "holdhands"),
+    "highfive": ("highfive",),
     "apologize": ("apologize", "sorry"),
     "sorry": ("apologize", "sorry"),
-    "argue": ("argue", "yell", "fight", "mean"),
-    "yell": ("yell", "argue", "shout", "mean"),
-    "insult": ("insult", "mean", "mock"),
-    "slap": ("slap", "fight", "mean"),
+    "argue": ("argue", "yell", "fight", "shout"),
+    "yell": ("yell", "argue", "shout"),
+    "insult": ("insult", "mock", "taunt"),
+    "slap": ("slap", "fight"),
     "dance": ("dance", "slowdance"),
-    "whisper": ("whisper", "flirt", "secret", "sweet"),
-    "tease": ("tease", "flirt", "playful", "joke"),
+    "whisper": ("whisper", "secret"),
+    "tease": ("tease", "flirt", "joke"),
+    "caress": ("caress", "caresscheek", "stroke"),
+    "rose": ("offerrose", "rose", "flower"),
+    "flower": ("offerrose", "rose", "flower"),
 }
 _BAD_SOCIAL_TOKENS = (
     "toddler", "infant", "child", "childonly", "pet", "dog", "cat", "horse",
@@ -85,6 +109,8 @@ _BAD_SOCIAL_TOKENS = (
     "saygoodbye", "npc_", "tutorial", "ftue", "askmovein", "invite_to_household",
     "burglar", "interrogation", "hospital", "liveevents",
     "clubinteractiongroup", "situationgoal",
+    "reaction_", "crib_", "bassinet_", "highchair_", "changingtable_",
+    "jealousy", "immediate_",
 )
 _SOCIAL_INDEX_CACHE = {"mgr_id": None, "size": -1, "items": []}
 _CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
@@ -395,16 +421,230 @@ def _release_visit_situation(situation_id):
         pass
 
 
-class SceneAutonomyLock(object):
-    """Holds ONLY participating roleplay Sims in LIMITED_ONLY autonomy temporarily."""
+_ACTIVE_AUTONOMY_LOCKS = weakref.WeakSet()
+_ORIG_AUTONOMY_METHODS = {}  # (cls, method_name) -> original callable
 
-    def __init__(self, default_seconds=90, freeze_needs=True, need_fill_interval_s=5.0):
+
+def _is_sim_autonomy_locked(sim_id):
+    if not sim_id:
+        return False
+    sid = int(sim_id)
+    now_ts = time.monotonic()
+    for lock in list(_ACTIVE_AUTONOMY_LOCKS):
+        entry = lock._locks.get(sid)
+        if entry is not None and now_ts < entry[0]:
+            return True
+    return False
+
+
+def _is_component_owner_locked(comp):
+    owner = getattr(comp, "owner", None)
+    if owner is None:
+        return False
+    sid = int(getattr(owner, "sim_id", 0) or 0)
+    return sid != 0 and _is_sim_autonomy_locked(sid)
+
+
+def _install_autonomy_component_hooks():
+    """Guard AutonomyComponent methods for locked Sims only (idempotent per class)."""
+    try:
+        from autonomy.autonomy_component import AutonomyComponent
+    except Exception:
+        return False
+    if getattr(AutonomyComponent, "_sims4_st_patched", False):
+        return True
+
+    def _wrap_test_full_autonomy(orig):
+        def _guarded(self, *args, **kwargs):
+            if _is_component_owner_locked(self):
+                try:
+                    from event_testing.results import TestResult
+                    return TestResult(False, "Sims4ST autonomy locked")
+                except Exception:
+                    return False
+            return orig(self, *args, **kwargs)
+        return _guarded
+
+    def _wrap_run_subaction_autonomy(orig):
+        def _guarded(self, *args, **kwargs):
+            if _is_component_owner_locked(self):
+                try:
+                    from event_testing.results import EnqueueResult
+                    return EnqueueResult.NONE
+                except Exception:
+                    return None
+            return orig(self, *args, **kwargs)
+        return _guarded
+
+    def _wrap_return_none(orig):
+        def _guarded(self, *args, **kwargs):
+            if _is_component_owner_locked(self):
+                return None
+            return orig(self, *args, **kwargs)
+        return _guarded
+
+    def _wrap_push_interaction(orig):
+        def _guarded(self, *args, **kwargs):
+            if _is_component_owner_locked(self):
+                try:
+                    from autonomy.autonomy_component import PushInteractionResult
+                    return PushInteractionResult.NO_RESULT
+                except Exception:
+                    return 2
+            return orig(self, *args, **kwargs)
+        return _guarded
+
+    wrappers = (
+        ("_test_full_autonomy", _wrap_test_full_autonomy),
+        ("run_subaction_autonomy", _wrap_run_subaction_autonomy),
+        ("push_get_comfortable_interaction", _wrap_return_none),
+        ("_push_interaction", _wrap_push_interaction),
+        ("queue_autonomy_request", _wrap_return_none),
+    )
+    for mname, factory in wrappers:
+        orig = getattr(AutonomyComponent, mname, None)
+        if orig is None:
+            continue
+        _ORIG_AUTONOMY_METHODS[(AutonomyComponent, mname)] = orig
+        setattr(AutonomyComponent, mname, factory(orig))
+
+    AutonomyComponent._sims4_st_patched = True
+    return True
+
+
+def _uninstall_autonomy_component_hooks(target_cls=None):
+    for key in list(_ORIG_AUTONOMY_METHODS.keys()):
+        cls, mname = key
+        if target_cls is not None and cls is not target_cls:
+            continue
+        orig = _ORIG_AUTONOMY_METHODS.pop(key)
+        try:
+            setattr(cls, mname, orig)
+        except Exception:
+            pass
+        try:
+            cls._sims4_st_patched = False
+        except Exception:
+            pass
+
+
+def _is_autonomous_interaction(si):
+    if si is None:
+        return False
+    autonomy_sources = set()
+    try:
+        from interactions.context import InteractionSource
+        src_val = getattr(InteractionSource, "AUTONOMY", None)
+        if src_val is not None:
+            autonomy_sources.add(src_val)
+    except Exception:
+        pass
+    try:
+        from interactions.context import InteractionContext
+        src_val = getattr(InteractionContext, "SOURCE_AUTONOMY", None)
+        if src_val is not None:
+            autonomy_sources.add(src_val)
+    except Exception:
+        pass
+    if not autonomy_sources:
+        return False
+
+    ctx = getattr(si, "context", None)
+    if ctx is None:
+        return False
+    if getattr(ctx, "source", None) not in autonomy_sources:
+        return False
+
+    # Preserve core posture / carry safety interactions so Sims never T-pose or drop items
+    if getattr(si, "is_carry_interaction", False):
+        return False
+    aff = getattr(si, "affordance", None)
+    aname = str(getattr(aff, "__name__", "") or getattr(si, "__name__", "") or "").lower()
+    if aname in ("sim_stand", "sim_standexclusive", "stand") or "posture" in aname:
+        return False
+    return True
+
+
+def _cancel_autonomous_interactions(sim):
+    if sim is None:
+        return 0
+    finishing_type = 0
+    try:
+        from interactions.interaction_finisher import FinishingType
+        finishing_type = getattr(FinishingType, "USER_CANCEL", getattr(FinishingType, "SITUATIONS", 0))
+    except Exception:
+        pass
+    cancelled = 0
+    try:
+        interactions = list(sim.get_all_running_and_queued_interactions() or ())
+    except Exception:
+        return 0
+    for si in interactions:
+        if not _is_autonomous_interaction(si):
+            continue
+        cancel_fn = getattr(si, "cancel", None)
+        if callable(cancel_fn):
+            try:
+                cancel_fn(finishing_type, cancel_reason_msg="Sims4ST autonomy locked")
+                cancelled += 1
+            except Exception:
+                pass
+    return cancelled
+
+
+def _cancel_comp_autonomy_alarms(comp):
+    if comp is None:
+        return
+    cancel_req = getattr(comp, "cancel_actively_running_full_autonomy_request", None)
+    if callable(cancel_req):
+        try:
+            cancel_req(long_delay=True)
+        except TypeError:
+            try:
+                cancel_req()
+            except Exception:
+                pass
+        except Exception:
+            pass
+    for attr in ("_destroy_full_autonomy_alarm", "_destroy_get_comfortable_alarm"):
+        fn = getattr(comp, attr, None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+
+
+def _apply_autonomy_disabled_state(comp):
+    """Set AutonomyState.DISABLED (falling back to LIMITED_ONLY) and return previous state."""
+    from autonomy.settings import AutonomyState
+    target_state = getattr(AutonomyState, "DISABLED", getattr(AutonomyState, "LIMITED_ONLY", 0))
+    prev_state = None
+    if hasattr(comp, "get_autonomy_settings") and hasattr(comp, "get_autonomy_settings_group"):
+        settings = comp.get_autonomy_settings()
+        group = comp.get_autonomy_settings_group()
+        prev_state = settings.get_setting(AutonomyState, group)
+        if prev_state != target_state:
+            settings.set_setting(target_state, group)
+    elif hasattr(comp, "get_autonomy_state_setting") and hasattr(comp, "set_autonomy_state_setting"):
+        prev_state = comp.get_autonomy_state_setting()
+        if prev_state != target_state:
+            comp.set_autonomy_state_setting(target_state)
+    return prev_state
+
+
+class SceneAutonomyLock(object):
+    """Fully suppresses autonomy (full, subaction, comfort, queued) for participating roleplay Sims."""
+
+    def __init__(self, default_seconds=600, freeze_needs=True, need_fill_interval_s=5.0, autonomy_sweep_interval_s=1.0):
         self.default_seconds = int(default_seconds)
         self.freeze_needs = bool(freeze_needs)
         self.need_fill_interval_s = float(need_fill_interval_s)
+        self.autonomy_sweep_interval_s = float(autonomy_sweep_interval_s)
         self._locks = {}  # sim_id -> (expire_ts, prev_autonomy_state, frozen_stat_types)
         self._visit_situations = {}  # sim_id -> situation_id
         self._last_need_fill_ts = 0.0
+        self._last_autonomy_sweep_ts = 0.0
 
     def is_locked(self, sim_id):
         entry = self._locks.get(int(sim_id))
@@ -421,9 +661,13 @@ class SceneAutonomyLock(object):
         return services.sim_info_manager().get(int(sim_id))
 
     @staticmethod
-    def _autonomy_component(sim_id):
+    def _sim_instance(sim_id):
         sinfo = SceneAutonomyLock._sim_info(sim_id)
-        sim = sinfo.get_sim_instance() if sinfo is not None else None
+        return sinfo.get_sim_instance() if sinfo is not None else None
+
+    @staticmethod
+    def _autonomy_component(sim_id):
+        sim = SceneAutonomyLock._sim_instance(sim_id)
         if sim is None:
             return None
         return getattr(sim, "autonomy_component", None)
@@ -465,34 +709,41 @@ class SceneAutonomyLock(object):
         except Exception:
             return self._visit_situations.get(sid)
 
+    def _suppress_sim_autonomy_runtime(self, sid, capture_prev=False):
+        prev_state = None
+        try:
+            comp = self._autonomy_component(sid)
+            if comp is not None:
+                prev_state = _apply_autonomy_disabled_state(comp)
+                _cancel_comp_autonomy_alarms(comp)
+        except Exception:
+            pass
+        try:
+            sim = self._sim_instance(sid)
+            if sim is not None:
+                _cancel_autonomous_interactions(sim)
+        except Exception:
+            pass
+        return prev_state if capture_prev else None
+
     def lock_sim(self, sim_id, seconds=None):
         sid = int(sim_id)
         dur = int(seconds) if seconds is not None else self.default_seconds
         now_ts = time.monotonic()
         expire = now_ts + max(5, dur)
+        _ACTIVE_AUTONOMY_LOCKS.add(self)
+        _install_autonomy_component_hooks()
         if sid in self._locks:
             _, prev_state, frozen = self._locks[sid]
+            self._suppress_sim_autonomy_runtime(sid, capture_prev=False)
             updated_frozen = self._apply_need_protection(sid, frozen)
             self._locks[sid] = (expire, prev_state, updated_frozen)
             self._ensure_npc_stay(sid)
             return True
-        prev_state = None
-        try:
-            from autonomy.settings import AutonomyState
-            comp = self._autonomy_component(sid)
-            if comp is not None:
-                if hasattr(comp, "get_autonomy_settings") and hasattr(comp, "get_autonomy_settings_group"):
-                    settings = comp.get_autonomy_settings()
-                    group = comp.get_autonomy_settings_group()
-                    prev_state = settings.get_setting(AutonomyState, group)
-                    settings.set_setting(AutonomyState.LIMITED_ONLY, group)
-                elif hasattr(comp, "get_autonomy_state_setting") and hasattr(comp, "set_autonomy_state_setting"):
-                    prev_state = comp.get_autonomy_state_setting()
-                    comp.set_autonomy_state_setting(AutonomyState.LIMITED_ONLY)
-        except Exception:
-            pass
+        prev_state = self._suppress_sim_autonomy_runtime(sid, capture_prev=True)
         if not self._locks:
             self._last_need_fill_ts = now_ts
+            self._last_autonomy_sweep_ts = now_ts
         frozen = self._apply_need_protection(sid)
         self._locks[sid] = (expire, prev_state, frozen)
         self._ensure_npc_stay(sid)
@@ -501,28 +752,37 @@ class SceneAutonomyLock(object):
     def unlock_sim(self, sim_id):
         sid = int(sim_id)
         entry = self._locks.pop(sid, None)
+        if not self._locks:
+            _ACTIVE_AUTONOMY_LOCKS.discard(self)
         sit_id = self._visit_situations.pop(sid, None)
         if sit_id is not None:
             _release_visit_situation(sit_id)
         if entry is None:
             return False
         _, prev_state, frozen = entry
-        if prev_state is not None:
-            try:
-                comp = self._autonomy_component(sid)
-                if comp is not None:
+        try:
+            comp = self._autonomy_component(sid)
+            if comp is not None:
+                if prev_state is not None:
                     if hasattr(comp, "get_autonomy_settings") and hasattr(comp, "get_autonomy_settings_group"):
                         comp.get_autonomy_settings().set_setting(prev_state, comp.get_autonomy_settings_group())
                     elif hasattr(comp, "set_autonomy_state_setting"):
                         comp.set_autonomy_state_setting(prev_state)
-            except Exception:
-                pass
+                start_alarm = getattr(comp, "start_autonomy_alarm", None)
+                if callable(start_alarm):
+                    try:
+                        start_alarm()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
         self._release_need_protection(sid, frozen)
         return True
 
     def unlock_all(self):
         for sid in list(self._locks.keys()):
             self.unlock_sim(sid)
+        _ACTIVE_AUTONOMY_LOCKS.discard(self)
 
     def sweep_expired(self, now=None):
         now_ts = time.monotonic() if now is None else float(now)
@@ -537,6 +797,18 @@ class SceneAutonomyLock(object):
         self.sweep_expired(now=now_ts)
         if not self._locks:
             return 0
+
+        if now_ts - self._last_autonomy_sweep_ts >= self.autonomy_sweep_interval_s:
+            self._last_autonomy_sweep_ts = now_ts
+            for sid in list(self._locks.keys()):
+                self._suppress_sim_autonomy_runtime(sid, capture_prev=False)
+                try:
+                    sim = self._sim_instance(sid)
+                    if sim is not None:
+                        _cancel_leave_interactions(sim)
+                except Exception:
+                    pass
+
         if now_ts - self._last_need_fill_ts < self.need_fill_interval_s:
             return 0
         self._last_need_fill_ts = now_ts
@@ -743,6 +1015,47 @@ def _try_native_social_mixer_aop(affordance, target, chat_aff, context, allow_fo
     return False, "mixer_failed", err
 
 
+def _normalize_action_token(tok):
+    """Return candidate base verb roots for an English action token."""
+    t = str(tok or "").strip().lower()
+    if not t:
+        return []
+    roots = [t]
+    if len(t) > 4 and t.endswith("ing"):
+        stem = t[:-3]
+        roots.append(stem)
+        if len(stem) >= 2 and stem[-1] == stem[-2]:
+            roots.append(stem[:-1])
+        roots.append(stem + "e")
+    elif len(t) > 3 and t.endswith("ed"):
+        stem = t[:-2]
+        roots.append(stem)
+        if len(stem) >= 2 and stem[-1] == stem[-2]:
+            roots.append(stem[:-1])
+        roots.append(t[:-1])
+    elif len(t) > 4 and t.endswith("es"):
+        roots.append(t[:-2])
+        roots.append(t[:-1])
+    elif len(t) > 3 and t.endswith("s") and not t.endswith("ss"):
+        roots.append(t[:-1])
+    dedup = []
+    seen = set()
+    for r in roots:
+        if r and len(r) >= 2 and r not in seen:
+            seen.add(r)
+            dedup.append(r)
+    return dedup
+
+
+def _social_stem_tokens(text):
+    tokens = []
+    for tok in _split_tokens(text or ""):
+        if tok in _AGE_AND_NOISE_TOKENS or tok in _SOCIAL_STRUCTURAL_TOKENS:
+            continue
+        tokens.append(tok)
+    return tokens
+
+
 def _get_loaded_social_affordances(inter_mgr):
     if inter_mgr is None:
         return []
@@ -772,7 +1085,8 @@ def _get_loaded_social_affordances(inter_mgr):
         is_super = bool(getattr(aff, "is_super", True))
         if is_super and "social" not in cls_low and "social" not in lname:
             continue
-        items.append((aff, gid, aname, lname, set(_split_tokens(aname))))
+        stem_tokens = frozenset(_social_stem_tokens(aname))
+        items.append((aff, gid, aname, lname, set(_split_tokens(aname)), stem_tokens))
     _SOCIAL_INDEX_CACHE["mgr_id"] = mgr_id
     _SOCIAL_INDEX_CACHE["size"] = size
     _SOCIAL_INDEX_CACHE["items"] = items
@@ -780,31 +1094,36 @@ def _get_loaded_social_affordances(inter_mgr):
 
 
 def _expand_social_tokens(intent, req_name=""):
-    raw_tokens = _split_tokens(intent or "") + _split_tokens(req_name or "")
-    expanded = []
-    seen = set()
-    for tok in raw_tokens:
-        if tok in _AGE_AND_NOISE_TOKENS:
-            continue
-        if tok not in seen:
-            seen.add(tok)
-            expanded.append(tok)
+    raw_stems = _social_stem_tokens(intent or "") + _social_stem_tokens(req_name or "")
+    primary = []
+    primary_seen = set()
+    for tok in raw_stems:
+        for root in _normalize_action_token(tok):
+            if root in _SOCIAL_STRUCTURAL_TOKENS or root in _AGE_AND_NOISE_TOKENS:
+                continue
+            if root not in primary_seen:
+                primary_seen.add(root)
+                primary.append(root)
+
+    synonyms = []
+    syn_seen = set()
+    for tok in list(primary):
         if tok in _SOCIAL_INTENT_SYNONYMS:
             for syn in _SOCIAL_INTENT_SYNONYMS[tok]:
-                if syn not in seen:
-                    seen.add(syn)
-                    expanded.append(syn)
+                if syn not in primary_seen and syn not in syn_seen:
+                    syn_seen.add(syn)
+                    synonyms.append(syn)
         else:
             for key, syns in _SOCIAL_INTENT_SYNONYMS.items():
                 if len(key) >= 3 and tok.startswith(key):
-                    if key not in seen:
-                        seen.add(key)
-                        expanded.append(key)
+                    if key not in primary_seen and key not in syn_seen:
+                        syn_seen.add(key)
+                        synonyms.append(key)
                     for syn in syns:
-                        if syn not in seen:
-                            seen.add(syn)
-                            expanded.append(syn)
-    return expanded
+                        if syn not in primary_seen and syn not in syn_seen:
+                            syn_seen.add(syn)
+                            synonyms.append(syn)
+    return primary, synonyms
 
 
 def _find_live_social_affordances(
@@ -824,12 +1143,17 @@ def _find_live_social_affordances(
             return []
     req_gid = int(getattr(requested_affordance, "guid64", 0) or 0) if requested_affordance is not None else 0
     req_name = str(getattr(requested_affordance, "__name__", "") or "") if requested_affordance is not None else ""
-    desired_keywords = _expand_social_tokens(intent, req_name)
-    if not desired_keywords:
+    primary_tokens, synonym_tokens = _expand_social_tokens(intent, req_name)
+    if not primary_tokens and not synonym_tokens:
         return []
-    desired_set = set(desired_keywords)
+    primary_set = set(primary_tokens)
+    desired_set = primary_set | set(synonym_tokens)
     allow_greeting = bool(desired_set.intersection(("wave", "greet", "hello")))
     allow_wedding = bool(desired_set.intersection(("wedding", "propose", "marry")))
+    allow_sit_intimate = bool(desired_set.intersection(("sit", "cuddle")))
+    allow_paired_dance = "dance" in desired_set
+    allow_blow_kiss = "blow" in primary_set
+    allow_kiss_hands = bool(primary_set.intersection(("hand", "hands")))
 
     sinfo = sim_info or getattr(sim, "sim_info", None)
     age_val = getattr(sinfo, "age", None) if sinfo is not None else None
@@ -839,36 +1163,55 @@ def _find_live_social_affordances(
     is_toddler = age_str == "TODDLER"
 
     scored = []
-    for aff, gid, aname, lname, token_set in _get_loaded_social_affordances(inter_mgr):
+    for entry in _get_loaded_social_affordances(inter_mgr):
+        aff, gid, aname, lname, token_set, stem_tokens = entry
         if requested_affordance is not None and (aff is requested_affordance or (req_gid and gid == req_gid)):
             continue
         if any(bad in lname and bad.strip("_") not in desired_set for bad in _BAD_SOCIAL_TOKENS):
+            continue
+        if lname.endswith("_auto") or "_auto_" in lname:
             continue
         if not allow_greeting and "greeting" in lname:
             continue
         if not allow_wedding and ("wedding" in lname or "propose" in lname):
             continue
+        if not allow_sit_intimate and ("sitintimate" in lname or "sittogether" in lname):
+            continue
+        if not allow_paired_dance and "paireddancing" in lname:
+            continue
+        if not stem_tokens:
+            continue
 
+        stem_joined = "".join(stem_tokens)
         match_score = 0
-        for kw in desired_keywords:
-            if kw in token_set:
-                match_score += 20
-            elif len(kw) >= 3 and kw in lname:
-                match_score += 12
+        for kw in primary_tokens:
+            if kw in stem_tokens:
+                match_score += 40
+            elif len(kw) >= 3 and (any(kw in st for st in stem_tokens) or kw in stem_joined):
+                match_score += 28
+        for kw in synonym_tokens:
+            if kw in stem_tokens:
+                match_score += 24
+            elif len(kw) >= 4 and (any(kw in st for st in stem_tokens) or kw in stem_joined):
+                match_score += 14
         if match_score <= 0:
             continue
 
         score = match_score
+        if not allow_blow_kiss and ("blowakiss" in lname or "blowkiss" in lname):
+            score -= 12
+        if not allow_kiss_hands and "kisshands" in lname:
+            score -= 12
         if "alwayson" in lname:
-            score += 10
-        if "nomoodtest" in lname or "lowscore" in lname:
             score += 6
-        if "targeted" in lname or "mixer_social" in lname:
+        if "nomoodtest" in lname or "lowscore" in lname:
             score += 4
+        if "targeted" in lname or "mixer_social" in lname:
+            score += 2
         if "middlescore" in lname:
-            score -= 6
+            score -= 2
         if "highscore" in lname:
-            score -= 10
+            score -= 4
         if age_str:
             if is_yae:
                 if "yae" in token_set or "ctyae" in token_set:
@@ -976,41 +1319,13 @@ class PendingMixerQueue(object):
 
             ctx = _make_context(sim, entry["priority"], entry["insert_strategy"])
             primary = inter_mgr.get(int(entry["affordance_id"])) if entry["affordance_id"] else None
-            raw_cands = []
-            if primary is not None:
-                raw_cands.append(primary)
-            for fid in entry.get("fallback_ids") or ():
-                fb_aff = inter_mgr.get(int(fid))
-                if fb_aff is not None:
-                    raw_cands.append(fb_aff)
-            raw_cands.extend(
-                _find_live_social_affordances(
-                    sim,
-                    target_sim,
-                    requested_affordance=primary,
-                    intent=entry.get("intent"),
-                    sim_info=sim_info,
-                    inter_mgr=inter_mgr,
-                )
-            )
-            candidates = []
-            seen_keys = set()
-            for cand in raw_cands:
-                if cand is None:
-                    continue
-                cgid = int(getattr(cand, "guid64", 0) or 0)
-                key = cgid if cgid else id(cand)
-                if key not in seen_keys:
-                    seen_keys.add(key)
-                    candidates.append(cand)
-
             pushed = False
-            for allow_force in (False, True):
-                for cand in candidates:
+            if primary is not None:
+                for allow_force in (False, True):
                     try:
                         ok_mix, _err = _push_mixer_on_host(
                             host_si,
-                            cand,
+                            primary,
                             target_sim,
                             ctx,
                             allow_force_execute=allow_force,
@@ -1020,8 +1335,54 @@ class PendingMixerQueue(object):
                     if ok_mix:
                         pushed = True
                         break
-                if pushed:
-                    break
+
+            if not pushed:
+                raw_cands = []
+                for fid in entry.get("fallback_ids") or ():
+                    fb_aff = inter_mgr.get(int(fid))
+                    if fb_aff is not None:
+                        raw_cands.append(fb_aff)
+                raw_cands.extend(
+                    _find_live_social_affordances(
+                        sim,
+                        target_sim,
+                        requested_affordance=primary,
+                        intent=entry.get("intent"),
+                        sim_info=sim_info,
+                        inter_mgr=inter_mgr,
+                    )
+                )
+                primary_gid = int(getattr(primary, "guid64", 0) or 0) if primary is not None else 0
+                candidates = []
+                seen_keys = set()
+                if primary is not None:
+                    seen_keys.add(primary_gid if primary_gid else id(primary))
+                for cand in raw_cands:
+                    if cand is None:
+                        continue
+                    cgid = int(getattr(cand, "guid64", 0) or 0)
+                    key = cgid if cgid else id(cand)
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        candidates.append(cand)
+
+                for allow_force in (False, True):
+                    for cand in candidates:
+                        try:
+                            ok_mix, _err = _push_mixer_on_host(
+                                host_si,
+                                cand,
+                                target_sim,
+                                ctx,
+                                allow_force_execute=allow_force,
+                            )
+                        except Exception:
+                            ok_mix = False
+                        if ok_mix:
+                            pushed = True
+                            break
+                    if pushed:
+                        break
 
             if pushed:
                 self._pending.pop(sid, None)
@@ -1580,9 +1941,46 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
                 results.append(res_entry)
                 continue
 
-        # Live social adaptation & soft-gate force execute for explicit roleplay socials
+        # Force-execute the exact requested social mixer BEFORE trying alternatives,
+        # so a romance/STC score gate never swaps e.g. Kiss for Offer Rose.
         if has_other_target_sim and not missing_obj:
             orig_reason = last_reason
+            if affordance is not None and not getattr(affordance, "is_super", True):
+                ok_pf, status_pf, reason_pf = _dispatch_single(
+                    sim,
+                    affordance,
+                    target_sim_obj,
+                    context,
+                    kind=act.get("interaction_kind", "auto"),
+                    claimed_parts=claimed_parts,
+                    allow_force_execute=True,
+                    pending_mixers=pending_mixers,
+                    intent=act.get("intent"),
+                )
+                if ok_pf:
+                    dispatched_social_pairs.add(social_pair_key)
+                    pf_entry = {
+                        "sim_id": sim_id,
+                        "target_sim_id": int(target_sim_id),
+                        "affordance_id": int(getattr(affordance, "guid64", 0) or aff_id or 0),
+                        "affordance": getattr(affordance, "__name__", ""),
+                        "status": status_pf,
+                        "fallback_used": False,
+                    }
+                    if sim_name:
+                        pf_entry["sim_name"] = sim_name
+                    if target_sim_name:
+                        pf_entry["target_sim_name"] = target_sim_name
+                    if adapted_initial:
+                        pf_entry["adapted"] = True
+                        pf_entry["requested_affordance_id"] = aff_id
+                        if req_aff_name:
+                            pf_entry["requested_affordance"] = req_aff_name
+                        pf_entry["adapt_reason"] = "affordance_unavailable"
+                    results.append(pf_entry)
+                    continue
+                last_reason = reason_pf
+
             live_socials = _find_live_social_affordances(
                 sim,
                 target_sim_obj,
@@ -1633,7 +2031,7 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
 
             force_candidates = []
             seen_force = set()
-            for cand in ([affordance] if affordance is not None else []) + live_socials:
+            for cand in live_socials:
                 if cand is None or getattr(cand, "is_super", True):
                     continue
                 cgid = int(getattr(cand, "guid64", 0) or 0)

@@ -55,7 +55,7 @@ def build_all(
         "token": token,
         "reply_ui_mode": reply_ui_mode,
         "reply_delay_ms": 1500,
-        "scene_lock_seconds": 90,
+        "scene_lock_seconds": 600,
         "freeze_needs_while_locked": True,
         "allow_temp_props": True,
     }
