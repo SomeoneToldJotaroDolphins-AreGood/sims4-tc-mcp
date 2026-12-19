@@ -231,6 +231,13 @@ class HUDClient:
             timeout=10.0,
         )
 
+    def delete_sim(self, sim_id: int) -> dict[str, Any]:
+        return self._call(
+            "daemon.delete_sim",
+            {"sim_id": int(sim_id)},
+            timeout=15.0,
+        )
+
     def assign_card(self, card_id: str) -> dict[str, Any]:
         return self._call("daemon.assign_card", {"card_id": card_id}, timeout=5.0)
 
@@ -353,11 +360,18 @@ def format_auto_look_report(res: dict[str, Any]) -> list[str]:
     return lines
 
 
-def format_sim_label(sim: dict[str, Any], is_active: bool = False) -> str:
+def format_sim_label(
+    sim: dict[str, Any],
+    is_active: bool = False,
+    *,
+    show_id_suffix: bool = False,
+) -> str:
     """Format a concise label for the HUD target Sim dropdown."""
     sid = sim.get("sim_id")
     raw_name = str(sim.get("name") or "").strip()
     name = raw_name if raw_name else (f"Sim {sid}" if sid else "Unknown Sim")
+    if show_id_suffix and sid:
+        name = f"{name} #{str(int(sid))[-4:]}"
     mood = str(sim.get("mood") or "").replace("Mood_", "").strip()
     parts = [name]
     if mood:
@@ -1620,6 +1634,16 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             self.spawn_new_btn.connect("clicked", lambda _b: (self.look_popover.popdown(), self._on_spawn(force_new=True)))
             box.append(self.spawn_new_btn)
 
+            box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+
+            self.delete_sim_btn = Gtk.Button(label="Delete Target Sim…")
+            self.delete_sim_btn.add_css_class("destructive-action")
+            self.delete_sim_btn.set_tooltip_text(
+                "Permanently delete the currently selected target Sim from this save"
+            )
+            self.delete_sim_btn.connect("clicked", lambda _b: self._on_delete_sim_clicked())
+            box.append(self.delete_sim_btn)
+
             return pop
 
         def _build_model_popover(self) -> Gtk.Popover:
@@ -2237,10 +2261,20 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
                 if first_sid is not None:
                     self._active_sim_id = first_sid
                 prev_target = self._selected_target_sim_id()
+                name_counts: dict[str, int] = {}
+                for s in sims:
+                    nkey = str(s.get("name") or "").strip().lower()
+                    if nkey:
+                        name_counts[nkey] = name_counts.get(nkey, 0) + 1
                 new_items: list[tuple[int, str]] = []
                 for s in sims:
                     sid = int(s.get("sim_id") or 0)
-                    label = format_sim_label(s, is_active=(self._active_sim_id == sid))
+                    nkey = str(s.get("name") or "").strip().lower()
+                    label = format_sim_label(
+                        s,
+                        is_active=(self._active_sim_id == sid),
+                        show_id_suffix=(bool(nkey) and name_counts.get(nkey, 0) > 1),
+                    )
                     new_items.append((sid, label))
                 present_ids = {sid for sid, _lbl in new_items}
                 bound_raw = data.get("bound_target_sim_id")
@@ -2505,6 +2539,88 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             def _work() -> None:
                 res = self.client.open_cas(int(sid), full_edit=True)
                 self._post_ui(lambda: self._on_action(res, "Opened target Sim in CAS"))
+
+            self._spawn_worker(_work)
+
+        def _on_delete_sim_clicked(self) -> None:
+            if hasattr(self, "look_popover"):
+                self.look_popover.popdown()
+            sid = self._selected_target_sim_id()
+            if not sid:
+                self._show_toast("No target Sim selected")
+                return
+            if self._active_sim_id is not None and int(sid) == int(self._active_sim_id):
+                self._show_toast("Cannot delete your active Sim")
+                return
+            label = f"Sim {sid}"
+            for item_id, item_lbl in self._target_items:
+                if int(item_id) == int(sid):
+                    label = item_lbl
+                    break
+
+            if hasattr(Gtk, "AlertDialog"):
+                dlg = Gtk.AlertDialog()
+                dlg.set_message(f"Permanently delete {label} from this save?")
+                dlg.set_detail("This removes the Sim from the lot and save file. Active household Sims are protected.")
+                dlg.set_buttons(["Cancel", "Delete"])
+                dlg.set_cancel_button(0)
+                dlg.set_default_button(0)
+
+                def _on_choose(dialog: Any, result: Any) -> None:
+                    try:
+                        choice = dialog.choose_finish(result)
+                    except Exception:
+                        return
+                    if choice == 1:
+                        self._delete_sim_confirmed(int(sid), label)
+
+                dlg.choose(self, None, _on_choose)
+                return
+
+            if hasattr(Gtk, "MessageDialog"):
+                mdlg = Gtk.MessageDialog(
+                    transient_for=self,
+                    modal=True,
+                    message_type=Gtk.MessageType.WARNING,
+                    buttons=Gtk.ButtonsType.CANCEL,
+                    text=f"Permanently delete {label} from this save?",
+                )
+                mdlg.add_button("Delete", Gtk.ResponseType.OK)
+
+                def _on_resp(dialog: Any, response: int) -> None:
+                    dialog.destroy()
+                    if response == Gtk.ResponseType.OK:
+                        self._delete_sim_confirmed(int(sid), label)
+
+                mdlg.connect("response", _on_resp)
+                mdlg.present()
+                return
+
+            self._delete_sim_confirmed(int(sid), label)
+
+        def _delete_sim_confirmed(self, sim_id: int, label: str) -> None:
+            def _work() -> None:
+                res = self.client.delete_sim(int(sim_id))
+
+                def _done() -> None:
+                    if res.get("ok"):
+                        if self._preferred_target_sim_id == int(sim_id):
+                            self._preferred_target_sim_id = None
+                        self._user_picked_target = False
+                        name = str(res.get("full_name") or label)
+                        self._on_action(res, f"Deleted {name}")
+                        self.refresh_scene()
+
+                        def _delayed_refresh() -> bool:
+                            if not self._closed:
+                                self.refresh_scene()
+                            return GLib.SOURCE_REMOVE
+
+                        GLib.timeout_add(1000, _delayed_refresh)
+                    else:
+                        self._on_action(res, f"Deleted {label}")
+
+                self._post_ui(_done)
 
             self._spawn_worker(_work)
 

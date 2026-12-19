@@ -541,6 +541,26 @@ class RoleplayDaemon:
                 )
             return res
 
+        if method == "daemon.delete_sim":
+            sim_id = int(params.get("sim_id") or 0)
+            if not sim_id:
+                return {"ok": False, "error": "missing sim_id"}
+            res = await self.hub.rpc(
+                "delete_sim",
+                {
+                    "sim_id": sim_id,
+                    "allow_active_household": bool(params.get("allow_active_household", False)),
+                },
+            )
+            if isinstance(res, dict) and res.get("ok"):
+                self.harness.unbind_sim_id(sim_id)
+            if isinstance(res, dict):
+                self._log(
+                    f"daemon.delete_sim sim_id={sim_id} ok={res.get('ok')} "
+                    f"name={res.get('full_name', '')} error={res.get('error', '')}"
+                )
+            return res
+
         if method == "daemon.assign_card":
             cid = str(params.get("card_id") or "")
             try:

@@ -286,6 +286,23 @@ class MockWorldState:
                 "warnings": params.get("warnings") or [],
             }
 
+        if method == "delete_sim":
+            sid = int(params.get("sim_id") or 0)
+            if not sid:
+                return {"ok": False, "error": "missing sim_id"}
+            if sid == 1001:
+                return {"ok": False, "error": "cannot_delete_active_sim", "sim_id": sid}
+            sim = self.sims.pop(sid, None)
+            if sim is None:
+                return {"ok": False, "error": f"unknown sim_id {sid}"}
+            return {
+                "ok": True,
+                "sim_id": sid,
+                "full_name": sim.name,
+                "deleted": True,
+                "household_cleaned": False,
+            }
+
         if method == "invoke_mod_adapter":
             adapter = str(params.get("adapter") or "")
             if adapter not in self.adapters:

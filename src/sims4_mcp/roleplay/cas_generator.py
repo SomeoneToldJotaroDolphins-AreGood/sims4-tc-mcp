@@ -49,8 +49,54 @@ _NON_EVERYDAY_CATEGORIES: tuple[str, ...] = (
 _SHARED_HEAD_SLOTS: tuple[str, ...] = ("hair", "eyes", "eyebrows")
 
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
-_DLC_PACK_PREFIX_RE = re.compile(r"_(?:EP|GP|SP|FP)\d+", re.IGNORECASE)
+_DLC_PACK_PREFIX_RE = re.compile(r"_(?:EP|GP|SP|FP|SDX|EF)\d+", re.IGNORECASE)
 _CORE_SLOTS: tuple[str, ...] = ("hair", "eyes", "eyebrows", "top", "bottom", "full_body", "shoes")
+
+_SLOT_GARMENT_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "bottom": (
+        "jeans", "denim", "pants", "trousers", "leggings", "shorts", "skirt",
+        "miniskirt", "mini", "midi", "maxi", "slacks", "sweatpants", "joggers",
+        "cargo", "skinny", "bootcut", "capri", "pleated",
+    ),
+    "shoes": (
+        "boots", "boot", "ankleboots", "ankle", "combat", "hiking", "chelsea",
+        "sneakers", "trainers", "heels", "heel", "pumps", "stiletto", "stilettos",
+        "flats", "loafers", "sandals", "flipflops", "oxfords", "wedges", "slippers",
+    ),
+    "top": (
+        "jacket", "leather", "denim", "hoodie", "sweater", "cardigan", "tshirt",
+        "tee", "shirt", "blouse", "tank", "crop", "blazer", "vest", "flannel",
+        "turtleneck", "polo", "camisole", "corset", "tunic", "sweatshirt",
+    ),
+    "full_body": (
+        "dress", "gown", "sundress", "jumpsuit", "romper", "suit", "overalls",
+        "coat", "robe", "pajama", "swimsuit", "bikini",
+    ),
+    "hair": (
+        "long", "short", "medium", "wavy", "curly", "straight", "bob", "ponytail",
+        "braid", "braids", "bun", "bangs", "pixie", "afro", "locs", "updo",
+        "messy", "layered", "chestnut", "auburn", "blonde", "brunette", "ginger",
+    ),
+    "eyes": ("hazel", "amber", "green", "blue", "brown", "gray", "grey", "dark", "light", "violet", "gold"),
+    "lipstick": ("matte", "gloss", "natural", "nude", "rose", "red", "pink", "berry", "plum", "peach", "coral", "black", "brown", "goth", "glam"),
+    "eyeshadow": ("matte", "gloss", "natural", "nude", "smokey", "rose", "red", "pink", "berry", "plum", "peach", "coral", "black", "brown", "goth", "glam"),
+    "eyeliner": ("matte", "natural", "winged", "cat", "rose", "red", "pink", "black", "brown", "goth", "glam"),
+    "blush": ("matte", "natural", "nude", "rose", "red", "pink", "peach", "coral", "glam"),
+    "glasses": ("glasses", "spectacles", "round", "square", "sunglasses", "frames", "aviator"),
+    "hat": ("hat", "beanie", "cap", "beret", "fedora", "sunhat", "baseball"),
+    "earrings": ("gold", "silver", "pearl", "hoop", "stud", "chain", "pendant", "drop", "ring"),
+    "necklace": ("gold", "silver", "pearl", "chain", "pendant", "choker", "drop"),
+    "facial_hair": ("beard", "stubble", "mustache", "goatee"),
+    "eyebrows": ("thick", "thin", "arched", "natural", "bushy", "dark", "light"),
+}
+_COLOR_KEYWORDS: tuple[str, ...] = (
+    "black", "white", "blue", "navy", "red", "crimson", "burgundy", "wine",
+    "green", "olive", "emerald", "brown", "tan", "camel", "saddle", "beige",
+    "khaki", "gray", "grey", "charcoal", "silver", "gold", "yellow", "orange",
+    "rust", "pink", "rose", "purple", "lilac", "violet", "indigo", "denim",
+    "chestnut", "auburn", "blonde",
+)
+_COLOR_KEYWORD_SET: frozenset[str] = frozenset(_COLOR_KEYWORDS)
 
 #: Verified base-game Sims 4 ``TONE`` (0x0354796A) IDs extracted from ``ClientFullBuild0.package``.
 BASE_SKIN_TONES: tuple[dict[str, Any], ...] = (
@@ -89,15 +135,152 @@ def _prioritize_available_hits(hits: list[dict[str, Any]]) -> list[dict[str, Any
     return base_or_mod + other
 
 
-def _card_query_text(card: cards.CharacterCard, style_prompt: str = "") -> str:
+def _full_card_text(card: cards.CharacterCard, style_prompt: str = "") -> str:
     parts = [
         style_prompt.strip(),
         " ".join(card.sidecar.appearance_tags),
         " ".join(card.tags),
         card.description,
+        card.personality,
     ]
-    tokens = catalog.tokenize_identifier(" ".join(p for p in parts if p)).split()
+    return " ".join(p for p in parts if p)
+
+
+def _card_query_text(card: cards.CharacterCard, style_prompt: str = "") -> str:
+    tokens = catalog.tokenize_identifier(_full_card_text(card, style_prompt)).split()
     return " ".join(tokens[:8])
+
+
+def _extract_slot_query_terms(full_text: str, slot: str) -> list[str]:
+    """Extract garment/style keywords + nearby color tokens for ``slot`` from the full bio."""
+    raw_tokens = catalog.tokenize_identifier(full_text).split()
+    if not raw_tokens:
+        return []
+    slot_kws = set(_SLOT_GARMENT_KEYWORDS.get(slot, ()))
+    matched_positions: list[int] = []
+    terms: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tok: str) -> None:
+        if tok and tok not in seen:
+            seen.add(tok)
+            terms.append(tok)
+
+    for idx, tok in enumerate(raw_tokens):
+        if tok in slot_kws:
+            matched_positions.append(idx)
+            if tok == "boot":
+                _add("boots")
+            else:
+                _add(tok)
+            if tok == "jeans" and slot == "bottom":
+                _add("pants")
+
+    if matched_positions:
+        for pos in matched_positions:
+            lo = max(0, pos - 4)
+            hi = min(len(raw_tokens), pos + 5)
+            for j in range(lo, hi):
+                cand = raw_tokens[j]
+                if cand in _COLOR_KEYWORD_SET:
+                    _add(cand)
+    else:
+        for tok in raw_tokens[:12]:
+            if tok in _COLOR_KEYWORD_SET:
+                _add(tok)
+                if len(terms) >= 3:
+                    break
+
+    return terms[:6]
+
+
+def _hit_text_blob(hit: dict[str, Any]) -> str:
+    meta = hit.get("meta") or {}
+    parts = [
+        str(hit.get("name") or ""),
+        str(hit.get("display_name") or ""),
+        " ".join(str(t) for t in (hit.get("tags") or [])),
+        " ".join(str(s) for s in (meta.get("styles") or [])),
+        " ".join(str(c) for c in (meta.get("colors") or [])),
+    ]
+    return catalog.tokenize_identifier(" ".join(parts)).lower()
+
+
+def _prioritize_slot_matches(
+    hits: list[dict[str, Any]],
+    slot: str,
+    full_text: str,
+) -> list[dict[str, Any]]:
+    """Rank slot candidates by garment subtype, base-game preference, and keyword overlap.
+
+    Filters out hard subtype conflicts (e.g., skirts when jeans/pants are requested,
+    or heels/pumps/sandals when boots are requested) whenever non-conflicting hits exist.
+    """
+    if not hits:
+        return []
+    text_tokens = set(catalog.tokenize_identifier(full_text).split())
+    slot_terms = set(_extract_slot_query_terms(full_text, slot))
+
+    wants_pants = bool(text_tokens.intersection(("jeans", "pants", "trousers", "slacks", "leggings", "joggers", "sweatpants", "cargo")))
+    wants_skirt = bool(text_tokens.intersection(("skirt", "miniskirt", "kilt")))
+    wants_boots = bool(text_tokens.intersection(("boot", "boots", "ankleboots", "combat", "hiking", "chelsea")))
+    wants_heels = bool(text_tokens.intersection(("heel", "heels", "stiletto", "stilettos", "pump", "pumps", "wedge", "wedges")))
+    wants_flat_shoes = bool(text_tokens.intersection(("sneaker", "sneakers", "trainer", "trainers", "flat", "flats", "loafer", "loafers", "oxford", "oxfords", "sandal", "sandals")))
+
+    heel_tokens = ("heel", "heels", "stiletto", "stilettos", "pump", "pumps", "wedge", "wedges", "sandal", "sandals", "flipflop", "flipflops", "slipper", "slippers")
+    flat_heel_conflicts = ("heel", "heels", "stiletto", "stilettos", "pump", "pumps", "wedge", "wedges")
+    pants_tokens = ("pants", "jeans", "trouser", "trousers", "legging", "leggings", "jogger", "joggers", "sweatpants", "slacks", "cargo")
+
+    scored: list[tuple[tuple[int, int, int, int, int], dict[str, Any]]] = []
+    for idx, hit in enumerate(hits):
+        blob = _hit_text_blob(hit)
+        blob_tokens = set(blob.split())
+        conflict = 0
+        preferred = 1
+
+        if slot == "bottom":
+            is_skirt = "skirt" in blob or "miniskirt" in blob
+            is_pants = any(t in blob for t in pants_tokens)
+            is_shorts = "shorts" in blob
+            if wants_pants and not wants_skirt:
+                if is_skirt:
+                    conflict = 1
+                elif is_pants:
+                    preferred = 0
+            elif wants_skirt and not wants_pants:
+                if (is_pants or is_shorts) and not is_skirt:
+                    conflict = 1
+                elif is_skirt:
+                    preferred = 0
+        elif slot == "shoes":
+            is_boot = "boot" in blob
+            is_heel_or_open = any(t in blob for t in heel_tokens)
+            is_strict_heel = any(t in blob for t in flat_heel_conflicts)
+            if wants_boots and not wants_heels:
+                if is_heel_or_open and not is_boot:
+                    conflict = 1
+                elif is_boot and not is_strict_heel:
+                    preferred = 0
+                elif is_boot:
+                    preferred = 1
+                else:
+                    conflict = 1
+            elif wants_flat_shoes and not wants_heels:
+                if is_strict_heel:
+                    conflict = 1
+                elif any(t in blob for t in ("sneaker", "trainer", "flat", "loafer", "oxford", "sandal")):
+                    preferred = 0
+
+        overlap = len(slot_terms & blob_tokens)
+        is_non_base = 0 if _is_base_or_mod_hit(hit) else 1
+        rank = (conflict, preferred, is_non_base, -overlap, idx)
+        scored.append((rank, hit))
+
+    has_non_conflict = any(rank[0] == 0 for rank, _h in scored)
+    if has_non_conflict:
+        scored = [item for item in scored if item[0][0] == 0]
+    scored.sort(key=lambda item: item[0])
+    return [hit for _rank, hit in scored]
 
 
 def _merge_hits(dest: list[dict[str, Any]], new_hits: list[dict[str, Any]], allowed_by_id: dict[int, dict[str, Any]], cap: int) -> None:
@@ -121,6 +304,7 @@ def _gather_casp_candidates(
     has_real = catalog.real_casp_count() > 0
     ag_mask = cards._age_gender_mask(card.sidecar.age, card.sidecar.gender)
     age_only_mask = ag_mask & 0x0FFF
+    full_text = _full_card_text(card, style_prompt)
     base_query = _card_query_text(card, style_prompt)
 
     candidates_by_slot: dict[str, list[dict[str, Any]]] = {}
@@ -154,13 +338,28 @@ def _gather_casp_candidates(
         btype = cards.BODY_TYPE_SLOTS[slot]
         cap = per_slot_limit * 2 if slot in _CLOTHING_SLOTS else per_slot_limit
         bucket: list[dict[str, Any]] = []
+        slot_terms = _extract_slot_query_terms(full_text, slot)
+        slot_query = " ".join(slot_terms)
 
-        q = f"{slot} {base_query}".strip() if base_query else slot
-        _merge_hits(bucket, _query_slot(q, btype), allowed_by_id, cap)
+        if slot_query:
+            _merge_hits(bucket, _query_slot(slot_query, btype, limit=max(per_slot_limit, 16)), allowed_by_id, cap)
+            if slot in ("bottom", "shoes", "top", "full_body", "hair") and has_real:
+                # Always pull matching base-game items (e.g. jeans/pants, ankle boots) before generic fallbacks
+                _merge_hits(
+                    bucket,
+                    _query_slot(slot_query, btype, source="vanilla:base", limit=16),
+                    allowed_by_id,
+                    cap + 6,
+                )
+
+        if len([h for h in bucket if _is_base_or_mod_hit(h)]) < 6:
+            q = f"{slot} {base_query}".strip() if base_query else slot
+            _merge_hits(bucket, _query_slot(q, btype), allowed_by_id, cap)
 
         if has_real and len([h for h in bucket if _is_base_or_mod_hit(h)]) < 4:
             # Ensure true base-game parts are always in the candidate pool
-            _merge_hits(bucket, _query_slot(q, btype, source="vanilla:base", limit=16), allowed_by_id, cap + 4)
+            fallback_q = slot_query or (f"{slot} {base_query}".strip() if base_query else slot)
+            _merge_hits(bucket, _query_slot(fallback_q, btype, source="vanilla:base", limit=16), allowed_by_id, cap + 4)
 
         if not bucket:
             _merge_hits(bucket, _query_slot(slot, btype), allowed_by_id, cap)
@@ -183,6 +382,13 @@ def _gather_casp_candidates(
                 allowed_by_id,
                 cap,
             )
+
+        if bucket:
+            everyday_sorted = _prioritize_slot_matches(bucket, slot, full_text)
+            for dropped in bucket:
+                if dropped not in everyday_sorted:
+                    allowed_by_id.pop(int(dropped["id"]), None)
+            bucket = list(everyday_sorted)
 
         if slot in _CLOTHING_SLOTS:
             for cat in _NON_EVERYDAY_CATEGORIES:
@@ -214,7 +420,7 @@ def _gather_casp_candidates(
                 _merge_hits(bucket, cres, allowed_by_id, cap + 6)
 
         if bucket:
-            candidates_by_slot[slot] = _prioritize_available_hits(bucket)
+            candidates_by_slot[slot] = bucket
 
     return candidates_by_slot, allowed_by_id
 
@@ -251,10 +457,17 @@ def _fetch_base_game_slot_fallback(
     """Fetch a wider pool of base-game parts for a core slot that emptied after live filtering."""
     ag_mask = cards._age_gender_mask(card.sidecar.age, card.sidecar.gender)
     btype = cards.BODY_TYPE_SLOTS[slot]
+    full_text = _full_card_text(card, style_prompt)
+    slot_query = " ".join(_extract_slot_query_terms(full_text, slot))
     base_query = _card_query_text(card, style_prompt)
     out: list[dict[str, Any]] = []
     seen: set[int] = set()
-    for q in (f"{slot} {base_query}".strip(), slot, ""):
+    queries = [q for q in (slot_query, f"{slot} {base_query}".strip(), slot, "") if q is not None]
+    seen_q: set[str] = set()
+    for q in queries:
+        if q in seen_q:
+            continue
+        seen_q.add(q)
         res = catalog.search_catalog(
             q,
             kind="casp",
@@ -273,7 +486,7 @@ def _fetch_base_game_slot_fallback(
                 out.append(hit)
         if len([h for h in out if _is_base_or_mod_hit(h)]) >= 12:
             break
-    return out
+    return _prioritize_slot_matches(out, slot, full_text)
 
 
 def _hit_matches_category(hit: dict[str, Any], cat_low: str) -> bool:
@@ -873,6 +1086,8 @@ async def auto_generate_card_look(
                 '"outfits_by_category": {"EVERYDAY": {...}, "FORMAL": {...}, "ATHLETIC": {...}, '
                 '"SLEEP": {...}, "PARTY": {...}, "SWIMWEAR": {...}, "HOTWEATHER": {...}, "COLDWEATHER": {...}}}\n'
                 "ALWAYS pick hair, skin_tone, physique, eyes, eyebrows, shoes, and either top+bottom or full_body (never both). "
+                "Match exact garment subtypes for EVERYDAY: pick Pants/Jeans CASPs (NEVER a Skirt or SkirtMiniDenim) when jeans or pants are described, "
+                "and pick flat/ankle Boots CASPs (NEVER Heels, Pumps, or Stilettos) when boots are described. "
                 "Omit glasses and hat unless the character wears them. Copy hair/eyes/eyebrows across categories."
             )
             user_prompt = (

@@ -1452,3 +1452,148 @@ def test_hud_renders_model_label_under_messages(gtk_offscreen):
         pump()
 
 
+def test_duplicate_sim_label_and_daemon_delete_sim(tmp_path):
+    from sims4_mcp.roleplay.hud import format_sim_label
+
+    # 1. Pure helper disambiguates duplicates only when requested
+    assert format_sim_label({"sim_id": 669092035444998199, "name": "Jane Doe", "mood": "Flirty"}) == "Jane Doe (Flirty)"
+    assert (
+        format_sim_label(
+            {"sim_id": 669092035444998199, "name": "Jane Doe", "mood": "Flirty"},
+            show_id_suffix=True,
+        )
+        == "Jane Doe #8199 (Flirty)"
+    )
+
+    # 2. Daemon + harness unbind + MockWorldState delete_sim over live control socket
+    async def _run_daemon_test() -> None:
+        home = init_workspace(tmp_path / "rp_home")
+        (home / "characters" / "jane_doe.json").write_text(
+            json.dumps({"spec": "chara_card_v2", "spec_version": "2.0", "data": {"name": "Jane Doe"}}),
+            encoding="utf-8",
+        )
+        daemon = RoleplayDaemon(
+            home=home,
+            host="127.0.0.1",
+            port=0,
+            control_port=0,
+            ui_mode="hud",
+            dry_run=True,
+        )
+        await daemon.start()
+
+        world = MockWorldState(with_ww_mock=False)
+
+        async def _mock_bridge() -> None:
+            reader, writer = await asyncio.open_connection(daemon.hub.host, daemon.hub.actual_port)
+            writer.write(json.dumps({"type": "hello", "token": "", "adapters": []}).encode("utf-8") + b"\n")
+            await writer.drain()
+            await reader.readline()
+            try:
+                while True:
+                    line = await reader.readline()
+                    if not line:
+                        break
+                    msg = json.loads(line.decode("utf-8"))
+                    if msg.get("type") == "rpc":
+                        res = world.handle_rpc(str(msg.get("method", "")), msg.get("params") or {})
+                        env = {"type": "rpc_result", "id": msg["id"], "ok": True, "result": res}
+                        writer.write(json.dumps(env).encode("utf-8") + b"\n")
+                        await writer.drain()
+            finally:
+                writer.close()
+
+        bridge_task = asyncio.create_task(_mock_bridge())
+        try:
+            for _ in range(50):
+                if daemon.hub.is_connected:
+                    break
+                await asyncio.sleep(0.02)
+            assert daemon.hub.is_connected
+
+            cport = int(daemon.hub.actual_control_port or 0)
+            client = HUDClient(host="127.0.0.1", control_port=cport)
+
+            dup = world.handle_rpc("generate_sim_from_card", {"mode": "spawn", "full_name": "Jane Doe"})
+            dup_id = int(dup["sim_id"])
+            daemon.harness.bind_card_sim("jane_doe", dup_id)
+            assert daemon.harness.get_bound_sim_id("jane_doe") == dup_id
+
+            res_active = await asyncio.to_thread(client.delete_sim, 1001)
+            assert res_active["ok"] is False
+            assert res_active["error"] == "cannot_delete_active_sim"
+
+            res_ok = await asyncio.to_thread(client.delete_sim, dup_id)
+            assert res_ok["ok"] is True
+            assert res_ok["deleted"] is True
+            assert dup_id not in world.sims
+            assert daemon.harness.get_bound_sim_id("jane_doe") is None
+        finally:
+            bridge_task.cancel()
+            await daemon.stop()
+
+    asyncio.run(_run_daemon_test())
+
+
+def test_gtk_hud_duplicate_disambiguation_and_delete_sim(gtk_offscreen):
+    pump = gtk_offscreen
+    deleted_calls = []
+
+    class _DupSimsClient:
+        def __init__(self):
+            self.sims = [
+                {"sim_id": 1001, "name": "Nova Curious", "mood": "Flirty", "instanced": True},
+                {"sim_id": 669092035444998199, "name": "Jane Doe", "mood": "Flirty", "instanced": True},
+                {"sim_id": 669092034750054450, "name": "Jane Doe", "mood": "Energized", "instanced": True},
+            ]
+
+        def scene(self, radius=16.0):
+            return {
+                "ok": True,
+                "connected": True,
+                "profile": "nanogpt_balanced",
+                "active_character": "jane_doe",
+                "characters": ["jane_doe"],
+                "profiles": ["nanogpt_balanced"],
+                "providers": {},
+                "active_tiers": {},
+                "scene": {"lot": {"name": "Streamlet Single", "sim_time_hhmm": "12:35"}, "sims": list(self.sims)},
+            }
+
+        def history(self, limit=12):
+            return {"ok": True, "turns": []}
+
+        def delete_sim(self, sim_id):
+            deleted_calls.append(int(sim_id))
+            self.sims = [s for s in self.sims if int(s["sim_id"]) != int(sim_id)]
+            return {"ok": True, "sim_id": int(sim_id), "full_name": "Jane Doe", "deleted": True}
+
+    client = _DupSimsClient()
+    _app, win = _build_hud_app_and_window(client)  # type: ignore[arg-type]
+    try:
+        deadline = time.monotonic() + 3.0
+        while len(win._target_items) < 3 and time.monotonic() < deadline:
+            pump()
+            time.sleep(0.02)
+
+        labels = [lbl for _sid, lbl in win._target_items]
+        assert labels[0] == "Nova Curious (Flirty) [You]"
+        assert "Jane Doe #8199 (Flirty)" in labels
+        assert "Jane Doe #4450 (Energized)" in labels
+        assert hasattr(win, "delete_sim_btn")
+
+        win._delete_sim_confirmed(669092034750054450, "Jane Doe #4450 (Energized)")
+        deadline = time.monotonic() + 3.0
+        while (not deleted_calls or len(win._target_items) > 2) and time.monotonic() < deadline:
+            pump()
+            time.sleep(0.02)
+
+        assert deleted_calls == [669092034750054450]
+        remaining_labels = [lbl for _sid, lbl in win._target_items]
+        assert remaining_labels == ["Nova Curious (Flirty) [You]", "Jane Doe (Flirty)"]
+    finally:
+        win.close()
+        pump()
+
+
+

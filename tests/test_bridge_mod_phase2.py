@@ -3060,6 +3060,128 @@ def test_forced_mixer_bypasses_execute_time_tests_clears_lockout_and_validates_h
     assert aop_records[0].kwargs.get("skip_test_on_execute") is True
 
 
+def test_delete_sim_destroys_removes_cleans_empty_household_and_guards_active(monkeypatch):
+    import sys
+    import types
+
+    from sims4_mcp.bridge_mod.sims4_st import runtime as rt_mod
+    from sims4_mcp.bridge_mod.sims4_st import state_mutator as mut_mod
+
+    events = []
+    monkeypatch.setattr(mut_mod, "log_info", lambda msg: events.append(("log", msg)))
+
+    class FakeHousehold:
+        def __init__(self, hid, members):
+            self.id = hid
+            self.members = list(members)
+
+        def __len__(self):
+            return len(self.members)
+
+    class FakeQueue:
+        def __init__(self, sim_id):
+            self.sim_id = sim_id
+
+        def cancel_all(self):
+            events.append(("cancel_all", self.sim_id))
+
+    class FakeSimInstance:
+        def __init__(self, sim_id):
+            self.sim_id = sim_id
+            self.queue = FakeQueue(sim_id)
+
+        def destroy(self, source=None, cause=None):
+            events.append(("destroy", self.sim_id, cause))
+
+    class FakeSimInfo:
+        def __init__(self, sim_id, first_name, last_name, household, sim_inst=None):
+            self.sim_id = sim_id
+            self.first_name = first_name
+            self.last_name = last_name
+            self.household = household
+            self.household_id = household.id
+            self._inst = sim_inst
+
+        def get_sim_instance(self):
+            return self._inst
+
+        def remove_permanently(self, household=None):
+            events.append(("remove_permanently", self.sim_id))
+            if household is not None and self in household.members:
+                household.members.remove(self)
+            sim_map.pop(self.sim_id, None)
+
+    active_hh = FakeHousehold(10, [])
+    active_info = FakeSimInfo(1001, "Nova", "Curious", active_hh, FakeSimInstance(1001))
+    roommate_info = FakeSimInfo(1002, "Room", "Mate", active_hh, FakeSimInstance(1002))
+    active_hh.members.extend([active_info, roommate_info])
+
+    npc_hh = FakeHousehold(20, [])
+    npc_info = FakeSimInfo(2002, "Jane", "Doe", npc_hh, FakeSimInstance(2002))
+    npc_hh.members.append(npc_info)
+
+    sim_map = {1001: active_info, 1002: roommate_info, 2002: npc_info}
+    hh_removed = []
+    sit_removed = []
+
+    class FakeSitMgr:
+        def get_situations_sim_is_in(self, sim):
+            return [types.SimpleNamespace(id=777)] if sim.sim_id == 2002 else []
+
+        def remove_sim_from_situation(self, sim, sid):
+            sit_removed.append((sim.sim_id, sid))
+
+    class FakeHHMgr:
+        def remove(self, hh):
+            hh_removed.append(hh.id)
+
+    services_mod = types.ModuleType("services")
+    services_mod.sim_info_manager = lambda: types.SimpleNamespace(get=lambda sid: sim_map.get(sid))
+    services_mod.active_sim_info = lambda: active_info
+    services_mod.get_zone_situation_manager = lambda: FakeSitMgr()
+    services_mod.household_manager = lambda: FakeHHMgr()
+    monkeypatch.setitem(sys.modules, "services", services_mod)
+
+    unlocked = []
+    fake_lock = types.SimpleNamespace(
+        sweep_expired=lambda: None,
+        unlock_sim=lambda sid: unlocked.append(sid),
+    )
+
+    # 1. Refuses active Sim and active household Sim
+    res_active = mut_mod.delete_sim({"sim_id": 1001}, autonomy_lock=fake_lock)
+    assert res_active["ok"] is False
+    assert res_active["error"] == "cannot_delete_active_sim"
+
+    res_hh = mut_mod.delete_sim({"sim_id": 1002}, autonomy_lock=fake_lock)
+    assert res_hh["ok"] is False
+    assert res_hh["error"] == "cannot_delete_active_household_sim"
+
+    # 2. Deletes duplicate NPC Sim via runtime RPC, cleans empty household
+    rt = rt_mod.BridgeRuntime()
+    rt.autonomy_lock = fake_lock
+    res_del = rt.handle_rpc("delete_sim", {"sim_id": 2002})
+    assert res_del == {
+        "ok": True,
+        "sim_id": 2002,
+        "full_name": "Jane Doe",
+        "deleted": True,
+        "household_cleaned": True,
+    }
+    assert unlocked == [2002]
+    assert sit_removed == [(2002, 777)]
+    assert ("cancel_all", 2002) in events
+    assert ("destroy", 2002, "Sims4ST delete_sim") in events
+    assert ("remove_permanently", 2002) in events
+    assert 2002 not in sim_map
+    assert hh_removed == [20]
+
+    # 3. Unknown Sim returns ok=False
+    res_missing = mut_mod.delete_sim({"sim_id": 2002}, autonomy_lock=fake_lock)
+    assert res_missing["ok"] is False
+
+
+
 
 
 

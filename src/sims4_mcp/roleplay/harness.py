@@ -385,6 +385,13 @@ class RoleplayHarness:
         if cid and sim_id:
             self._card_sim_bindings[cid] = int(sim_id)
 
+    def unbind_sim_id(self, sim_id: int) -> None:
+        target = int(sim_id or 0)
+        if not target:
+            return
+        for cid in [k for k, v in self._card_sim_bindings.items() if int(v) == target]:
+            self._card_sim_bindings.pop(cid, None)
+
     def get_bound_sim_id(self, card_id: str) -> int | None:
         return self._card_sim_bindings.get(str(card_id or "").strip())
 

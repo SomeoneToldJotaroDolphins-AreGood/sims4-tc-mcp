@@ -68,7 +68,7 @@ _SOCIAL_STRUCTURAL_TOKENS = frozenset((
     "passionately", "playfully", "quietly", "closer", "close",
 ))
 _SOCIAL_INTENT_SYNONYMS = {
-    "hug": ("hug", "embrace", "warmhug", "cuddle"),
+    "hug": ("hug", "warmhug", "embrace", "cuddle"),
     "embrace": ("embrace", "hug", "warmhug", "cuddle"),
     "cuddle": ("cuddle", "hug", "embrace"),
     "kiss": ("kiss", "kisscheek", "kissneck", "kisslips", "firstkiss", "passionatekiss", "suavekiss", "makeout", "smooch"),
@@ -112,6 +112,7 @@ _BAD_SOCIAL_TOKENS = (
     "clubinteractiongroup", "situationgoal",
     "reaction_", "crib_", "bassinet_", "highchair_", "changingtable_",
     "jealousy", "immediate_",
+    "snowpal", "tree", "plant", "pillow", "mascot", "plush", "toy", "doll", "baby",
 )
 _SOCIAL_INDEX_CACHE = {"mgr_id": None, "size": -1, "items": []}
 _CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")

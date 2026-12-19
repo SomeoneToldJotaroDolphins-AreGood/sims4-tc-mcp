@@ -9,6 +9,7 @@ from .ipc import BridgeIPCClient
 from .state_mutator import (
     apply_sim_appearance_rpc,
     capture_sim_appearance,
+    delete_sim,
     filter_valid_casparts,
     generate_sim_from_card,
     mutate_game_state,
@@ -195,6 +196,9 @@ class BridgeRuntime(object):
 
         if method == "open_sim_in_cas":
             return open_sim_in_cas(params)
+
+        if method == "delete_sim":
+            return delete_sim(params, autonomy_lock=self.autonomy_lock)
 
         if method == "invoke_mod_adapter":
             return self.adapters.invoke(

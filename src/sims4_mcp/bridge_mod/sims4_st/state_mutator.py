@@ -1648,6 +1648,152 @@ def _apply_cas_parts(
     return applied_slots
 
 
+def delete_sim(params, autonomy_lock=None):
+    """Permanently delete an NPC Sim (cancels queue, destroys instance, removes SimInfo, cleans empty household)."""
+    import services
+
+    sim_id = int(params.get("sim_id") or 0)
+    if not sim_id:
+        return {"ok": False, "error": "missing sim_id"}
+
+    sim_mgr = services.sim_info_manager()
+    sim_info = sim_mgr.get(sim_id)
+    if sim_info is None:
+        return {"ok": False, "error": "unknown sim_id {}".format(sim_id)}
+
+    active_info = None
+    try:
+        active_info = services.active_sim_info()
+    except Exception:
+        active_info = None
+
+    if active_info is not None:
+        active_id = int(getattr(active_info, "sim_id", 0) or 0)
+        if active_id == sim_id:
+            return {"ok": False, "error": "cannot_delete_active_sim", "sim_id": sim_id}
+        active_hh_id = int(getattr(active_info, "household_id", 0) or 0)
+        target_hh_id = int(getattr(sim_info, "household_id", 0) or 0)
+        if (
+            not bool(params.get("allow_active_household", False))
+            and active_hh_id > 0
+            and target_hh_id == active_hh_id
+        ):
+            return {"ok": False, "error": "cannot_delete_active_household_sim", "sim_id": sim_id}
+
+    full_name = "{} {}".format(
+        str(getattr(sim_info, "first_name", "") or ""),
+        str(getattr(sim_info, "last_name", "") or ""),
+    ).strip()
+    if not full_name:
+        full_name = str(getattr(sim_info, "full_name", "") or "Sim {}".format(sim_id))
+
+    if autonomy_lock is not None:
+        try:
+            autonomy_lock.unlock_sim(sim_id)
+        except Exception:
+            pass
+
+    hh = getattr(sim_info, "household", None)
+    active_hh = getattr(active_info, "household", None) if active_info is not None else None
+
+    sim = None
+    get_inst = getattr(sim_info, "get_sim_instance", None)
+    if callable(get_inst):
+        try:
+            sim = get_inst()
+        except Exception:
+            sim = None
+
+    if sim is not None:
+        queue = getattr(sim, "queue", None)
+        cancel_all = getattr(queue, "cancel_all", None) if queue is not None else None
+        if callable(cancel_all):
+            try:
+                cancel_all()
+            except Exception:
+                pass
+        try:
+            sit_mgr_fn = getattr(services, "get_zone_situation_manager", None)
+            if callable(sit_mgr_fn):
+                sit_mgr = sit_mgr_fn()
+                if sit_mgr is not None and hasattr(sit_mgr, "get_situations_sim_is_in"):
+                    for sit in list(sit_mgr.get_situations_sim_is_in(sim) or ()):
+                        sid = getattr(sit, "id", None)
+                        if sid is not None and hasattr(sit_mgr, "remove_sim_from_situation"):
+                            try:
+                                sit_mgr.remove_sim_from_situation(sim, sid)
+                            except Exception:
+                                pass
+        except Exception:
+            pass
+        destroy_fn = getattr(sim, "destroy", None)
+        if callable(destroy_fn):
+            try:
+                destroy_fn(source=sim, cause="Sims4ST delete_sim")
+            except TypeError:
+                try:
+                    destroy_fn()
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+    rem_info_fn = getattr(sim_info, "remove_permanently", None)
+    if callable(rem_info_fn):
+        try:
+            rem_info_fn(household=hh)
+        except TypeError:
+            try:
+                rem_info_fn()
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    try:
+        still_present = sim_mgr.get(sim_id) is not None
+    except Exception:
+        still_present = False
+    if still_present and hasattr(sim_mgr, "remove_permanently"):
+        try:
+            sim_mgr.remove_permanently(sim_info)
+        except Exception:
+            pass
+
+    hh_cleaned = False
+    if hh is not None and hh is not active_hh:
+        is_empty = False
+        try:
+            is_empty = len(hh) == 0
+        except Exception:
+            is_empty = False
+        if is_empty:
+            try:
+                hh_mgr_fn = getattr(services, "household_manager", None)
+                if callable(hh_mgr_fn):
+                    hh_mgr = hh_mgr_fn()
+                    if hh_mgr is not None and hasattr(hh_mgr, "remove"):
+                        hh_mgr.remove(hh)
+                        hh_cleaned = True
+            except Exception:
+                pass
+
+    log_info(
+        "delete_sim sim={} name={} household_cleaned={}".format(
+            sim_id,
+            full_name,
+            hh_cleaned,
+        )
+    )
+    return {
+        "ok": True,
+        "sim_id": sim_id,
+        "full_name": full_name,
+        "deleted": True,
+        "household_cleaned": hh_cleaned,
+    }
+
+
 def generate_sim_from_card(blueprint, autonomy_lock=None):
     """Spawn or edit a Sim in-game using a Character Card CAS blueprint."""
     import services
@@ -1753,10 +1899,12 @@ def generate_sim_from_card(blueprint, autonomy_lock=None):
             app_fields, app_warnings = _apply_sim_appearance(sim_info, merged_appearance)
             applied_appearance.extend(app_fields)
             warnings.extend(app_warnings)
+        clear_unlisted_acc = bool(blueprint.get("clear_unlisted_accessories", True))
         try:
             applied_slots = _apply_cas_parts(
                 sim_info,
                 blueprint.get("cas_parts_by_slot") or {},
+                clear_unlisted_accessories=clear_unlisted_acc,
                 warnings=warnings,
             )
         except Exception as exc:
@@ -1767,6 +1915,7 @@ def generate_sim_from_card(blueprint, autonomy_lock=None):
                 applied_outfits = _apply_outfits_by_category(
                     sim_info,
                     outfits_by_cat,
+                    clear_unlisted_accessories=clear_unlisted_acc,
                     warnings=warnings,
                 )
             except Exception as exc:
@@ -1789,6 +1938,15 @@ def generate_sim_from_card(blueprint, autonomy_lock=None):
     else:
         visit_sit_id = _ensure_visit_situation(sim_info)
 
+    log_info(
+        "generate_sim_from_card sim={} reused={} slots={} outfits={} warnings={}".format(
+            int(sim_info.sim_id),
+            reused_existing,
+            applied_slots,
+            list(applied_outfits.keys()) if isinstance(applied_outfits, dict) else [],
+            warnings[:5],
+        )
+    )
     return {
         "sim_id": int(sim_info.sim_id),
         "full_name": "{} {}".format(sim_info.first_name, sim_info.last_name).strip(),

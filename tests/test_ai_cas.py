@@ -1337,3 +1337,152 @@ def test_auto_generate_look_live_validator_skin_tone_physique_and_hud_report(tmp
     assert "hair: yfHair_LongWavy_Brown (17022)" in joined
     assert "shoes: yfShoes_AnkleBoots_Brown (18003)  [rejected in-game]" in joined
 
+
+def test_stylist_extracts_full_description_jeans_and_boots_excluding_skirt_and_heels(tmp_path, monkeypatch):
+    from sims4_mcp.roleplay import cas_generator
+
+    monkeypatch.setenv("SIMS4_CACHE_DIR", str(tmp_path / "cache"))
+    catalog.upsert_records([
+        {
+            "record": "casp",
+            "instance": 21001,
+            "name": "yfHair_LongWavy_Chestnut",
+            "body_type": 2,
+            "age_gender": 0x2078,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+        {
+            "record": "casp",
+            "instance": 21002,
+            "name": "yfEyeColor_Hazel",
+            "body_type": 35,
+            "age_gender": 0x2078,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+        {
+            "record": "casp",
+            "instance": 21003,
+            "name": "yfTop_JacketLeather_Black",
+            "body_type": 6,
+            "age_gender": 0x2078,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+        {
+            "record": "casp",
+            "instance": 25353,
+            "name": "yfBottom_SkirtMiniDenim_JeansRust",
+            "body_type": 7,
+            "age_gender": 0x2078,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+        {
+            "record": "casp",
+            "instance": 440473,
+            "name": "yfBottom_SDX037Jeans_DenimBlack",
+            "body_type": 7,
+            "age_gender": 0x2078,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+        {
+            "record": "casp",
+            "instance": 16814,
+            "name": "yfBottom_PantsSkinny_JeansBlue",
+            "body_type": 7,
+            "age_gender": 0x2078,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+        {
+            "record": "casp",
+            "instance": 15393,
+            "name": "yfBottom_PantsBootcut_JeansBlack",
+            "body_type": 7,
+            "age_gender": 0x2078,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+        {
+            "record": "casp",
+            "instance": 22001,
+            "name": "yfShoes_HighHeels_Black",
+            "body_type": 8,
+            "age_gender": 0x2078,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+        {
+            "record": "casp",
+            "instance": 17425,
+            "name": "yfShoes_AnkleBoots_Black",
+            "body_type": 8,
+            "age_gender": 0x2078,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+        {
+            "record": "casp",
+            "instance": 17422,
+            "name": "yfShoes_AnkleBoots_Brown",
+            "body_type": 8,
+            "age_gender": 0x2078,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+    ])
+
+    long_desc = (
+        "She works at a quiet corner bookshop near the rainy harbor district and loves "
+        "collecting vintage postcards and brewing spiced tea every morning. She usually "
+        "wears dark denim jeans and worn black ankle boots with a fitted jacket."
+    )
+    home = tmp_path / "rp_home"
+    (home / "characters").mkdir(parents=True, exist_ok=True)
+    (home / "characters" / "jane_doe.json").write_text(
+        json.dumps({
+            "spec": "chara_card_v2",
+            "spec_version": "2.0",
+            "data": {
+                "name": "Jane Doe",
+                "description": long_desc,
+                "personality": "Warm, observant, grounded",
+                "tags": ["bookshop", "casual"],
+                "extensions": {"sims4_st": {"age": "young_adult", "gender": "female"}},
+            },
+        }),
+        encoding="utf-8",
+    )
+    card = cards.find_character_card("jane_doe", home)
+
+    cands, allowed = cas_generator._gather_casp_candidates(card)
+    bottom_ids = [int(h["id"]) for h in cands["bottom"]]
+    shoe_ids = [int(h["id"]) for h in cands["shoes"]]
+
+    assert bottom_ids[0] in (15393, 16814)
+    assert 25353 not in bottom_ids, "SkirtMiniDenim must be excluded when jeans are requested"
+    assert 25353 not in allowed
+    assert bottom_ids.index(15393) < bottom_ids.index(440473), "Pure base pants outrank SDX037"
+
+    assert shoe_ids[0] in (17425, 17422)
+    assert 22001 not in shoe_ids, "HighHeels must be excluded when ankle boots are requested"
+    assert 22001 not in allowed
+
+    picked = cas_generator._heuristic_select_look(card, cands)
+    assert picked["cas_parts_by_slot"]["bottom"] in (15393, 16814)
+    assert picked["cas_parts_by_slot"]["shoes"] in (17425, 17422)
+
+
