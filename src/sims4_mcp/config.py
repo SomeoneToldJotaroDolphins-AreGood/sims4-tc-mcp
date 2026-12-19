@@ -89,8 +89,70 @@ def tray_dir() -> Path | None:
     return None
 
 
+def _is_game_install_dir(path: Path) -> bool:
+    return (path / "Data").is_dir() or (path / "Game" / "Bin").is_dir()
+
+
+def _detect_game_dir() -> Path | None:
+    import re
+
+    candidates: list[Path] = []
+    # 1. Derive from Proton compatdata SIMS4_USER_DIR if present
+    user = sims4_user_dir()
+    if user is not None:
+        parts = user.parts
+        for idx, part in enumerate(parts):
+            if part == "steamapps" and idx + 2 < len(parts) and parts[idx + 1] == "compatdata":
+                steamapps = Path(*parts[:idx + 1])
+                candidates.append(steamapps / "common" / "The Sims 4")
+                break
+
+    # 2. Standard Steam roots + libraryfolders.vdf
+    home = Path.home()
+    steam_roots = [
+        home / ".steam" / "steam",
+        home / ".local" / "share" / "Steam",
+        home / ".var" / "app" / "com.valvesoftware.Steam" / ".local" / "share" / "Steam",
+    ]
+    vdf_path_re = re.compile(r'"path"\s+"([^"]+)"')
+    extra_roots: list[Path] = []
+    for root in steam_roots:
+        vdf = root / "steamapps" / "libraryfolders.vdf"
+        try:
+            text = vdf.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for match in vdf_path_re.finditer(text):
+            extra_roots.append(Path(match.group(1).replace("\\\\", "\\")))
+    for root in steam_roots + extra_roots:
+        candidates.append(root / "steamapps" / "common" / "The Sims 4")
+
+    # 3. Windows / Wine / Lutris EA Games roots
+    program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+    candidates.extend([
+        Path(program_files) / "EA Games" / "The Sims 4",
+        Path(program_files) / "Electronic Arts" / "The Sims 4",
+        Path(r"C:\Program Files (x86)\EA Games") / "The Sims 4",
+    ])
+    candidates.extend(sorted((home / "Games").glob("*/drive_c/Program Files*/EA Games/The Sims 4")))
+    candidates.extend(sorted((home / "Games").glob("*/drive_c/Program Files*/Electronic Arts/The Sims 4")))
+    candidates.extend(sorted((home / ".wine" / "drive_c").glob("Program Files*/EA Games/The Sims 4")))
+
+    seen: set[Path] = set()
+    for cand in candidates:
+        if cand in seen:
+            continue
+        seen.add(cand)
+        if cand.is_dir() and _is_game_install_dir(cand):
+            return cand
+    return None
+
+
 def game_dir() -> Path | None:
-    return _resolve_env(_ENV_GAME_DIR)
+    p = _resolve_env(_ENV_GAME_DIR)
+    if p is not None:
+        return p
+    return _detect_game_dir()
 
 
 def extracted_tuning_dir() -> Path | None:

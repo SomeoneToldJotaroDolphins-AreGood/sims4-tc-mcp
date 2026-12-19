@@ -444,6 +444,12 @@ class RoleplayDaemon:
                 style_prompt=str(params.get("style_prompt") or ""),
                 replace=bool(params.get("replace", False)),
             )
+            if not res.get("ok"):
+                self._log(
+                    f"daemon.auto_generate_look failed card_id={card.card_id} "
+                    f"error={res.get('error')} msg={res.get('message', '')}"
+                )
+                return res
             apply_sid = int(params.get("apply_to_sim_id") or 0)
             if apply_sid and self.hub.is_connected:
                 bp = build_cas_blueprint(card, mode="edit_existing", target_sim_id=apply_sid, home=self.home)

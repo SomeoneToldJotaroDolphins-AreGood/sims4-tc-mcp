@@ -243,7 +243,7 @@ class OpenAICompatClient:
             payload["response_format"] = response_format
 
         optional_keys = [
-            k for k in ("top_p", "presence_penalty", "frequency_penalty", "reasoning_effort")
+            k for k in ("top_p", "presence_penalty", "frequency_penalty", "reasoning_effort", "response_format")
             if k in payload
         ]
         try:

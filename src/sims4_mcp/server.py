@@ -123,6 +123,12 @@ def _decode_resource(tgi: TGI, data: bytes) -> dict:
         return {"format": "SimData",
                 "tables": [t.as_dict() for t in sim.tables]}
     if tgi.type in (TYPE_CASP, TYPE_COBJ, TYPE_OBJD):
+        if tgi.type == TYPE_CASP:
+            try:
+                from ts4_extract.casp import parse_casp_metadata  # type: ignore[import-not-found]
+                return {"format": "CASP", "data": parse_casp_metadata(data)}
+            except Exception:
+                pass
         return {"format": "Catalog",
                 "data": inspect_catalog_resource(data, tgi.type)}
     if tgi.is_tuning:
@@ -190,21 +196,48 @@ def extract_package_resource(package_path: str, tgi: str,
                              output_path: Optional[str] = None) -> dict:
     """Extract one resource by TGI and decode it (XML/STBL/SimData/catalog)."""
     key = TGI.from_string(tgi)
-    pkg = read_package(package_path)
-    entry = pkg.find(key)
-    if entry is None:
-        return {"found": False, "tgi": str(key),
-                "available": [str(e.tgi) for e in pkg.entries[:50]]}
-    decoded = _decode_resource(key, entry.data)
+    raw_data: Optional[bytes] = None
+    available: list[str] = []
+    try:
+        pkg = read_package(package_path)
+        entry = pkg.find(key)
+        if entry is None:
+            return {"found": False, "tgi": str(key),
+                    "available": [str(e.tgi) for e in pkg.entries[:50]]}
+        raw_data = entry.data
+    except Exception:
+        from .dbpf.retail import (
+            COMPRESSION_DELETED,
+            decompress_payload,
+            read_retail_index,
+        )
+        entries = read_retail_index(package_path)
+        hit = None
+        for e in entries:
+            if e.compression == COMPRESSION_DELETED:
+                continue
+            if len(available) < 50:
+                available.append(str(e.tgi))
+            if e.tgi == key:
+                hit = e
+                break
+        if hit is None:
+            return {"found": False, "tgi": str(key), "available": available}
+        with Path(package_path).open("rb") as fh:
+            fh.seek(hit.position)
+            stored = fh.read(hit.size)
+        raw_data = decompress_payload(stored, hit.compression, hit.size_decompressed)
+
+    decoded = _decode_resource(key, raw_data)
     result = {"found": True, "tgi": str(key), "type": key.type_name,
-              "size": len(entry.data), "decoded": decoded}
+              "size": len(raw_data), "decoded": decoded}
     if output_path:
         out = Path(output_path)
         out.parent.mkdir(parents=True, exist_ok=True)
         if isinstance(decoded.get("xml"), str):
             out.write_text(decoded["xml"], encoding="utf-8")
         else:
-            out.write_bytes(entry.data)
+            out.write_bytes(raw_data)
         result["output_path"] = str(out)
     return result
 
@@ -1038,7 +1071,7 @@ def auto_generate_card_look(
             replace=replace,
         )
     )
-    if apply_to_sim_id:
+    if res.get("ok") and apply_to_sim_id:
         res["applied"] = apply_card_look(
             card.card_id,
             int(apply_to_sim_id),

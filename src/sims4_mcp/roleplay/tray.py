@@ -128,6 +128,7 @@ def _decode_outfit_list_bytes(raw_outfits: bytes) -> tuple[int, dict[str, dict[s
         cat_int = 0
         part_ids: list[int] = []
         body_types: list[int] = []
+        saw_bt_field_7 = False
         for ofno, owtype, oval, _oraw in outfit_fields:
             if ofno == 2 and owtype == facial.WIRE_VARINT and isinstance(oval, int):
                 cat_int = int(oval)
@@ -138,8 +139,16 @@ def _decode_outfit_list_bytes(raw_outfits: bytes) -> tuple[int, dict[str, dict[s
                     part_ids = _read_u32_list(pfields, 1)
                 except ValueError:
                     pass
-            elif ofno == 11 and owtype == facial.WIRE_BYTES and isinstance(oval, bytes):
-                # body_types_list (BodyTypesList: field 1 repeated uint32)
+            elif ofno == 7 and owtype == facial.WIRE_BYTES and isinstance(oval, bytes):
+                # body_types_list (canonical Outfits_pb2.OutfitData field 7)
+                try:
+                    bfields = facial.iter_wire_fields(oval)
+                    body_types = _read_u32_list(bfields, 1)
+                    saw_bt_field_7 = True
+                except ValueError:
+                    pass
+            elif ofno == 11 and not saw_bt_field_7 and owtype == facial.WIRE_BYTES and isinstance(oval, bytes):
+                # Legacy fallback when field 7 was absent
                 try:
                     bfields = facial.iter_wire_fields(oval)
                     body_types = _read_u32_list(bfields, 1)
@@ -182,25 +191,26 @@ def detect_thumbnail_info(path: Path) -> dict[str, Any] | None:
 
 
 def _parse_tray_sim_meta(blob: bytes) -> dict[str, Any]:
+    """Decode ``Exchange_pb2.TraySimMetadata`` (3=first_name, 4=last_name, 5=id, 6=gender, 9=age)."""
     out: dict[str, Any] = {}
     try:
         fields = facial.iter_wire_fields(blob)
     except ValueError:
         return out
     for fno, wtype, val, _raw in fields:
-        if fno == 1 and wtype == facial.WIRE_BYTES and isinstance(val, bytes):
+        if fno == 3 and wtype == facial.WIRE_BYTES and isinstance(val, bytes):
             s = _safe_utf8(val)
             if s:
                 out["first_name"] = s
-        elif fno == 2 and wtype == facial.WIRE_BYTES and isinstance(val, bytes):
+        elif fno == 4 and wtype == facial.WIRE_BYTES and isinstance(val, bytes):
             s = _safe_utf8(val)
             if s:
                 out["last_name"] = s
-        elif fno == 3 and wtype == facial.WIRE_VARINT and isinstance(val, int):
+        elif fno == 5 and wtype in (facial.WIRE_VARINT, facial.WIRE_FIXED64) and isinstance(val, int):
             out["sim_id"] = int(val)
-        elif fno == 4 and wtype == facial.WIRE_VARINT and isinstance(val, int):
+        elif fno == 6 and wtype == facial.WIRE_VARINT and isinstance(val, int):
             out["gender"] = _GENDER_INT_TO_NAME.get(int(val), "female")
-        elif fno == 5 and wtype == facial.WIRE_VARINT and isinstance(val, int):
+        elif fno == 9 and wtype == facial.WIRE_VARINT and isinstance(val, int):
             out["age"] = _AGE_INT_TO_NAME.get(int(val), "young_adult")
     return out
 
@@ -237,14 +247,14 @@ def parse_trayitem(path: Path) -> dict[str, Any]:
         elif fno == 7 and wtype == facial.WIRE_BYTES and isinstance(val, bytes):
             result["creator_name"] = _safe_utf8(val) or ""
         elif fno == 10 and wtype == facial.WIRE_BYTES and isinstance(val, bytes):
-            # SpecificData -> hh_metadata (field 2) -> sim_data (field 3)
+            # SpecificData -> hh_metadata (field 2) -> sim_data (field 2)
             try:
                 spec_fields = facial.iter_wire_fields(val)
                 for sfno, swtype, sval, _sraw in spec_fields:
                     if sfno == 2 and swtype == facial.WIRE_BYTES and isinstance(sval, bytes):
                         hh_fields = facial.iter_wire_fields(sval)
                         for hfno, hwtype, hval, _hraw in hh_fields:
-                            if hfno == 3 and hwtype == facial.WIRE_BYTES and isinstance(hval, bytes):
+                            if hfno == 2 and hwtype == facial.WIRE_BYTES and isinstance(hval, bytes):
                                 sim_meta = _parse_tray_sim_meta(hval)
                                 if sim_meta:
                                     result["sims"].append(sim_meta)
@@ -256,8 +266,8 @@ def parse_trayitem(path: Path) -> dict[str, Any]:
 def _parse_sim_data_message(blob: bytes, *, debug: bool = False) -> dict[str, Any] | None:
     """Decode a ``SimData`` protobuf message into an appearance/preset dict.
 
-    Matches canonical ``Sims_pb2.SimData`` field assignments while staying
-    tolerant of extra/patch-shifted fields so decoding never crashes.
+    Matches canonical ``FileSerialization_pb2.SimData`` field assignments
+    while staying tolerant of extra/patch-shifted fields so decoding never crashes.
     """
     try:
         fields = facial.iter_wire_fields(blob)
@@ -282,29 +292,29 @@ def _parse_sim_data_message(blob: bytes, *, debug: bool = False) -> dict[str, An
             sim["gender"] = _GENDER_INT_TO_NAME.get(int(val), "female")
         elif fno == 8 and wtype == facial.WIRE_VARINT and isinstance(val, int):
             sim["age"] = _AGE_INT_TO_NAME.get(int(val), "young_adult")
+        elif fno == 9 and wtype == facial.WIRE_FIXED32 and isinstance(val, int):
+            sim["voice_pitch"] = round(float(struct.unpack("<f", struct.pack("<I", val))[0]), 6)
+        elif fno == 10 and wtype == facial.WIRE_VARINT and isinstance(val, int):
+            sim["skin_tone"] = int(val)
+        elif fno == 11 and wtype == facial.WIRE_VARINT and isinstance(val, int):
+            sim["voice_actor"] = int(val)
         elif fno == 12 and wtype == facial.WIRE_BYTES and isinstance(val, bytes):
             s = _safe_utf8(val)
             if s and ("," in s or re.match(r"^-?\d+(\.\d+)?$", s)):
                 sim["physique"] = s
-        elif fno == 13 and wtype == facial.WIRE_VARINT and isinstance(val, int):
-            sim["skin_tone"] = int(val)
-        elif fno == 14 and wtype == facial.WIRE_BYTES and isinstance(val, bytes):
-            if val:
-                sim["facial_attributes_b64"] = base64.b64encode(val).decode("ascii")
-        elif fno == 15 and wtype == facial.WIRE_FIXED32 and isinstance(val, int):
-            sim["voice_pitch"] = round(float(struct.unpack("<f", struct.pack("<I", val))[0]), 6)
-        elif fno == 16 and wtype == facial.WIRE_VARINT and isinstance(val, int):
-            sim["voice_actor"] = int(val)
-        elif fno == 17 and wtype == facial.WIRE_BYTES and isinstance(val, bytes):
-            if val:
-                sim["outfits_b64"] = base64.b64encode(val).decode("ascii")
         elif fno == 18 and wtype == facial.WIRE_BYTES and isinstance(val, bytes):
             if val:
+                sim["facial_attributes_b64"] = base64.b64encode(val).decode("ascii")
+        elif fno == 21 and wtype == facial.WIRE_BYTES and isinstance(val, bytes):
+            if val:
+                sim["outfits_b64"] = base64.b64encode(val).decode("ascii")
+        elif fno == 28 and wtype == facial.WIRE_BYTES and isinstance(val, bytes):
+            if val:
                 sim["genetic_data_b64"] = base64.b64encode(val).decode("ascii")
-        elif fno == 20 and wtype == facial.WIRE_FIXED32 and isinstance(val, int):
-            sim["skin_tone_val_shift"] = round(float(struct.unpack("<f", struct.pack("<I", val))[0]), 6)
-        elif fno == 21 and wtype == facial.WIRE_VARINT and isinstance(val, int):
+        elif fno == 54 and wtype == facial.WIRE_VARINT and isinstance(val, int):
             sim["voice_effect"] = int(val)
+        elif fno == 67 and wtype == facial.WIRE_FIXED32 and isinstance(val, int):
+            sim["skin_tone_val_shift"] = round(float(struct.unpack("<f", struct.pack("<I", val))[0]), 6)
 
     # Require at least first_name/last_name or appearance blob to confirm it's a SimData message
     if not (

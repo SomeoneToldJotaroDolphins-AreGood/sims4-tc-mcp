@@ -129,11 +129,18 @@ def load_character_card(path: Path) -> CharacterCard:
     )
 
 
+def _is_sidecar_or_look_file(name: str) -> bool:
+    low = name.lower()
+    return low.endswith((".sims4.json", ".sims4.toml", ".sims4.look.json"))
+
+
 def find_character_card(card_id: str, home: Path | str | None = None) -> CharacterCard:
+    if _is_sidecar_or_look_file(card_id) or _is_sidecar_or_look_file(f"{card_id}.json"):
+        raise FileNotFoundError(f"Character card {card_id!r} cannot be a sidecar/look file")
     root = resolve_home(home) / "characters"
     for ext in (".json", ".png"):
         candidate = root / f"{card_id}{ext}"
-        if candidate.is_file():
+        if candidate.is_file() and not _is_sidecar_or_look_file(candidate.name):
             return load_character_card(candidate)
     # Match by card name case-insensitively
     for p in list_character_paths(home):
@@ -149,7 +156,7 @@ def list_character_paths(home: Path | str | None = None) -> list[Path]:
         return []
     paths: list[Path] = []
     for p in sorted(root.iterdir()):
-        if p.name.endswith(".sims4.json") or p.name.endswith(".sims4.toml"):
+        if _is_sidecar_or_look_file(p.name):
             continue
         if p.suffix.lower() in (".json", ".png") and p.is_file():
             paths.append(p)
@@ -378,6 +385,26 @@ def _normalize_outfits_map(raw_outfits: dict[str, Any] | None) -> dict[str, dict
     return out
 
 
+def _has_meaningful_look_data(data: dict[str, Any] | None) -> bool:
+    if not isinstance(data, dict) or not data:
+        return False
+    for bkey in ("outfits_b64", "facial_attributes_b64", "genetic_data_b64", "physique"):
+        if data.get(bkey):
+            return True
+    if data.get("skin_tone") is not None:
+        return True
+    if isinstance(data.get("cas_parts_by_slot"), dict) and bool(data["cas_parts_by_slot"]):
+        return True
+    if isinstance(data.get("outfits_by_category"), dict) and bool(data["outfits_by_category"]):
+        return True
+    sliders = data.get("facial_sliders")
+    if isinstance(sliders, dict) and (
+        sliders.get("sculpts") or sliders.get("face_modifiers") or sliders.get("body_modifiers")
+    ):
+        return True
+    return False
+
+
 def summarize_character_look(
     card: CharacterCard,
     home: Path | str | None = None,
@@ -417,7 +444,7 @@ def summarize_character_look(
         or card.sidecar.facial_sliders
     )
     return {
-        "has_saved_look": True,
+        "has_saved_look": _has_meaningful_look_data(data),
         "source_name": str(data.get("source_name") or ""),
         "outfit_count": int(data.get("outfit_count") or len(cats) or 0),
         "outfit_categories": cats,
@@ -731,14 +758,28 @@ def build_cas_blueprint(
             if ext_slot not in slots_to_resolve and ext_slot in low_tags:
                 slots_to_resolve[ext_slot] = ext_bt
 
+        has_real_casp = catalog.real_casp_count() > 0
         for slot_name, body_type in slots_to_resolve.items():
             if slot_name in cas_parts_by_slot:
                 continue
             slot_terms = [t for t in card.sidecar.appearance_tags if slot_name in t.lower()]
             q = " ".join(slot_terms) if slot_terms else f"{slot_name} {appearance_query}".strip()
-            res = catalog.search_catalog(q, kind="casp", body_type=body_type, age_gender=ag_mask, limit=1)
+            res = catalog.search_catalog(
+                q,
+                kind="casp",
+                body_type=body_type,
+                age_gender=ag_mask,
+                exclude_seed=has_real_casp,
+                limit=1,
+            )
             if not res["results"]:
-                res = catalog.search_catalog(slot_name, kind="casp", body_type=body_type, limit=1)
+                res = catalog.search_catalog(
+                    slot_name,
+                    kind="casp",
+                    body_type=body_type,
+                    exclude_seed=has_real_casp,
+                    limit=1,
+                )
             if res["results"]:
                 hit = res["results"][0]
                 cas_parts_by_slot[slot_name] = {

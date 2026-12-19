@@ -50,8 +50,9 @@ def _write_test_card(home: Path, card_id: str = "elena", name: str = "Elena Vanc
 def _build_fake_outfit_list_bytes(outfits: list[tuple[int, list[int], list[int]]]) -> bytes:
     """Build valid Outfits_pb2.OutfitList wire bytes: [(category, part_ids, body_types), ...]."""
     root = bytearray()
-    for cat_int, part_ids, body_types in outfits:
+    for idx, (cat_int, part_ids, body_types) in enumerate(outfits):
         msg = bytearray()
+        msg.extend(facial.encode_varint_field(1, 1000 + idx))
         msg.extend(facial.encode_varint_field(2, cat_int))
         parts_msg = bytearray()
         for pid in part_ids:
@@ -60,7 +61,7 @@ def _build_fake_outfit_list_bytes(outfits: list[tuple[int, list[int], list[int]]
         bt_msg = bytearray()
         for bt in body_types:
             bt_msg.extend(facial.encode_varint_field(1, bt))
-        msg.extend(facial.encode_bytes_field(11, bytes(bt_msg)))
+        msg.extend(facial.encode_bytes_field(7, bytes(bt_msg)))
         root.extend(facial.encode_bytes_field(1, bytes(msg)))
     return bytes(root)
 
@@ -78,36 +79,37 @@ def _build_fake_tray_bundle(tray_dir: Path, tray_id: str = "0x00000000!0x0000000
         (0, [0x10001, 0x10003, 0x10004, 0x10005, 0x10006], [2, 6, 7, 8, 35]),
         (1, [0x10001, 0x10007, 0x10005, 0x1000B], [2, 5, 8, 29]),
     ])
-    # 3. SimData protobuf message
+    # 3. FileSerialization_pb2.SimData protobuf message (real EA field numbers)
     sim_msg = bytearray()
     sim_msg.extend(facial.encode_fixed64_field(1, 777001))
     sim_msg.extend(facial.encode_string_field(5, "Clara"))
     sim_msg.extend(facial.encode_string_field(6, "Beaumont"))
     sim_msg.extend(facial.encode_varint_field(7, 0x2000))  # female
     sim_msg.extend(facial.encode_varint_field(8, 0x0010))  # young_adult
-    sim_msg.extend(facial.encode_string_field(12, "0.25,0.6"))
-    sim_msg.extend(facial.encode_varint_field(13, 54321))
-    sim_msg.extend(facial.encode_bytes_field(14, raw_face))
-    sim_msg.extend(facial.encode_float_field(15, 0.72))
-    sim_msg.extend(facial.encode_varint_field(16, 3))
-    sim_msg.extend(facial.encode_bytes_field(17, raw_outfits))
-    sim_msg.extend(facial.encode_bytes_field(18, b"fake_genetics"))
-    sim_msg.extend(facial.encode_float_field(20, -0.15))
+    sim_msg.extend(facial.encode_float_field(9, 0.72))  # voice_pitch
+    sim_msg.extend(facial.encode_varint_field(10, 54321))  # skin_tone
+    sim_msg.extend(facial.encode_varint_field(11, 3))  # voice_actor
+    sim_msg.extend(facial.encode_string_field(12, "0.25,0.6"))  # physique
+    sim_msg.extend(facial.encode_bytes_field(18, raw_face))  # facial_attr
+    sim_msg.extend(facial.encode_bytes_field(21, raw_outfits))  # outfits
+    sim_msg.extend(facial.encode_bytes_field(28, b"fake_genetics"))  # genetic_data
+    sim_msg.extend(facial.encode_varint_field(54, 0))  # voice_effect
+    sim_msg.extend(facial.encode_float_field(67, -0.15))  # skin_tone_val_shift
 
     hh_payload = facial.encode_bytes_field(1, bytes(sim_msg))
     hh_bytes = struct.pack("<II", 1, len(hh_payload)) + hh_payload
     hh_path = tray_dir / f"{tray_id}.householdbinary"
     hh_path.write_bytes(hh_bytes)
 
-    # 4. TrayItem metadata
+    # 4. Exchange_pb2.TrayItem metadata (hh_metadata.sim_data=2; TraySimMetadata: 3=first, 4=last, 5=id, 6=gender, 9=age)
     sim_meta = (
-        facial.encode_string_field(1, "Clara")
-        + facial.encode_string_field(2, "Beaumont")
-        + facial.encode_varint_field(3, 777001)
-        + facial.encode_varint_field(4, 0x2000)
-        + facial.encode_varint_field(5, 0x0010)
+        facial.encode_string_field(3, "Clara")
+        + facial.encode_string_field(4, "Beaumont")
+        + facial.encode_varint_field(5, 777001)
+        + facial.encode_varint_field(6, 0x2000)
+        + facial.encode_varint_field(9, 0x0010)
     )
-    hh_meta = facial.encode_bytes_field(3, sim_meta)
+    hh_meta = facial.encode_bytes_field(2, sim_meta)
     spec_data = facial.encode_bytes_field(2, hh_meta)
     item_payload = (
         facial.encode_fixed64_field(1, 0xBEEF)
@@ -753,4 +755,251 @@ def test_auto_generate_card_look_heuristic_llm_daemon_and_mcp(tmp_path, monkeypa
     assert mres["ok"] is True
     assert mres["applied"]["ok"] is True
     assert rpc_calls[-1][0] == "mcp:apply_sim_appearance"
+
+
+def test_card_discovery_skips_look_json_and_empty_look_summary(tmp_path):
+    home = tmp_path / "rp_home"
+    _write_test_card(home, "jane_doe", "Jane Doe")
+    # Write empty look file alongside card
+    look_path = home / "characters" / "jane_doe.sims4.look.json"
+    look_path.write_text("{}", encoding="utf-8")
+
+    ids = [c.card_id for c in cards.list_characters(home)]
+    assert ids == ["jane_doe"]
+
+    try:
+        cards.find_character_card("jane_doe.sims4.look", home)
+        raise AssertionError("Expected FileNotFoundError for .sims4.look file")
+    except FileNotFoundError:
+        pass
+
+    card = cards.find_character_card("jane_doe", home)
+    summary = cards.summarize_character_look(card, home)
+    assert summary["has_saved_look"] is False
+
+
+def test_catalog_age_gender_split_and_body_type_sql_no_starvation(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIMS4_MCP_CACHE_DIR", str(tmp_path / "cache"))
+    records = [
+        # Female YA hair
+        {
+            "record": "casp", "instance": 0xA001, "name": "yfHair_Bob_Black",
+            "body_type": 2, "body_type_name": "hair", "age_gender": 0x2010,
+            "species": 1, "part_flags": 0x0C, "show_in_ui": True, "source": "vanilla:base",
+        },
+        # Male YA hair (must NOT match female YA)
+        {
+            "record": "casp", "instance": 0xA002, "name": "ymHair_Buzz_Black",
+            "body_type": 2, "body_type_name": "hair", "age_gender": 0x1010,
+            "species": 1, "part_flags": 0x0C, "show_in_ui": True, "source": "vanilla:base",
+        },
+        # Female toddler hair (must NOT match female YA)
+        {
+            "record": "casp", "instance": 0xA003, "name": "pfHair_Pigtails_Black",
+            "body_type": 2, "body_type_name": "hair", "age_gender": 0x2002,
+            "species": 1, "part_flags": 0x0C, "show_in_ui": True, "source": "vanilla:base",
+        },
+    ]
+    # Flood with 80 unrelated tops matching "black" to verify body_type SQL pushdown prevents starvation
+    for i in range(80):
+        records.append({
+            "record": "casp", "instance": 0xB000 + i, "name": f"yfTop_BlackShirt_{i}",
+            "body_type": 6, "body_type_name": "top", "age_gender": 0x2010,
+            "species": 1, "part_flags": 0x0C, "show_in_ui": True, "source": "vanilla:base",
+        })
+    catalog.upsert_records(records)
+
+    res = catalog.search_catalog(
+        "black",
+        kind="casp",
+        body_type=2,
+        age_gender=0x2010,
+        exclude_seed=True,
+        human_only=True,
+        ui_only=True,
+        limit=5,
+    )
+    assert [r["id"] for r in res["results"]] == [0xA001]
+
+
+def test_auto_generate_fails_without_writing_empty_look_when_no_casps(tmp_path, monkeypatch):
+    from sims4_mcp.roleplay import cas_generator
+    from sims4_mcp.roleplay.config import RoleplayConfig
+    from sims4_mcp.roleplay.llm_client import DryRunLLMClient
+
+    home = tmp_path / "rp_home"
+    _write_test_card(home, "elena", "Elena Vance")
+    monkeypatch.setenv("SIMS4_MCP_CACHE_DIR", str(tmp_path / "cache"))
+    # Seed ONLY tunings (0 CASP entries)
+    catalog.upsert_records([
+        {
+            "record": "tuning", "kind": "interaction", "instance": 13998, "name": "sim_Chat",
+            "display_name": "Chat", "class_name": "SuperInteraction", "target_type": "sim",
+            "tags": ["Social"], "source": "vanilla",
+        }
+    ])
+
+    card = cards.find_character_card("elena", home)
+    res = asyncio.run(
+        cas_generator.auto_generate_card_look(
+            card,
+            config=RoleplayConfig(),
+            llm=DryRunLLMClient(),
+            home=home,
+        )
+    )
+    assert res["ok"] is False
+    assert res["error"] == "no_casp_catalog"
+    assert not cards.character_look_path("elena", home).exists()
+
+
+def test_bridge_parallel_arrays_outfit_id_real_bodytypes_and_cas_guard(monkeypatch):
+    from sims4_mcp.bridge_mod.sims4_st import state_mutator as mut_mod
+
+    class RealBodyType:
+        HAIR = 2
+        FULL_BODY = 5
+        UPPER_BODY = 6
+        LOWER_BODY = 7
+        SHOES = 8
+        EYE_SHADOW = 30
+        EYE_LINER = 31
+
+    class FakeOutfitCategory:
+        EVERYDAY = 0
+        FORMAL = 1
+
+    class FakeOutfitMsg:
+        def __init__(self, outfit_id=0, category=0, ids=(), btypes=(), shifts=(), objs=(), layers=()):
+            self.outfit_id = int(outfit_id)
+            self.category = int(category)
+            self.parts = types.SimpleNamespace(ids=list(ids))
+            self.body_types_list = types.SimpleNamespace(body_types=list(btypes))
+            self.part_shifts = types.SimpleNamespace(color_shift=list(shifts))
+            self.object_ids = types.SimpleNamespace(object_id=list(objs))
+            self.layer_ids = types.SimpleNamespace(layer_id=list(layers))
+
+    class FakeOutfitListContainer(list):
+        def add(self):
+            item = FakeOutfitMsg()
+            self.append(item)
+            return item
+
+    default_shift = mut_mod._DEFAULT_COLOR_SHIFT
+    stored_outfits: dict[bytes, list[dict]] = {
+        b"init": [{
+            "outfit_id": 500,
+            "category": 0,
+            "ids": [101, 102, 103],
+            "btypes": [2, 6, 7],
+            "shifts": [default_shift + 1, default_shift + 2, default_shift + 3],
+            "objs": [11, 12, 13],
+            "layers": [1, 2, 3],
+        }]
+    }
+
+    class FakeOutfitList:
+        def __init__(self):
+            self.outfits = FakeOutfitListContainer()
+
+        def ParseFromString(self, raw):
+            self.outfits.clear()
+            for o in stored_outfits.get(raw, []):
+                self.outfits.append(
+                    FakeOutfitMsg(o["outfit_id"], o["category"], o["ids"], o["btypes"], o["shifts"], o["objs"], o["layers"])
+                )
+
+        def SerializeToString(self):
+            blob = f"ser_{len(stored_outfits)}".encode("ascii")
+            stored_outfits[blob] = [
+                {
+                    "outfit_id": o.outfit_id,
+                    "category": o.category,
+                    "ids": list(o.parts.ids),
+                    "btypes": list(o.body_types_list.body_types),
+                    "shifts": list(o.part_shifts.color_shift),
+                    "objs": list(o.object_ids.object_id),
+                    "layers": list(o.layer_ids.layer_id),
+                }
+                for o in self.outfits
+            ]
+            return blob
+
+    class FakeSimInfo:
+        sim_id = 3001
+        _base = types.SimpleNamespace(outfits=b"init")
+        dirty_cats: list[int] = []
+        resent: list[str] = []
+
+        def set_outfit_dirty(self, cat):
+            self.dirty_cats.append(int(cat))
+
+        def resend_outfits(self):
+            self.resent.append("outfits")
+
+        def resend_current_outfit(self):
+            self.resent.append("current_outfit")
+
+        def resend_physical_attributes(self):
+            self.resent.append("physical")
+
+    sinfo = FakeSimInfo()
+    services_mod = types.ModuleType("services")
+    services_mod.sim_info_manager = lambda: types.SimpleNamespace(get=lambda k: sinfo if k == 3001 else None)
+    services_mod.client_manager = lambda: types.SimpleNamespace(get_first_client=lambda: types.SimpleNamespace(id=7))
+
+    executed_cmds: list[str] = []
+    sims4_mod = types.ModuleType("sims4")
+    sims4_cmds_mod = types.SimpleNamespace(
+        client_cheat=lambda cmd, cid: executed_cmds.append(f"{cid}:{cmd}")
+    )
+    sims4_mod.commands = sims4_cmds_mod
+
+    cas_pkg = types.ModuleType("cas")
+    # 999999 is invalid (bodytype 0); all other IDs are valid
+    cas_mod = types.SimpleNamespace(
+        get_caspart_bodytype=lambda pid: 0 if int(pid) == 999999 else 2
+    )
+
+    for k, v in {
+        "services": services_mod,
+        "protocolbuffers": types.SimpleNamespace(Outfits_pb2=types.SimpleNamespace(OutfitList=FakeOutfitList)),
+        "sims": types.ModuleType("sims"),
+        "sims.outfits": types.ModuleType("sims.outfits"),
+        "sims.outfits.outfit_enums": types.SimpleNamespace(BodyType=RealBodyType, OutfitCategory=FakeOutfitCategory),
+        "sims4": sims4_mod,
+        "sims4.commands": sims4_cmds_mod,
+        "cas": cas_pkg,
+        "cas.cas": cas_mod,
+    }.items():
+        monkeypatch.setitem(sys.modules, k, v)
+
+    res = mut_mod.apply_sim_appearance_rpc({
+        "sim_id": 3001,
+        "outfits_by_category": {
+            "FORMAL": {
+                "full_body": 5001,
+                "eyeshadow": 3001,
+                "eyeliner": 3101,
+                "hair": 999999,  # invalid CASP -> must be rejected, preserving cloned hair 101!
+            }
+        },
+    })
+    assert res["ok"] is True
+    assert any("invalid_casp hair: 999999" in w for w in res["warnings"])
+    formal = [o for o in stored_outfits[sinfo._base.outfits] if o["category"] == 1][0]
+    assert formal["outfit_id"] > 0
+    assert 101 in formal["ids"] and 999999 not in formal["ids"]
+    assert 30 in formal["btypes"] and 31 in formal["btypes"]
+    assert len(formal["ids"]) == len(formal["btypes"]) == len(formal["shifts"]) == len(formal["objs"]) == len(formal["layers"])
+    assert int(FakeOutfitCategory.FORMAL) in sinfo.dirty_cats
+    assert "physical" in sinfo.resent
+
+    cas_res = mut_mod.open_sim_in_cas({"sim_id": 3001, "full_edit": True})
+    assert cas_res["ok"] is True
+    assert executed_cmds == [
+        "7:testingcheats on",
+        "7:cas.fulleditmode",
+        "7:sims.modify_in_cas_with_householdId 3001",
+    ]
 

@@ -547,8 +547,8 @@ def _slot_name_to_body_type():
         ("wrist_right", ("WRIST_RIGHT",)),
         ("facial_hair", ("FACIAL_HAIR",)),
         ("lipstick", ("LIPS_TICK", "LIPSTICK")),
-        ("eyeshadow", ("EYESHADOW",)),
-        ("eyeliner", ("EYELINER",)),
+        ("eyeshadow", ("EYE_SHADOW", "EYESHADOW")),
+        ("eyeliner", ("EYE_LINER", "EYELINER")),
         ("blush", ("BLUSH",)),
         ("facepaint", ("FACEPAINT",)),
         ("eyebrows", ("EYEBROWS",)),
@@ -957,10 +957,20 @@ def _apply_sim_appearance(sim_info, appearance):
     if appearance.get("genetic_data_b64"):
         try:
             raw_gen = _decode_bytes_b64(appearance["genetic_data_b64"])
-            gen = getattr(sim_info, "genetic_data", None)
-            if raw_gen and gen is not None and hasattr(gen, "MergeFromString"):
-                gen.MergeFromString(raw_gen)
-                applied.append("genetic_data")
+            if raw_gen:
+                gen = getattr(sim_info, "genetic_data", None)
+                if gen is not None and hasattr(gen, "MergeFromString"):
+                    gen.MergeFromString(raw_gen)
+                    applied.append("genetic_data")
+                else:
+                    sim_info.genetic_data = raw_gen
+                    applied.append("genetic_data")
+                resend_gen = getattr(sim_info, "resend_genetic_data", None)
+                if callable(resend_gen):
+                    try:
+                        resend_gen()
+                    except Exception:
+                        pass
         except Exception as exc:
             warnings.append("genetic_data: {}".format(exc))
 
@@ -1034,13 +1044,22 @@ def apply_sim_appearance_rpc(params):
 
     if cas_parts:
         try:
-            applied_slots = _apply_cas_parts(sim_info, cas_parts, outfit_category=target_cat)
+            applied_slots = _apply_cas_parts(
+                sim_info,
+                cas_parts,
+                outfit_category=target_cat,
+                warnings=warnings,
+            )
         except Exception as exc:
             warnings.append("cas_parts: {}".format(exc))
 
     if outfits_by_cat:
         try:
-            applied_outfits = _apply_outfits_by_category(sim_info, outfits_by_cat)
+            applied_outfits = _apply_outfits_by_category(
+                sim_info,
+                outfits_by_cat,
+                warnings=warnings,
+            )
         except Exception as exc:
             warnings.append("outfits_by_category: {}".format(exc))
 
@@ -1098,6 +1117,7 @@ def open_sim_in_cas(params):
 
     try:
         if full_edit:
+            _run_cmd("testingcheats on")
             _run_cmd("cas.fulleditmode")
         _run_cmd("sims.modify_in_cas_with_householdId {}".format(int(sim_info.sim_id)))
     except Exception as exc:
@@ -1110,13 +1130,121 @@ def open_sim_in_cas(params):
     }
 
 
-def _apply_slots_to_outfit_msg(target_outfit, cas_parts_by_slot, slot_map):
+_DEFAULT_COLOR_SHIFT = 4611686018427387904  # 1 << 62 (Outfits_pb2.PartData default)
+
+
+def _is_valid_live_caspart(part_id):
+    """Verify a CASP ID exists in the live game client before equipping it."""
+    try:
+        from cas.cas import get_caspart_bodytype
+    except Exception:
+        return True
+    if not callable(get_caspart_bodytype):
+        return True
+    try:
+        bt = get_caspart_bodytype(int(part_id))
+        if bt is None:
+            return True
+        return int(bt) > 0
+    except Exception:
+        return False
+
+
+def _next_outfit_id(outfits_msg):
+    """Return a unique non-zero outfit_id for Outfits_pb2.OutfitData (required field)."""
+    try:
+        import id_generator
+        gen_fn = getattr(id_generator, "generate_object_id", None)
+        if callable(gen_fn):
+            oid = int(gen_fn())
+            if oid > 0:
+                return oid
+    except Exception:
+        pass
+    max_id = 1000
+    for outfit in outfits_msg.outfits:
+        try:
+            oid = int(getattr(outfit, "outfit_id", 0) or 0)
+            if oid > max_id:
+                max_id = oid
+        except Exception:
+            pass
+    return max_id + 1
+
+
+def _ensure_categories_exist(sim_info, cat_enums):
+    """Let the C++ engine initialize missing outfit categories before protobuf edits."""
+    has_fn = getattr(sim_info, "has_outfit", None)
+    gen_fn = getattr(sim_info, "generate_outfit", None)
+    if not (callable(has_fn) and callable(gen_fn)):
+        return
+    for cat_enum in cat_enums:
+        if cat_enum is None:
+            continue
+        try:
+            if not has_fn((cat_enum, 0)):
+                gen_fn(cat_enum, 0)
+        except Exception:
+            pass
+
+
+def _refresh_sim_visuals(sim_info, modified_cats=None):
+    """Mark modified outfits dirty and push full visual updates to the client."""
+    dirty_fn = getattr(sim_info, "set_outfit_dirty", None)
+    if callable(dirty_fn) and modified_cats:
+        for cat_enum in modified_cats:
+            if cat_enum is None:
+                continue
+            try:
+                dirty_fn(cat_enum)
+            except Exception:
+                pass
+    for method_name in ("resend_outfits", "resend_current_outfit", "resend_physical_attributes"):
+        fn = getattr(sim_info, method_name, None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+
+
+def _apply_slots_to_outfit_msg(target_outfit, cas_parts_by_slot, slot_map, warnings=None):
     from sims.outfits.outfit_enums import BodyType
 
     applied_slots = []
     part_ids = list(target_outfit.parts.ids)
     body_types = list(target_outfit.body_types_list.body_types)
-    pairs = [(pid, bt) for pid, bt in zip(part_ids, body_types)]
+
+    shifts_msg = getattr(target_outfit, "part_shifts", None)
+    shifts_field = getattr(shifts_msg, "color_shift", None) if shifts_msg is not None else None
+    shifts_list = list(shifts_field) if shifts_field is not None else None
+
+    obj_ids_msg = getattr(target_outfit, "object_ids", None)
+    obj_ids_field = getattr(obj_ids_msg, "object_id", None) if obj_ids_msg is not None else None
+    obj_ids_list = list(obj_ids_field) if obj_ids_field is not None else None
+
+    layer_ids_msg = getattr(target_outfit, "layer_ids", None)
+    layer_ids_field = getattr(layer_ids_msg, "layer_id", None) if layer_ids_msg is not None else None
+    layer_ids_list = list(layer_ids_field) if layer_ids_field is not None else None
+
+    pairs = []
+    for idx, (pid, bt) in enumerate(zip(part_ids, body_types)):
+        shift_val = (
+            shifts_list[idx]
+            if (shifts_list is not None and idx < len(shifts_list))
+            else _DEFAULT_COLOR_SHIFT
+        )
+        obj_val = (
+            obj_ids_list[idx]
+            if (obj_ids_list is not None and idx < len(obj_ids_list))
+            else 0
+        )
+        layer_val = (
+            layer_ids_list[idx]
+            if (layer_ids_list is not None and idx < len(layer_ids_list))
+            else 0
+        )
+        pairs.append((pid, bt, shift_val, obj_val, layer_val))
 
     # Normalize keys first so aliases like upper_body/fullbody honor mutual exclusion
     normalized = []
@@ -1127,6 +1255,10 @@ def _apply_slots_to_outfit_msg(target_outfit, cas_parts_by_slot, slot_map):
         if btype is None:
             continue
         pid = _parse_part_id(part_info)
+        if pid is not None and not _is_valid_live_caspart(pid):
+            if warnings is not None:
+                warnings.append("invalid_casp {}: {}".format(norm_name, pid))
+            continue
         normalized.append((norm_name, btype, pid))
         if norm_name == "full_body" and pid is not None:
             has_full_body = True
@@ -1137,23 +1269,36 @@ def _apply_slots_to_outfit_msg(target_outfit, cas_parts_by_slot, slot_map):
     lower_bt = int(getattr(BodyType, "LOWER_BODY", 7))
     full_bt = int(getattr(BodyType, "FULL_BODY", 5))
     if has_full_body:
-        pairs = [(pid, bt) for pid, bt in pairs if bt not in (upper_bt, lower_bt)]
+        pairs = [item for item in pairs if item[1] not in (upper_bt, lower_bt)]
     elif has_top_or_bottom:
-        pairs = [(pid, bt) for pid, bt in pairs if bt != full_bt]
+        pairs = [item for item in pairs if item[1] != full_bt]
 
     for norm_name, btype, pid in normalized:
-        pairs = [(p, b) for p, b in pairs if b != btype]
+        pairs = [item for item in pairs if item[1] != btype]
         if pid is not None:
-            pairs.append((pid, btype))
+            pairs.append((pid, btype, _DEFAULT_COLOR_SHIFT, 0, 0))
             applied_slots.append(norm_name)
         else:
             applied_slots.append("-{}".format(norm_name))
 
     del target_outfit.parts.ids[:]
     del target_outfit.body_types_list.body_types[:]
-    for pid, btype in pairs:
+    if shifts_field is not None:
+        del shifts_field[:]
+    if obj_ids_field is not None:
+        del obj_ids_field[:]
+    if layer_ids_field is not None:
+        del layer_ids_field[:]
+
+    for pid, btype, shift_val, obj_val, layer_val in pairs:
         target_outfit.parts.ids.append(pid)
         target_outfit.body_types_list.body_types.append(btype)
+        if shifts_field is not None:
+            shifts_field.append(shift_val)
+        if obj_ids_field is not None:
+            obj_ids_field.append(obj_val)
+        if layer_ids_field is not None:
+            layer_ids_field.append(layer_val)
 
     return applied_slots
 
@@ -1173,15 +1318,34 @@ def _find_or_create_outfit(outfits_msg, cat_enum):
 
     add_fn = getattr(outfits_msg.outfits, "add", None)
     if callable(add_fn):
+        new_oid = _next_outfit_id(outfits_msg)
         new_outfit = add_fn()
+        new_outfit.outfit_id = int(new_oid)
         new_outfit.category = target_int
         if everyday_outfit is not None:
-            for pid, bt in zip(
-                list(everyday_outfit.parts.ids),
-                list(everyday_outfit.body_types_list.body_types),
-            ):
+            ev_ids = list(everyday_outfit.parts.ids)
+            ev_bts = list(everyday_outfit.body_types_list.body_types)
+            for pid, bt in zip(ev_ids, ev_bts):
                 new_outfit.parts.ids.append(pid)
                 new_outfit.body_types_list.body_types.append(bt)
+
+            ev_shifts = getattr(getattr(everyday_outfit, "part_shifts", None), "color_shift", None)
+            nw_shifts = getattr(getattr(new_outfit, "part_shifts", None), "color_shift", None)
+            if ev_shifts is not None and nw_shifts is not None:
+                for idx in range(len(ev_ids)):
+                    nw_shifts.append(ev_shifts[idx] if idx < len(ev_shifts) else _DEFAULT_COLOR_SHIFT)
+
+            ev_objs = getattr(getattr(everyday_outfit, "object_ids", None), "object_id", None)
+            nw_objs = getattr(getattr(new_outfit, "object_ids", None), "object_id", None)
+            if ev_objs is not None and nw_objs is not None:
+                for idx in range(len(ev_ids)):
+                    nw_objs.append(ev_objs[idx] if idx < len(ev_objs) else 0)
+
+            ev_layers = getattr(getattr(everyday_outfit, "layer_ids", None), "layer_id", None)
+            nw_layers = getattr(getattr(new_outfit, "layer_ids", None), "layer_id", None)
+            if ev_layers is not None and nw_layers is not None:
+                for idx in range(len(ev_ids)):
+                    nw_layers.append(ev_layers[idx] if idx < len(ev_layers) else 0)
         return new_outfit
 
     if everyday_outfit is not None:
@@ -1191,57 +1355,70 @@ def _find_or_create_outfit(outfits_msg, cat_enum):
     return None
 
 
-def _apply_outfits_by_category(sim_info, outfits_by_category):
+def _apply_outfits_by_category(sim_info, outfits_by_category, warnings=None):
     """Apply multi-outfit CASP overrides across EVERYDAY/FORMAL/ATHLETIC/SLEEP/PARTY/SWIMWEAR/HOTWEATHER/COLDWEATHER."""
     if not outfits_by_category:
         return {}
     from protocolbuffers import Outfits_pb2
 
     slot_map = _slot_name_to_body_type()
-    outfits_msg = Outfits_pb2.OutfitList()
-    outfits_msg.ParseFromString(sim_info._base.outfits)
-
-    applied_by_cat = {}
+    resolved_items = []
     for cat_key, slot_dict in outfits_by_category.items():
         if not isinstance(slot_dict, dict) or not slot_dict:
             continue
         cat_enum, cat_name = _resolve_outfit_category_enum(cat_key)
         if cat_enum is None:
             continue
+        resolved_items.append((cat_enum, cat_name, slot_dict))
+
+    if not resolved_items:
+        return {}
+
+    _ensure_categories_exist(sim_info, [item[0] for item in resolved_items])
+
+    outfits_msg = Outfits_pb2.OutfitList()
+    outfits_msg.ParseFromString(sim_info._base.outfits)
+
+    applied_by_cat = {}
+    modified_cats = []
+    for cat_enum, cat_name, slot_dict in resolved_items:
         target_outfit = _find_or_create_outfit(outfits_msg, cat_enum)
         if target_outfit is None:
             continue
-        applied_by_cat[cat_name] = _apply_slots_to_outfit_msg(target_outfit, slot_dict, slot_map)
+        applied_by_cat[cat_name] = _apply_slots_to_outfit_msg(
+            target_outfit,
+            slot_dict,
+            slot_map,
+            warnings=warnings,
+        )
+        modified_cats.append(cat_enum)
 
     if applied_by_cat:
         sim_info._base.outfits = outfits_msg.SerializeToString()
-        sim_info.resend_outfits()
-        sim_info.resend_current_outfit()
+        _refresh_sim_visuals(sim_info, modified_cats)
     return applied_by_cat
 
 
-def _apply_cas_parts(sim_info, cas_parts_by_slot, outfits_by_category=None, outfit_category="EVERYDAY"):
+def _apply_cas_parts(
+    sim_info,
+    cas_parts_by_slot,
+    outfits_by_category=None,
+    outfit_category="EVERYDAY",
+    warnings=None,
+):
     """Apply validated CASP IDs to ``outfit_category`` (default EVERYDAY) and optional multi-outfit dict."""
     if not cas_parts_by_slot and not outfits_by_category:
         return []
     from protocolbuffers import Outfits_pb2
 
     slot_map = _slot_name_to_body_type()
-
-    outfits_msg = Outfits_pb2.OutfitList()
-    outfits_msg.ParseFromString(sim_info._base.outfits)
-
-    applied_slots = []
+    cats_to_ensure = []
+    primary_cat_enum = None
     if cas_parts_by_slot:
-        cat_enum, _cat_name = _resolve_outfit_category_enum(outfit_category or "EVERYDAY")
-        target_outfit = None
-        if cat_enum is not None:
-            target_outfit = _find_or_create_outfit(outfits_msg, cat_enum)
-        elif outfits_msg.outfits:
-            target_outfit = outfits_msg.outfits[0]
-        if target_outfit is not None:
-            applied_slots = _apply_slots_to_outfit_msg(target_outfit, cas_parts_by_slot, slot_map)
-
+        primary_cat_enum, _cat_name = _resolve_outfit_category_enum(outfit_category or "EVERYDAY")
+        if primary_cat_enum is not None:
+            cats_to_ensure.append(primary_cat_enum)
+    extra_items = []
     if outfits_by_category:
         for cat_key, slot_dict in outfits_by_category.items():
             if not isinstance(slot_dict, dict) or not slot_dict:
@@ -1249,13 +1426,45 @@ def _apply_cas_parts(sim_info, cas_parts_by_slot, outfits_by_category=None, outf
             cat_enum, _cat_name = _resolve_outfit_category_enum(cat_key)
             if cat_enum is None:
                 continue
-            target_outfit = _find_or_create_outfit(outfits_msg, cat_enum)
-            if target_outfit is not None:
-                _apply_slots_to_outfit_msg(target_outfit, slot_dict, slot_map)
+            cats_to_ensure.append(cat_enum)
+            extra_items.append((cat_enum, slot_dict))
+
+    _ensure_categories_exist(sim_info, cats_to_ensure)
+
+    outfits_msg = Outfits_pb2.OutfitList()
+    outfits_msg.ParseFromString(sim_info._base.outfits)
+
+    applied_slots = []
+    modified_cats = []
+    if cas_parts_by_slot:
+        target_outfit = None
+        if primary_cat_enum is not None:
+            target_outfit = _find_or_create_outfit(outfits_msg, primary_cat_enum)
+        elif outfits_msg.outfits:
+            target_outfit = outfits_msg.outfits[0]
+        if target_outfit is not None:
+            applied_slots = _apply_slots_to_outfit_msg(
+                target_outfit,
+                cas_parts_by_slot,
+                slot_map,
+                warnings=warnings,
+            )
+            if primary_cat_enum is not None:
+                modified_cats.append(primary_cat_enum)
+
+    for cat_enum, slot_dict in extra_items:
+        target_outfit = _find_or_create_outfit(outfits_msg, cat_enum)
+        if target_outfit is not None:
+            _apply_slots_to_outfit_msg(
+                target_outfit,
+                slot_dict,
+                slot_map,
+                warnings=warnings,
+            )
+            modified_cats.append(cat_enum)
 
     sim_info._base.outfits = outfits_msg.SerializeToString()
-    sim_info.resend_outfits()
-    sim_info.resend_current_outfit()
+    _refresh_sim_visuals(sim_info, modified_cats)
     return applied_slots
 
 
@@ -1365,13 +1574,21 @@ def generate_sim_from_card(blueprint, autonomy_lock=None):
             applied_appearance.extend(app_fields)
             warnings.extend(app_warnings)
         try:
-            applied_slots = _apply_cas_parts(sim_info, blueprint.get("cas_parts_by_slot") or {})
+            applied_slots = _apply_cas_parts(
+                sim_info,
+                blueprint.get("cas_parts_by_slot") or {},
+                warnings=warnings,
+            )
         except Exception as exc:
             warnings.append("cas_parts: {}".format(exc))
         outfits_by_cat = blueprint.get("outfits_by_category") or {}
         if outfits_by_cat:
             try:
-                applied_outfits = _apply_outfits_by_category(sim_info, outfits_by_cat)
+                applied_outfits = _apply_outfits_by_category(
+                    sim_info,
+                    outfits_by_cat,
+                    warnings=warnings,
+                )
             except Exception as exc:
                 warnings.append("outfits_by_category: {}".format(exc))
 

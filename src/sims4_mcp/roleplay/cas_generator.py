@@ -57,10 +57,9 @@ def _card_query_text(card: cards.CharacterCard, style_prompt: str = "") -> str:
         " ".join(card.sidecar.appearance_tags),
         " ".join(card.tags),
         card.description,
-        card.personality,
     ]
     tokens = catalog.tokenize_identifier(" ".join(p for p in parts if p)).split()
-    return " ".join(tokens[:24])
+    return " ".join(tokens[:8])
 
 
 def _merge_hits(dest: list[dict[str, Any]], new_hits: list[dict[str, Any]], allowed_by_id: dict[int, dict[str, Any]], cap: int) -> None:
@@ -79,12 +78,36 @@ def _gather_casp_candidates(
     per_slot_limit: int = 6,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[int, dict[str, Any]]]:
     """Collect age/gender-appropriate CASP candidates per slot from the catalog."""
-    catalog.seed_builtin_fallback_catalog()
+    if catalog.catalog_status()["items"] == 0:
+        catalog.seed_builtin_fallback_catalog()
+    has_real = catalog.real_casp_count() > 0
     ag_mask = cards._age_gender_mask(card.sidecar.age, card.sidecar.gender)
     base_query = _card_query_text(card, style_prompt)
 
     candidates_by_slot: dict[str, list[dict[str, Any]]] = {}
     allowed_by_id: dict[int, dict[str, Any]] = {}
+
+    def _query_slot(
+        query_text: str,
+        btype: int,
+        *,
+        outfit_category: str | None = None,
+        limit: int = per_slot_limit,
+        use_age_gender: bool = True,
+        ui_only: bool = has_real,
+    ) -> list[dict[str, Any]]:
+        res = catalog.search_catalog(
+            query_text,
+            kind="casp",
+            body_type=btype,
+            outfit_category=outfit_category,
+            age_gender=ag_mask if use_age_gender else None,
+            exclude_seed=has_real,
+            human_only=has_real,
+            ui_only=ui_only,
+            limit=limit,
+        )
+        return res.get("results") or []
 
     for slot in _BASE_SLOTS + _CLOTHING_SLOTS:
         btype = cards.BODY_TYPE_SLOTS[slot]
@@ -92,29 +115,35 @@ def _gather_casp_candidates(
         bucket: list[dict[str, Any]] = []
 
         q = f"{slot} {base_query}".strip() if base_query else slot
-        res = catalog.search_catalog(q, kind="casp", body_type=btype, age_gender=ag_mask, limit=per_slot_limit)
-        _merge_hits(bucket, res.get("results") or [], allowed_by_id, cap)
+        _merge_hits(bucket, _query_slot(q, btype), allowed_by_id, cap)
 
         if not bucket:
-            res = catalog.search_catalog(slot, kind="casp", body_type=btype, age_gender=ag_mask, limit=per_slot_limit)
-            _merge_hits(bucket, res.get("results") or [], allowed_by_id, cap)
+            _merge_hits(bucket, _query_slot(slot, btype), allowed_by_id, cap)
+
+        if not bucket and has_real:
+            _merge_hits(bucket, _query_slot(slot, btype, ui_only=False), allowed_by_id, cap)
 
         if not bucket:
-            res = catalog.search_catalog(slot, kind="casp", body_type=btype, limit=per_slot_limit)
-            _merge_hits(bucket, res.get("results") or [], allowed_by_id, cap)
+            _merge_hits(bucket, _query_slot(slot, btype, use_age_gender=False, ui_only=False), allowed_by_id, cap)
 
         if slot in _CLOTHING_SLOTS:
             for cat in _NON_EVERYDAY_CATEGORIES:
                 cat_low = cat.lower()
-                cres = catalog.search_catalog(
+                cres = _query_slot(
                     f"{slot} {cat_low}".strip(),
-                    kind="casp",
-                    body_type=btype,
+                    btype,
                     outfit_category=cat_low,
-                    age_gender=ag_mask,
                     limit=2,
                 )
-                _merge_hits(bucket, cres.get("results") or [], allowed_by_id, cap + 6)
+                if not cres and has_real:
+                    cres = _query_slot(
+                        f"{slot} {cat_low}".strip(),
+                        btype,
+                        outfit_category=cat_low,
+                        limit=2,
+                        ui_only=False,
+                    )
+                _merge_hits(bucket, cres, allowed_by_id, cap + 6)
 
         if bucket:
             candidates_by_slot[slot] = bucket
@@ -457,6 +486,19 @@ async def auto_generate_card_look(
         card,
         style_prompt,
     )
+    if not candidates_by_slot:
+        return {
+            "ok": False,
+            "error": "no_casp_catalog",
+            "message": (
+                "No CASP parts are indexed in catalog_index.db. "
+                "Run rebuild_catalog_index(run_extractor=True, include_vanilla=True, background=True) "
+                "to index vanilla and Mods CAS parts first."
+            ),
+            "card_id": card.card_id,
+            "warnings": [],
+        }
+
     fallback = _heuristic_select_look(card, candidates_by_slot, style_prompt)
 
     used_llm = False
@@ -516,6 +558,19 @@ async def auto_generate_card_look(
                     warnings.append("LLM returned non-JSON output; used catalog heuristic fallback.")
             except Exception as exc:  # noqa: BLE001
                 warnings.append(f"LLM stylist call failed ({type(exc).__name__}: {exc}); used catalog fallback.")
+
+    if not (chosen.get("cas_parts_by_slot") or {}) and not (chosen.get("outfits_by_category") or {}):
+        return {
+            "ok": False,
+            "error": "no_casp_catalog",
+            "message": (
+                "No CASP parts are indexed in catalog_index.db. "
+                "Run rebuild_catalog_index(run_extractor=True, include_vanilla=True, background=True) "
+                "to index vanilla and Mods CAS parts first."
+            ),
+            "card_id": card.card_id,
+            "warnings": warnings,
+        }
 
     appearance_patch: dict[str, Any] = {}
     if chosen.get("physique"):
