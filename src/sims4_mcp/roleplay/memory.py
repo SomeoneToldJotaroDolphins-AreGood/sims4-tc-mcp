@@ -6,6 +6,7 @@ import json
 import re
 import tomllib
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -52,6 +53,11 @@ class TurnRecord(BaseModel):
     actions: list[dict] = Field(default_factory=list)
     mutations: list[dict] = Field(default_factory=list)
     router_tier: str = ""
+    model_used: str = ""
+    action_model: str = ""
+    action_error: str = ""
+    action_status: str = ""
+    router_summary: dict[str, Any] = Field(default_factory=dict)
 
 
 def load_director_preset(preset_id: str, home: Path | str | None = None) -> DirectorPreset:

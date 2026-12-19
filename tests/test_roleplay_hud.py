@@ -20,8 +20,10 @@ from sims4_mcp.roleplay.daemon import RoleplayDaemon
 from sims4_mcp.roleplay.hud import (
     HUDClient,
     _build_hud_app_and_window,
+    build_action_trace_entry,
     filter_model_dicts,
     format_action_summary,
+    format_live_sim_queue_line,
     format_model_pill_label,
     format_roleplay_pango,
     format_sim_label,
@@ -1074,4 +1076,266 @@ def test_hud_client_auto_generate_look_payload(monkeypatch):
         },
         90.0,
     )]
+
+
+def test_action_tracker_pure_helpers():
+    # Float rounding + delta + named buff + mood + fallback/adapted/skipped/failed badges
+    summary_fb = format_action_summary(
+        [
+            {
+                "sim_id": 1001,
+                "fallback_gesture": "sim_Chat",
+                "fallback_used": True,
+                "status": "fallback_queued",
+            },
+            {
+                "sim_id": 2001,
+                "affordance": "seating_Sit",
+                "target_object": "Modern Sofa",
+                "adapted": True,
+                "status": "queued",
+            },
+            {
+                "sim_id": 2001,
+                "status": "skipped_duplicate_social",
+            },
+        ],
+        [
+            {
+                "relationships": {"friendship": 8.399999999999, "romance": 4.0},
+                "relationship_deltas": {"friendship": 3, "romance": 4},
+                "mood_requested": "flirty",
+                "buffs_added": [10655],
+                "buff_names_added": ["Happy Conversation"],
+            }
+        ],
+    )
+    assert "fallback:sim_Chat" in summary_fb
+    assert "~seating_Sit@Modern Sofa" in summary_fb
+    assert "skipped:dup_social" in summary_fb
+    assert "friendship: 8.4 (+3)" in summary_fb
+    assert "8.399999999999" not in summary_fb
+    assert "mood:flirty" in summary_fb
+    assert "+buff Happy Conversation" in summary_fb
+
+    # Live Sim queue formatting
+    active_line = format_live_sim_queue_line(
+        {
+            "sim_id": 1001,
+            "name": "Alex",
+            "mood": "Mood_Happy",
+            "posture": "Standing",
+            "friendship": 10.0,
+            "running_interactions": ["sim_Chat"],
+            "autonomy_held": True,
+        },
+        is_active=True,
+    )
+    assert "Alex [You]" in active_line
+    assert "Happy" in active_line
+    assert "Friend" not in active_line
+    assert "Lock: ON" in active_line
+    assert "Queue: sim_Chat" in active_line
+
+    target_line = format_live_sim_queue_line(
+        {
+            "sim_id": 2001,
+            "name": "Jane Doe",
+            "mood": "Mood_Flirty",
+            "posture": "Seated",
+            "friendship": 8.399999999999,
+            "romance": 12.0,
+            "running_interactions": [],
+        },
+        is_active=False,
+    )
+    assert "Friend 8.4" in target_line
+    assert "Rom 12.0" in target_line
+    assert "Queue: idle" in target_line
+
+    # Trace entries across key statuses + unsigned 64-bit IDs
+    trace_fb = build_action_trace_entry(
+        turn_index=1,
+        speaker="Jane Doe",
+        player_text="*I hug her*",
+        actions=[
+            {
+                "sim_id": 0x8000000000001234,
+                "sim_name": "Alex",
+                "target_sim_id": 0xF000000000005678,
+                "target_sim_name": "Jane Doe",
+                "requested_affordance_id": 316225,
+                "requested_display_name": "Warm Hug",
+                "fallback_affordance_id": 13998,
+                "fallback_affordance": "sim_Chat",
+                "fallback_gesture": "sim_Chat",
+                "fallback_reason": "mixer_test_failed",
+                "status": "fallback_queued",
+                "fallback_used": True,
+            }
+        ],
+        mutations=[
+            {
+                "sim_id": 0xF000000000005678,
+                "sim_name": "Jane Doe",
+                "relationships": {"friendship": 8.399999999999},
+                "relationship_deltas": {"friendship": 3},
+                "mood_requested": "happy",
+                "current_mood": "Mood_Happy",
+                "buffs_added": [10655],
+                "buff_names_added": ["Happy Conversation"],
+                "buffs_missing": [999999],
+            }
+        ],
+        router_decision={"interaction_type": "physical_scene", "recommended_tier": "standard", "action_cues": ["hug her"]},
+        action_model="jev-systemone",
+        elapsed_ms=420,
+    )
+    assert trace_fb["status"] == "fallback"
+    assert trace_fb["status_level"] == "warning"
+    assert "Friendship: 8.4 (+3)" in trace_fb["plain_tooltip"]
+    assert "-100 to +100" in trace_fb["plain_tooltip"]
+    assert "mixer_test_failed" in trace_fb["plain_tooltip"]
+    assert "missing buff IDs 999999" in trace_fb["plain_tooltip"]
+
+    trace_gated = build_action_trace_entry(
+        turn_index=2,
+        speaker="Jane Doe",
+        router_decision={"interaction_type": "casual_banter", "recommended_tier": "cheap", "gate_skipped": True},
+        action_gate_skipped=True,
+    )
+    assert trace_gated["status"] == "skipped_by_router"
+    assert "gated" in trace_gated["router_summary"]
+
+    trace_err = build_action_trace_entry(
+        turn_index=3,
+        speaker="Jane Doe",
+        action_error="TimeoutError: request timed out",
+    )
+    assert trace_err["status"] == "error"
+    assert trace_err["status_level"] == "error"
+
+
+def test_gtk_hud_action_tracker_drawer_and_chip_click(gtk_offscreen):
+    pump = gtk_offscreen
+
+    class _TrackerFakeClient:
+        def status(self):
+            return {"ok": True, "connected": True}
+
+        def history(self, limit=12):
+            return {"ok": True, "turns": []}
+
+        def scene(self, radius=16.0):
+            return {
+                "ok": True,
+                "connected": True,
+                "active_character": "jane_doe",
+                "characters": ["jane_doe"],
+                "scene": {
+                    "lot": {"name": "Park", "sim_time_hhmm": "14:00"},
+                    "sims": [
+                        {
+                            "sim_id": 1001,
+                            "name": "Alex",
+                            "mood": "Mood_Happy",
+                            "posture": "Standing",
+                            "running_interactions": ["sim_Chat"],
+                            "autonomy_held": True,
+                        },
+                        {
+                            "sim_id": 2001,
+                            "name": "Jane Doe",
+                            "mood": "Mood_Flirty",
+                            "posture": "Standing",
+                            "friendship": 8.399999999999,
+                            "romance": 4.0,
+                            "running_interactions": [],
+                        },
+                    ],
+                },
+            }
+
+        def chat(self, text, **_kw):
+            return {
+                "ok": True,
+                "speaker_name": "Jane Doe",
+                "reply_text": "Hey there! *smiles*",
+                "model_used": "deepseek/deepseek-chat-v3",
+                "action_model_used": "jev-systemone",
+                "action_status": "fallback",
+                "elapsed_ms": 250,
+                "router_decision": {"interaction_type": "physical_scene", "recommended_tier": "standard"},
+                "actions_dispatched": [
+                    {
+                        "sim_id": 1001,
+                        "sim_name": "Alex",
+                        "target_sim_id": 2001,
+                        "target_sim_name": "Jane Doe",
+                        "requested_affordance_id": 316225,
+                        "requested_display_name": "Warm Hug",
+                        "fallback_gesture": "sim_Chat",
+                        "fallback_reason": "test_failed",
+                        "status": "fallback_queued",
+                        "fallback_used": True,
+                    }
+                ],
+                "mutations_applied": [
+                    {
+                        "sim_id": 2001,
+                        "sim_name": "Jane Doe",
+                        "relationships": {"friendship": 8.399999999999},
+                        "relationship_deltas": {"friendship": 3},
+                        "buffs_added": [10655],
+                        "buff_names_added": ["Happy Conversation"],
+                    }
+                ],
+            }
+
+    _app, win = _build_hud_app_and_window(_TrackerFakeClient())  # type: ignore[arg-type]
+    try:
+        assert win.is_tracker_visible is False
+        deadline = time.monotonic() + 3.0
+        while win.target_combo.get_model().get_n_items() < 2 and time.monotonic() < deadline:
+            pump()
+            time.sleep(0.02)
+
+        win.input_box.set_text("*I hug her*")
+        win._send_chat()
+        deadline = time.monotonic() + 3.0
+        while not win._action_traces and time.monotonic() < deadline:
+            pump()
+            time.sleep(0.02)
+        pump()
+
+        assert len(win._action_traces) == 1
+        assert win._action_traces[0]["status"] == "fallback"
+        assert "8.4" in win._action_traces[0]["plain_tooltip"]
+        assert "8.399999999999" not in win._action_traces[0]["plain_tooltip"]
+
+        # Toggle tracker open/closed via API and header button
+        win.toggle_action_tracker(True)
+        pump()
+        assert win.is_tracker_visible is True
+        assert win.tracker_btn.get_active() is True
+
+        # Collapse hides both transcript and tracker revealer cleanly
+        win.toggle_collapsed()
+        pump()
+        assert win.transcript_scroll.get_visible() is False
+        assert win.tracker_revealer.get_visible() is False
+
+        win.toggle_collapsed()
+        pump()
+        assert win.transcript_scroll.get_visible() is True
+        assert win.tracker_revealer.get_visible() is True
+
+        # Clear button resets traces
+        win._clear_action_traces()
+        pump()
+        assert win._action_traces == []
+    finally:
+        win.close()
+        pump()
+
 
