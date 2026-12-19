@@ -105,6 +105,16 @@ def test_hud_pure_helpers():
     assert select_default_target_sim([sims[0]], 1001) == 1001
     assert select_default_target_sim([], 1001) is None
 
+    sims_multi = [
+        {"sim_id": 1001, "name": "Nova Curious", "mood": "Mood_Happy"},
+        {"sim_id": 2002, "name": "Alex Solano", "mood": "Mood_Fine"},
+        {"sim_id": 3003, "name": "Jane Doe", "mood": "Mood_Flirty"},
+    ]
+    assert select_default_target_sim(sims_multi, 1001, preferred_name="Jane Doe") == 3003
+    assert select_default_target_sim(sims_multi, 1001, preferred_sim_id=3003) == 3003
+    assert select_default_target_sim(sims_multi, 1001, preferred_sim_id=9999, preferred_name="Jane") == 3003
+    assert select_default_target_sim(sims_multi, 1001, preferred_sim_id=1001) == 2002
+
     summary = format_action_summary(
         [{"fallback_gesture": "smile", "status": "queued"}],
         [{"relationships": {"friendship": 37.0}, "buffs_added": [12837]}],
@@ -762,3 +772,77 @@ def test_hud_main_attach_direct_skips_config(monkeypatch):
     rc = hud_mod.main(["--attach-direct", "--host", "127.0.0.1", "--control-port", "45799"])
     assert rc == 0
     assert seen == {"host": "127.0.0.1", "control_port": 45799, "token": "secret"}
+
+
+def test_gtk_hud_spawn_autoselect_and_departed_target_fallback(gtk_offscreen):
+    pump = gtk_offscreen
+
+    class _FakeHUDClient:
+        def __init__(self) -> None:
+            self.scene_data = {
+                "ok": True,
+                "connected": True,
+                "profile": "nanogpt_balanced",
+                "ui_mode": "hud",
+                "active_character": "jane_doe",
+                "active_character_name": "Jane Doe",
+                "bound_target_sim_id": None,
+                "characters": ["jane_doe"],
+                "profiles": ["nanogpt_balanced"],
+                "providers": {"nanogpt": {"protocol": "openai", "base_url": "https://nano-gpt.com/api/v1", "has_key": True}},
+                "active_tiers": {},
+                "scene": {
+                    "ok": True,
+                    "lot": {"name": "Streamlet Single", "sim_time_hhmm": "12:00"},
+                    "sims": [
+                        {"sim_id": 1001, "name": "Nova Curious", "mood": "Mood_Happy"},
+                        {"sim_id": 2002, "name": "Alex Solano", "mood": "Mood_Fine"},
+                    ],
+                },
+            }
+
+        def history(self, **_kw) -> dict:
+            return {"ok": True, "turns": []}
+
+        def scene(self, radius: float = 16.0) -> dict:
+            return self.scene_data
+
+        def spawn_card(self, card_id=None) -> dict:
+            return {"ok": True, "sim_id": 3003, "full_name": "Jane Doe"}
+
+    fake_client = _FakeHUDClient()
+    _app, win = _build_hud_app_and_window(fake_client)  # type: ignore[arg-type]
+    try:
+        deadline = time.monotonic() + 3.0
+        while win.target_combo.get_model().get_n_items() < 2 and time.monotonic() < deadline:
+            pump()
+            time.sleep(0.02)
+
+        assert win._active_sim_id == 1001
+        assert win._selected_target_sim_id() == 2002
+
+        # Spawn Jane Doe (3003) -> preferred target set to 3003, auto-selected once instanced
+        win._on_spawn_done({"ok": True, "sim_id": 3003, "full_name": "Jane Doe"}, "Spawned jane_doe")
+        assert win._preferred_target_sim_id == 3003
+
+        fake_client.scene_data["bound_target_sim_id"] = 3003
+        fake_client.scene_data["scene"]["sims"] = [
+            {"sim_id": 1001, "name": "Nova Curious", "mood": "Mood_Happy"},
+            {"sim_id": 2002, "name": "Alex Solano", "mood": "Mood_Fine"},
+            {"sim_id": 3003, "name": "Jane Doe", "mood": "Mood_Flirty"},
+        ]
+        win._on_scene(fake_client.scene_data)
+        assert win._selected_target_sim_id() == 3003
+
+        # If Jane departs, fall back to Alex (2002), never [You] (1001)
+        fake_client.scene_data["bound_target_sim_id"] = None
+        fake_client.scene_data["scene"]["sims"] = [
+            {"sim_id": 1001, "name": "Nova Curious", "mood": "Mood_Happy"},
+            {"sim_id": 2002, "name": "Alex Solano", "mood": "Mood_Fine"},
+        ]
+        win._on_scene(fake_client.scene_data)
+        assert win._selected_target_sim_id() == 2002
+    finally:
+        win.close()
+        pump()
+

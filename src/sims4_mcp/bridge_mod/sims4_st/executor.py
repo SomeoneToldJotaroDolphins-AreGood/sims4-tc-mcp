@@ -158,6 +158,202 @@ def _restore_sim_need_decay(sim_info, frozen_stat_types):
                 comm.send_commodity_progress_msg()
 
 
+_LEAVE_SUBSTRINGS = (
+    "leave_lot",
+    "leavelot",
+    "npc_leave",
+    "gohome",
+    "leave_now",
+    "walkby_leave",
+    "saygoodbye",
+)
+
+
+def _is_npc_sim_info(sim_info):
+    if sim_info is None:
+        return False
+    if getattr(sim_info, "is_selectable", False) is True:
+        return False
+    if getattr(sim_info, "is_npc", True) is False:
+        return False
+    return True
+
+
+def _is_leave_interaction(si, leave_tags=None):
+    aff = getattr(si, "affordance", None)
+    aname = str(getattr(aff, "__name__", "") or getattr(si, "__name__", "") or "").lower()
+    for sub in _LEAVE_SUBSTRINGS:
+        if sub in aname:
+            return True
+    if leave_tags:
+        for obj in (si, aff):
+            if obj is None:
+                continue
+            get_tags = getattr(obj, "get_tags", None)
+            if callable(get_tags):
+                try:
+                    tags = get_tags() or ()
+                    for tag in tags:
+                        if tag in leave_tags:
+                            return True
+                except Exception:
+                    pass
+    return False
+
+
+def _cancel_leave_interactions(sim):
+    if sim is None:
+        return 0
+    leave_tags = None
+    try:
+        import services
+        sit_mgr_fn = getattr(services, "get_zone_situation_manager", None)
+        if callable(sit_mgr_fn):
+            sit_mgr = sit_mgr_fn()
+            if sit_mgr is not None:
+                leave_tags = getattr(sit_mgr, "LEAVE_INTERACTION_TAGS", None)
+    except Exception:
+        pass
+    finishing_type = 0
+    try:
+        from interactions.interaction_finisher import FinishingType
+        finishing_type = FinishingType.SITUATIONS
+    except Exception:
+        pass
+    cancelled = 0
+    try:
+        interactions = list(sim.get_all_running_and_queued_interactions() or ())
+    except Exception:
+        return 0
+    for si in interactions:
+        if not _is_leave_interaction(si, leave_tags=leave_tags):
+            continue
+        cancel_fn = getattr(si, "cancel", None)
+        if callable(cancel_fn):
+            try:
+                cancel_fn(finishing_type, cancel_reason_msg="Sims4ST keep in scene")
+                cancelled += 1
+            except Exception:
+                pass
+    return cancelled
+
+
+def _ensure_visit_situation(sim_info, tracked_situation_id=None):
+    if not _is_npc_sim_info(sim_info):
+        return None
+    try:
+        import services
+        sit_mgr_fn = getattr(services, "get_zone_situation_manager", None)
+        if not callable(sit_mgr_fn):
+            return tracked_situation_id
+        sit_mgr = sit_mgr_fn()
+        if sit_mgr is None:
+            return tracked_situation_id
+
+        sim = sim_info.get_sim_instance() if hasattr(sim_info, "get_sim_instance") else None
+        leave_sit_id = getattr(sit_mgr, "_leave_situation_id", -1)
+        existing_keep_id = None
+        if sim is not None:
+            _cancel_leave_interactions(sim)
+            if hasattr(sit_mgr, "get_situations_sim_is_in"):
+                try:
+                    situations = list(sit_mgr.get_situations_sim_is_in(sim) or ())
+                except Exception:
+                    situations = []
+                for sit in situations:
+                    sid = getattr(sit, "id", None)
+                    sname = type(sit).__name__.lower()
+                    is_leave_or_walkby = (
+                        "leave" in sname
+                        or "walkby" in sname
+                        or (sid is not None and sid == leave_sit_id)
+                    )
+                    if is_leave_or_walkby:
+                        if sid is not None and hasattr(sit_mgr, "remove_sim_from_situation"):
+                            try:
+                                sit_mgr.remove_sim_from_situation(sim, sid)
+                            except Exception:
+                                pass
+                    elif sid is not None:
+                        if tracked_situation_id is not None and sid == tracked_situation_id:
+                            existing_keep_id = sid
+                        elif existing_keep_id is None:
+                            existing_keep_id = sid
+
+        if existing_keep_id is not None:
+            return existing_keep_id
+
+        if tracked_situation_id is not None and hasattr(sit_mgr, "get"):
+            try:
+                if sit_mgr.get(tracked_situation_id) is not None:
+                    return tracked_situation_id
+            except Exception:
+                pass
+
+        dur = None
+        try:
+            from date_and_time import TimeSpan
+            dur = TimeSpan.ZERO
+        except Exception:
+            dur = None
+
+        if sim is not None and hasattr(sit_mgr, "create_visit_situation"):
+            try:
+                sit_id = sit_mgr.create_visit_situation(sim, duration_override=dur)
+            except TypeError:
+                sit_id = sit_mgr.create_visit_situation(sim)
+            if sit_id:
+                return sit_id
+
+        visit_type = getattr(sit_mgr, "DEFAULT_VISIT_SITUATION", None)
+        if visit_type is not None and hasattr(sit_mgr, "create_situation"):
+            from situations.situation_guest_list import (
+                SituationGuestInfo,
+                SituationGuestList,
+                SituationInvitationPurpose,
+            )
+            guest_list = SituationGuestList(invite_only=True)
+            guest_info = SituationGuestInfo.construct_from_purpose(
+                int(sim_info.sim_id),
+                visit_type.default_job(),
+                SituationInvitationPurpose.INVITED,
+            )
+            guest_list.add_guest_info(guest_info)
+            try:
+                sit_id = sit_mgr.create_situation(
+                    visit_type,
+                    guest_list=guest_list,
+                    user_facing=False,
+                    duration_override=dur,
+                )
+            except TypeError:
+                sit_id = sit_mgr.create_situation(
+                    visit_type,
+                    guest_list=guest_list,
+                    user_facing=False,
+                )
+            if sit_id:
+                return sit_id
+    except Exception:
+        pass
+    return tracked_situation_id
+
+
+def _release_visit_situation(situation_id):
+    if not situation_id:
+        return
+    try:
+        import services
+        sit_mgr_fn = getattr(services, "get_zone_situation_manager", None)
+        if not callable(sit_mgr_fn):
+            return
+        sit_mgr = sit_mgr_fn()
+        if sit_mgr is not None and hasattr(sit_mgr, "destroy_situation_by_id"):
+            sit_mgr.destroy_situation_by_id(situation_id)
+    except Exception:
+        pass
+
+
 class SceneAutonomyLock(object):
     """Holds ONLY participating roleplay Sims in LIMITED_ONLY autonomy temporarily."""
 
@@ -166,6 +362,7 @@ class SceneAutonomyLock(object):
         self.freeze_needs = bool(freeze_needs)
         self.need_fill_interval_s = float(need_fill_interval_s)
         self._locks = {}  # sim_id -> (expire_ts, prev_autonomy_state, frozen_stat_types)
+        self._visit_situations = {}  # sim_id -> situation_id
         self._last_need_fill_ts = 0.0
 
     def is_locked(self, sim_id):
@@ -215,6 +412,18 @@ class SceneAutonomyLock(object):
         except Exception:
             pass
 
+    def _ensure_npc_stay(self, sid):
+        try:
+            sinfo = self._sim_info(sid)
+            if sinfo is None:
+                return None
+            sit_id = _ensure_visit_situation(sinfo, self._visit_situations.get(sid))
+            if sit_id is not None:
+                self._visit_situations[sid] = sit_id
+            return sit_id
+        except Exception:
+            return self._visit_situations.get(sid)
+
     def lock_sim(self, sim_id, seconds=None):
         sid = int(sim_id)
         dur = int(seconds) if seconds is not None else self.default_seconds
@@ -224,6 +433,7 @@ class SceneAutonomyLock(object):
             _, prev_state, frozen = self._locks[sid]
             updated_frozen = self._apply_need_protection(sid, frozen)
             self._locks[sid] = (expire, prev_state, updated_frozen)
+            self._ensure_npc_stay(sid)
             return True
         prev_state = None
         try:
@@ -244,11 +454,15 @@ class SceneAutonomyLock(object):
             self._last_need_fill_ts = now_ts
         frozen = self._apply_need_protection(sid)
         self._locks[sid] = (expire, prev_state, frozen)
+        self._ensure_npc_stay(sid)
         return True
 
     def unlock_sim(self, sim_id):
         sid = int(sim_id)
         entry = self._locks.pop(sid, None)
+        sit_id = self._visit_situations.pop(sid, None)
+        if sit_id is not None:
+            _release_visit_situation(sit_id)
         if entry is None:
             return False
         _, prev_state, frozen = entry
@@ -280,7 +494,7 @@ class SceneAutonomyLock(object):
             return 0
         now_ts = time.monotonic() if now is None else float(now)
         self.sweep_expired(now=now_ts)
-        if not self.freeze_needs or not self._locks:
+        if not self._locks:
             return 0
         if now_ts - self._last_need_fill_ts < self.need_fill_interval_s:
             return 0
@@ -288,8 +502,10 @@ class SceneAutonomyLock(object):
         refreshed = 0
         for sid, entry in list(self._locks.items()):
             expire, prev_state, frozen = entry
-            updated_frozen = self._apply_need_protection(sid, frozen)
-            self._locks[sid] = (expire, prev_state, updated_frozen)
+            if self.freeze_needs:
+                updated_frozen = self._apply_need_protection(sid, frozen)
+                self._locks[sid] = (expire, prev_state, updated_frozen)
+            self._ensure_npc_stay(sid)
             refreshed += 1
         return refreshed
 
@@ -383,6 +599,13 @@ def _find_host_social_si(sim, target_sim):
         sg = getattr(si, "social_group", None)
         if sg is not None and target_sim in sg:
             return si
+        si_target = getattr(si, "target", None)
+        si_target_sim = getattr(si, "target_sim", None)
+        if si_target is target_sim or si_target_sim is target_sim:
+            aff = getattr(si, "affordance", None)
+            gid = int(getattr(aff, "guid64", 0) or 0)
+            if gid == SIM_CHAT_AFFORDANCE_ID or "social" in type(si).__name__.lower():
+                return si
     return None
 
 
@@ -431,27 +654,29 @@ def _push_mixer_on_host(host_si, affordance, target, context):
     return False, _reject_reason(res, "mixer_rejected")
 
 
-def _candidate_targets(target, affordance):
+def _candidate_targets(target, affordance, claimed_parts=None):
     parts = getattr(target, "parts", None)
     if not parts:
         return [target]
+    claimed = claimed_parts or set()
     preferred = []
     other_free = []
-    fallback_busy = []
+    claimed_or_busy = []
     for p in parts:
         is_dis = getattr(p, "is_disabled", None)
         if callable(is_dis) and is_dis():
             continue
         in_use = bool(getattr(p, "in_use", False))
+        is_claimed = id(p) in claimed
         supports = getattr(p, "supports_affordance", None)
         is_sup = bool(supports(affordance)) if callable(supports) else True
-        if not in_use and is_sup:
+        if not in_use and not is_claimed and is_sup:
             preferred.append(p)
-        elif not in_use:
+        elif not in_use and not is_claimed:
             other_free.append(p)
         else:
-            fallback_busy.append(p)
-    ordered = preferred + other_free + [target] + fallback_busy
+            claimed_or_busy.append(p)
+    ordered = preferred + other_free + [target] + claimed_or_busy
     dedup = []
     seen_ids = set()
     for item in ordered:
@@ -462,14 +687,42 @@ def _candidate_targets(target, affordance):
     return dedup
 
 
-def _push_super_with_parts(sim, affordance, target, context):
+def _push_super_with_parts(sim, affordance, target, context, claimed_parts=None):
     last_reason = None
-    for cand in _candidate_targets(target, affordance):
+    for cand in _candidate_targets(target, affordance, claimed_parts=claimed_parts):
         res = sim.push_super_affordance(affordance, cand, context)
         if res:
+            if claimed_parts is not None and cand is not target:
+                claimed_parts.add(id(cand))
             return True, "queued", None, cand
         last_reason = _reject_reason(res, "push_rejected")
     return False, "failed", last_reason or "push_rejected", target
+
+
+def _is_already_running_on_target(sim, affordance, target):
+    if target is None or getattr(target, "is_sim", False):
+        return False
+    req_gid = int(getattr(affordance, "guid64", 0) or 0)
+    if not req_gid:
+        return False
+    target_set = {id(target)}
+    parts = getattr(target, "parts", None)
+    if parts:
+        for p in parts:
+            target_set.add(id(p))
+    try:
+        interactions = list(sim.get_all_running_and_queued_interactions() or ())
+    except Exception:
+        return False
+    for si in interactions:
+        si_aff = getattr(si, "affordance", None)
+        si_gid = int(getattr(si_aff, "guid64", 0) or 0)
+        if si_gid != req_gid:
+            continue
+        si_target = getattr(si, "target", None)
+        if si_target is not None and id(si_target) in target_set:
+            return True
+    return False
 
 
 def _split_tokens(text):
@@ -597,7 +850,7 @@ def _find_live_object_affordances(sim, target, requested_affordance=None, intent
     return [aff for _, _, aff in scored[:5]]
 
 
-def _dispatch_single(sim, affordance, target, context, kind="auto"):
+def _dispatch_single(sim, affordance, target, context, kind="auto", claimed_parts=None):
     is_super = getattr(affordance, "is_super", True)
     if kind == "mixer" or (kind == "auto" and not is_super):
         host_si = _find_host_social_si(sim, target)
@@ -628,11 +881,20 @@ def _dispatch_single(sim, affordance, target, context, kind="auto"):
                             return True, "mixer_queued", None
                     except Exception:
                         pass
+                    if hasattr(new_host, "push_mixer_interaction"):
+                        try:
+                            mix_res = new_host.push_mixer_interaction(affordance, target=target)
+                            if mix_res:
+                                return True, "mixer_queued", None
+                        except Exception:
+                            pass
                 return True, "mixer_hosted_via_chat", None
             return False, "mixer_failed", _reject_reason(chat_res, "chat_rejected")
         return False, "mixer_failed", "no_social_host"
 
-    ok, status, reason, _used_target = _push_super_with_parts(sim, affordance, target, context)
+    ok, status, reason, _used_target = _push_super_with_parts(
+        sim, affordance, target, context, claimed_parts=claimed_parts
+    )
     return ok, status, reason
 
 
@@ -668,6 +930,8 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None):
     allow_temp_props = getattr(config, "allow_temp_props", True) if config is not None else True
 
     results = []
+    claimed_parts = set()
+    dispatched_social_pairs = set()
     for act in actions or []:
         sim_id = int(act.get("sim_id") or 0)
         sim_info = sim_mgr.get(sim_id)
@@ -688,10 +952,6 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None):
             })
             continue
 
-        if autonomy_lock is not None:
-            autonomy_lock.lock_sim(sim_id)
-
-        affordance = inter_mgr.get(int(aff_id)) if aff_id else None
         target_obj_id = act.get("target_object_id")
         target_obj_tag = act.get("target_object_tag")
 
@@ -701,19 +961,42 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None):
         if target_sim_id:
             tinfo = sim_mgr.get(int(target_sim_id))
             target_sim_obj = tinfo.get_sim_instance() if tinfo is not None else None
+            if target_sim_obj is None:
+                results.append({
+                    "sim_id": sim_id,
+                    "requested_affordance_id": aff_id,
+                    "target_sim_id": int(target_sim_id),
+                    "status": "failed",
+                    "reason": "target_sim_not_instanced",
+                    "fallback_used": False,
+                })
+                continue
             target = target_sim_obj
-        elif target_obj_id or target_obj_tag:
-            target = _find_object_for_action(sim, target_obj_id, target_obj_tag)
-            if target is None and allow_temp_props and act.get("prop_definition_id"):
-                try:
-                    from objects.system import create_object
-                    target = create_object(int(act["prop_definition_id"]))
-                    if target is not None:
-                        target.move_to(translation=sim.position, routing_surface=sim.routing_surface)
-                except Exception:
-                    target = None
-        else:
-            target = sim
+
+        if autonomy_lock is not None:
+            autonomy_lock.lock_sim(sim_id)
+            if target_sim_obj is not None:
+                autonomy_lock.lock_sim(int(target_sim_id))
+
+        _cancel_leave_interactions(sim)
+        if target_sim_obj is not None:
+            _cancel_leave_interactions(target_sim_obj)
+
+        affordance = inter_mgr.get(int(aff_id)) if aff_id else None
+
+        if not target_sim_id:
+            if target_obj_id or target_obj_tag:
+                target = _find_object_for_action(sim, target_obj_id, target_obj_tag)
+                if target is None and allow_temp_props and act.get("prop_definition_id"):
+                    try:
+                        from objects.system import create_object
+                        target = create_object(int(act["prop_definition_id"]))
+                        if target is not None:
+                            target.move_to(translation=sim.position, routing_surface=sim.routing_surface)
+                    except Exception:
+                        target = None
+            else:
+                target = sim
 
         context = _make_context(
             sim,
@@ -726,18 +1009,45 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None):
             target_sim_obj is not None
             and int(getattr(target_sim_obj, "sim_id", 0) or 0) != sim_id
         )
+        social_pair_key = frozenset((sim_id, int(target_sim_id))) if has_other_target_sim else None
         if has_other_target_sim:
+            if social_pair_key in dispatched_social_pairs:
+                results.append({
+                    "sim_id": sim_id,
+                    "requested_affordance_id": aff_id,
+                    "status": "skipped_duplicate_social",
+                    "fallback_used": False,
+                })
+                continue
             target_sinfo = getattr(target_sim_obj, "sim_info", None) or tinfo
             _ensure_has_met(sim_info, target_sinfo)
+
+        if is_obj_target and affordance is not None and _is_already_running_on_target(sim, affordance, target):
+            results.append({
+                "sim_id": sim_id,
+                "affordance_id": int(aff_id),
+                "affordance": getattr(affordance, "__name__", ""),
+                "target_object": _object_name(target),
+                "status": "already_active",
+                "fallback_used": False,
+            })
+            continue
 
         missing_obj = bool((target_obj_id or target_obj_tag) and target is None)
         last_reason = None
         if affordance is not None and not missing_obj:
             ok, status, reason = _dispatch_single(
-                sim, affordance, target, context, kind=act.get("interaction_kind", "auto")
+                sim,
+                affordance,
+                target,
+                context,
+                kind=act.get("interaction_kind", "auto"),
+                claimed_parts=claimed_parts,
             )
             last_reason = reason
             if ok:
+                if social_pair_key is not None:
+                    dispatched_social_pairs.add(social_pair_key)
                 res_entry = {
                     "sim_id": sim_id,
                     "affordance_id": int(aff_id),
@@ -761,7 +1071,7 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None):
                 sim_info=sim_info,
             ):
                 ok_live, status_live, reason_live, _used_cand = _push_super_with_parts(
-                    sim, live_aff, target, context
+                    sim, live_aff, target, context, claimed_parts=claimed_parts
                 )
                 if ok_live:
                     results.append({
@@ -797,8 +1107,11 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None):
                 cand_aff = inter_mgr.get(cid)
                 if cand_aff is None:
                     continue
-                ok, _fb_status, _fb_reason = _dispatch_single(sim, cand_aff, target_sim_obj, context, kind="auto")
+                ok, _fb_status, _fb_reason = _dispatch_single(
+                    sim, cand_aff, target_sim_obj, context, kind="auto", claimed_parts=claimed_parts
+                )
                 if ok:
+                    dispatched_social_pairs.add(social_pair_key)
                     results.append({
                         "sim_id": sim_id,
                         "requested_affordance_id": aff_id,

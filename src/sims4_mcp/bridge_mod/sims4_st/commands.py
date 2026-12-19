@@ -45,6 +45,30 @@ def register_commands():
     def _cmd_spawn(card_id="jane_doe", _connection=None):
         _get_runtime().ipc.send_event("spawn_from_card", {"card_id": str(card_id)})
 
+    @sims4.commands.Command("st.cas", command_type=sims4.commands.CommandType.Live)
+    def _cmd_cas(sim_id=None, _connection=None):
+        from .state_mutator import open_sim_in_cas
+        rt = _get_runtime()
+        target_id = int(sim_id) if sim_id else int(rt.last_target_sim_id or 0)
+        if not target_id:
+            active = services.active_sim_info()
+            target_id = int(active.sim_id) if active is not None else 0
+        res = open_sim_in_cas({"sim_id": target_id, "full_edit": True})
+        output = sims4.commands.CheatOutput(_connection)
+        output("Sims 4-ST open_cas: {}".format(res))
+
+    @sims4.commands.Command("st.savelook", command_type=sims4.commands.CommandType.Live)
+    def _cmd_savelook(card_id="", _connection=None):
+        rt = _get_runtime()
+        target_id = int(rt.last_target_sim_id or 0)
+        if not target_id:
+            active = services.active_sim_info()
+            target_id = int(active.sim_id) if active is not None else 0
+        rt.ipc.send_event("save_look", {
+            "card_id": str(card_id or ""),
+            "sim_id": target_id,
+        })
+
     @sims4.commands.Command("st.end", command_type=sims4.commands.CommandType.Live)
     def _cmd_end(_connection=None):
         _get_runtime().end_scene()

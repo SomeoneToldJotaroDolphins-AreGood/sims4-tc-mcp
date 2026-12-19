@@ -117,8 +117,32 @@ class HUDClient:
             payload["persona_id"] = persona_id
         return self._call("daemon.chat", payload, timeout=90.0)
 
-    def spawn_card(self, card_id: str | None = None) -> dict[str, Any]:
-        return self._call("daemon.spawn_card", {"card_id": card_id} if card_id else {}, timeout=15.0)
+    def spawn_card(self, card_id: str | None = None, *, force_new: bool = False) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if card_id:
+            params["card_id"] = card_id
+        if force_new:
+            params["force_new"] = True
+        return self._call("daemon.spawn_card", params, timeout=15.0)
+
+    def save_look(self, sim_id: int, card_id: str | None = None) -> dict[str, Any]:
+        params: dict[str, Any] = {"sim_id": int(sim_id)}
+        if card_id:
+            params["card_id"] = card_id
+        return self._call("daemon.save_look", params, timeout=15.0)
+
+    def apply_look(self, sim_id: int, card_id: str | None = None) -> dict[str, Any]:
+        params: dict[str, Any] = {"sim_id": int(sim_id)}
+        if card_id:
+            params["card_id"] = card_id
+        return self._call("daemon.apply_look", params, timeout=15.0)
+
+    def open_cas(self, sim_id: int, *, full_edit: bool = True) -> dict[str, Any]:
+        return self._call(
+            "daemon.open_cas",
+            {"sim_id": int(sim_id), "full_edit": bool(full_edit)},
+            timeout=10.0,
+        )
 
     def assign_card(self, card_id: str) -> dict[str, Any]:
         return self._call("daemon.assign_card", {"card_id": card_id}, timeout=5.0)
@@ -193,9 +217,22 @@ def format_sim_label(sim: dict[str, Any], is_active: bool = False) -> str:
     return " ".join(parts)
 
 
-def select_default_target_sim(sims: list[dict[str, Any]], active_sim_id: int | None) -> int | None:
-    """Pick the best default conversation target (preferring a second Sim over self)."""
+def select_default_target_sim(
+    sims: list[dict[str, Any]],
+    active_sim_id: int | None,
+    *,
+    preferred_sim_id: int | None = None,
+    preferred_name: str | None = None,
+) -> int | None:
+    """Pick the best default conversation target (preferring bound/named/other Sim over self)."""
     first_id: int | None = None
+    first_other_id: int | None = None
+    pref_id_int = int(preferred_sim_id) if preferred_sim_id is not None else None
+    pref_name_low = str(preferred_name or "").strip().lower()
+    pref_first = pref_name_low.split()[0] if pref_name_low else ""
+    exact_name_id: int | None = None
+    first_name_id: int | None = None
+
     for sim in sims:
         sid = sim.get("sim_id")
         if sid is None:
@@ -203,8 +240,26 @@ def select_default_target_sim(sims: list[dict[str, Any]], active_sim_id: int | N
         sid_int = int(sid)
         if first_id is None:
             first_id = sid_int
-        if active_sim_id is None or sid_int != int(active_sim_id):
+        is_active = active_sim_id is not None and sid_int == int(active_sim_id)
+        if is_active:
+            continue
+        if first_other_id is None:
+            first_other_id = sid_int
+        if pref_id_int is not None and sid_int == pref_id_int:
             return sid_int
+        if pref_name_low:
+            sname = str(sim.get("name") or "").strip().lower()
+            if sname == pref_name_low and exact_name_id is None:
+                exact_name_id = sid_int
+            elif pref_first and sname.split() and sname.split()[0] == pref_first and first_name_id is None:
+                first_name_id = sid_int
+
+    if exact_name_id is not None:
+        return exact_name_id
+    if first_name_id is not None:
+        return first_name_id
+    if first_other_id is not None:
+        return first_other_id
     return first_id
 
 
@@ -405,6 +460,8 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             self._syncing_ui = False
             self._suppress_search = False
             self._active_sim_id: int | None = None
+            self._preferred_target_sim_id: int | None = None
+            self._user_picked_target: bool = False
             self._expanded_height = 520
             self._poll_source_id: int | None = None
             self._thinking_row: Gtk.Widget | None = None
@@ -503,13 +560,25 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             self.card_combo.set_tooltip_text("Active Character Card")
 
             self.spawn_btn = Gtk.Button()
-            self.spawn_btn.set_tooltip_text("Spawn selected Character Card onto lot")
+            self.spawn_btn.set_tooltip_text("Spawn or reuse selected Character Card on lot")
             if adw_mod is not None:
                 self.spawn_btn.set_child(
                     adw_mod.ButtonContent(icon_name="contact-new-symbolic", label="Spawn")
                 )
             else:
                 self.spawn_btn.set_label("Spawn")
+
+            self.look_btn = Gtk.MenuButton()
+            self.look_btn.add_css_class("flat")
+            self.look_btn.set_tooltip_text("Customize, save, or apply character appearance")
+            if adw_mod is not None:
+                self.look_btn.set_child(
+                    adw_mod.ButtonContent(icon_name="avatar-default-symbolic", label="Look")
+                )
+            else:
+                self.look_btn.set_label("Look")
+            self.look_popover = self._build_look_popover()
+            self.look_btn.set_popover(self.look_popover)
 
             self.end_btn = Gtk.Button(icon_name="edit-clear-all-symbolic")
             self.end_btn.add_css_class("flat")
@@ -518,6 +587,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             self.toolbar_box.append(self.target_combo)
             self.toolbar_box.append(self.card_combo)
             self.toolbar_box.append(self.spawn_btn)
+            self.toolbar_box.append(self.look_btn)
             self.toolbar_box.append(self.end_btn)
 
             if self.toolbar_view is not None:
@@ -585,6 +655,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             self.model_popover.connect("show", self._on_model_popover_shown)
             self.pin_btn.connect("toggled", self._on_pin_toggled)
             self.collapse_btn.connect("clicked", lambda _btn: self.toggle_collapsed())
+            self.target_combo.connect("notify::selected", self._on_target_changed)
             self.card_combo.connect("notify::selected", self._on_card_changed)
             self.spawn_btn.connect("clicked", lambda _btn: self._on_spawn())
             self.end_btn.connect("clicked", lambda _btn: self._on_end_scene())
@@ -614,6 +685,50 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
         def _show_toast(self, message: str, *, timeout: int = 3) -> None:
             if adw_mod is not None and self.toast_overlay is not None:
                 self.toast_overlay.add_toast(adw_mod.Toast(title=message, timeout=timeout))
+
+        def _build_look_popover(self) -> Gtk.Popover:
+            pop = Gtk.Popover()
+            pop.set_has_arrow(True)
+            pop.set_autohide(True)
+
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            box.set_size_request(260, -1)
+            box.set_margin_start(8)
+            box.set_margin_end(8)
+            box.set_margin_top(8)
+            box.set_margin_bottom(8)
+            pop.set_child(box)
+
+            self.look_status_label = Gtk.Label(label="No saved look yet")
+            self.look_status_label.add_css_class("caption")
+            self.look_status_label.add_css_class("dim-label")
+            self.look_status_label.set_xalign(0.0)
+            self.look_status_label.set_wrap(True)
+            box.append(self.look_status_label)
+
+            self.edit_cas_btn = Gtk.Button(label="Edit Target in CAS")
+            self.edit_cas_btn.set_tooltip_text("Open target Sim in Create-a-Sim (full edit mode)")
+            self.edit_cas_btn.connect("clicked", lambda _b: self._on_open_cas())
+            box.append(self.edit_cas_btn)
+
+            self.save_look_btn = Gtk.Button(label="Save Target's Look to Card")
+            self.save_look_btn.add_css_class("suggested-action")
+            self.save_look_btn.set_tooltip_text("Capture target Sim's face, body, skin, voice, and outfits")
+            self.save_look_btn.connect("clicked", lambda _b: self._on_save_look())
+            box.append(self.save_look_btn)
+
+            self.apply_look_btn = Gtk.Button(label="Apply Saved Look to Target")
+            self.apply_look_btn.set_tooltip_text("Overwrite target Sim's look with this card's saved look")
+            self.apply_look_btn.connect("clicked", lambda _b: self._on_apply_look())
+            box.append(self.apply_look_btn)
+
+            self.spawn_new_btn = Gtk.Button(label="Spawn Fresh Copy")
+            self.spawn_new_btn.add_css_class("flat")
+            self.spawn_new_btn.set_tooltip_text("Create a new Sim even if one with the same name exists")
+            self.spawn_new_btn.connect("clicked", lambda _b: (self.look_popover.popdown(), self._on_spawn(force_new=True)))
+            box.append(self.spawn_new_btn)
+
+            return pop
 
         def _build_model_popover(self) -> Gtk.Popover:
             pop = Gtk.Popover()
@@ -1137,21 +1252,60 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
                 idx = cards.index(active_card) if active_card in cards else 0
                 self._set_dropdown_items(self.card_combo, cards, idx)
 
+            look_info = data.get("active_character_look")
+            if isinstance(look_info, dict) and hasattr(self, "look_status_label"):
+                if look_info.get("has_saved_look"):
+                    src_name = str(look_info.get("source_name") or "").strip()
+                    ocount = int(look_info.get("outfit_count") or 0)
+                    if src_name and ocount:
+                        self.look_status_label.set_text(f"Saved look: {src_name} ({ocount} outfits)")
+                    elif src_name:
+                        self.look_status_label.set_text(f"Saved look: {src_name}")
+                    else:
+                        self.look_status_label.set_text("Saved look ready")
+                else:
+                    self.look_status_label.set_text("No saved look — edit in CAS & save")
+
             sims = list(scene.get("sims") or [])
             if sims:
-                if self._active_sim_id is None:
-                    self._active_sim_id = int(sims[0].get("sim_id") or 0) or None
+                first_sid = int(sims[0].get("sim_id") or 0) or None
+                if first_sid is not None:
+                    self._active_sim_id = first_sid
                 prev_target = self._selected_target_sim_id()
                 new_items: list[tuple[int, str]] = []
                 for s in sims:
                     sid = int(s.get("sim_id") or 0)
                     label = format_sim_label(s, is_active=(self._active_sim_id == sid))
                     new_items.append((sid, label))
-                desired = (
-                    prev_target
-                    if prev_target is not None
-                    else select_default_target_sim(sims, self._active_sim_id)
-                )
+                present_ids = {sid for sid, _lbl in new_items}
+                bound_raw = data.get("bound_target_sim_id")
+                bound_sid = int(bound_raw) if bound_raw is not None else None
+                char_name = str(data.get("active_character_name") or "").strip() or None
+
+                if self._preferred_target_sim_id in present_ids and (
+                    self._preferred_target_sim_id != self._active_sim_id or len(new_items) == 1
+                ):
+                    desired = self._preferred_target_sim_id
+                elif (
+                    bound_sid is not None
+                    and bound_sid in present_ids
+                    and bound_sid != self._active_sim_id
+                    and not self._user_picked_target
+                ):
+                    desired = bound_sid
+                elif (
+                    prev_target is not None
+                    and prev_target in present_ids
+                    and prev_target != self._active_sim_id
+                ):
+                    desired = prev_target
+                else:
+                    desired = select_default_target_sim(
+                        sims,
+                        self._active_sim_id,
+                        preferred_sim_id=bound_sid,
+                        preferred_name=char_name,
+                    )
                 sel_idx = 0
                 if desired is not None:
                     for i, (sid, _lbl) in enumerate(new_items):
@@ -1219,6 +1373,14 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             )
             self.refresh_scene()
 
+        def _on_target_changed(self, _dd: Any, _pspec: Any) -> None:
+            if self._syncing_ui:
+                return
+            sid = self._selected_target_sim_id()
+            if sid is not None:
+                self._preferred_target_sim_id = sid
+                self._user_picked_target = True
+
         def _on_card_changed(self, _dd: Any, _pspec: Any) -> None:
             if self._syncing_ui:
                 return
@@ -1230,12 +1392,74 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
 
                 self._spawn_worker(_work)
 
-        def _on_spawn(self) -> None:
+        def _on_spawn_done(self, res: dict[str, Any], ok_msg: str) -> None:
+            if res.get("sim_id"):
+                self._preferred_target_sim_id = int(res["sim_id"])
+                self._user_picked_target = True
+                label = ok_msg
+                if res.get("reused_existing"):
+                    label = f"Reused {res.get('full_name') or 'character'}"
+                self._on_action(res, label)
+
+                def _delayed_refresh() -> bool:
+                    if not self._closed:
+                        self.refresh_scene()
+                    return GLib.SOURCE_REMOVE
+
+                GLib.timeout_add(1500, _delayed_refresh)
+                return
+            self._on_action(res, ok_msg)
+
+        def _on_spawn(self, *, force_new: bool = False) -> None:
             cid = self._selected_card_id()
 
             def _work() -> None:
-                res = self.client.spawn_card(str(cid) if cid else None)
-                self._post_ui(lambda: self._on_action(res, f"Spawned {cid or 'character'}"))
+                res = self.client.spawn_card(str(cid) if cid else None, force_new=force_new)
+                self._post_ui(lambda: self._on_spawn_done(res, f"Spawned {cid or 'character'}"))
+
+            self._spawn_worker(_work)
+
+        def _on_open_cas(self) -> None:
+            if hasattr(self, "look_popover"):
+                self.look_popover.popdown()
+            sid = self._selected_target_sim_id()
+            if not sid:
+                self._show_toast("No target Sim selected")
+                return
+
+            def _work() -> None:
+                res = self.client.open_cas(int(sid), full_edit=True)
+                self._post_ui(lambda: self._on_action(res, "Opened target Sim in CAS"))
+
+            self._spawn_worker(_work)
+
+        def _on_save_look(self) -> None:
+            if hasattr(self, "look_popover"):
+                self.look_popover.popdown()
+            sid = self._selected_target_sim_id()
+            cid = self._selected_card_id()
+            if not sid:
+                self._show_toast("No target Sim selected")
+                return
+
+            def _work() -> None:
+                res = self.client.save_look(int(sid), str(cid) if cid else None)
+                self._post_ui(lambda: self._on_action(res, f"Saved look to {cid or 'card'}"))
+
+            self._spawn_worker(_work)
+
+        def _on_apply_look(self) -> None:
+            if hasattr(self, "look_popover"):
+                self.look_popover.popdown()
+            sid = self._selected_target_sim_id()
+            cid = self._selected_card_id()
+            if not sid:
+                self._show_toast("No target Sim selected")
+                return
+
+            def _work() -> None:
+                res = self.client.apply_look(int(sid), str(cid) if cid else None)
+                self._post_ui(lambda: self._on_action(res, f"Applied saved look to target"))
 
             self._spawn_worker(_work)
 

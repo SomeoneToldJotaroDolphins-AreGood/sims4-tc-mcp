@@ -18,7 +18,14 @@ from ..live_bridge.session_client import (
     set_active_hub,
 )
 from ..tuning import catalog
-from .cards import build_cas_blueprint, find_character_card, list_characters, list_personas
+from .cards import (
+    build_cas_blueprint,
+    find_character_card,
+    list_characters,
+    list_personas,
+    save_character_look,
+    summarize_character_look,
+)
 from .config import RoleplayConfig, init_workspace, load_config, load_env_file, resolve_home, save_config
 from .harness import RoleplayHarness
 from .llm_client import DryRunLLMClient, LLMClient, OpenAICompatClient
@@ -182,15 +189,32 @@ class RoleplayDaemon:
             return self._status_payload()
 
         if method == "daemon.scene":
+            bound_sid = self.harness.get_bound_sim_id(self.config.active_character)
             if self.hub.is_connected:
+                ctx_params: dict[str, Any] = {"radius": float(params.get("radius") or 32.0)}
+                if bound_sid is not None:
+                    ctx_params["target_sim_id"] = int(bound_sid)
                 scene = await self.hub.rpc(
                     "get_scene_context",
-                    {"radius": float(params.get("radius") or 32.0)},
+                    ctx_params,
                     timeout=4.0,
                 )
             else:
                 scene = {"ok": False, "sims": [], "lot": {}}
-            return {**self._status_payload(), "scene": scene}
+            try:
+                active_card = find_character_card(self.config.active_character, self.home)
+                active_char_name = active_card.name
+                active_char_look = summarize_character_look(active_card, self.home)
+            except FileNotFoundError:
+                active_char_name = self.config.active_character
+                active_char_look = {"has_saved_look": False, "source_name": "", "outfit_count": 0, "slots": [], "path": ""}
+            return {
+                **self._status_payload(),
+                "scene": scene,
+                "bound_target_sim_id": bound_sid,
+                "active_character_name": active_char_name,
+                "active_character_look": active_char_look,
+            }
 
         if method == "daemon.chat":
             text = str(params.get("text") or "").strip()
@@ -227,6 +251,7 @@ class RoleplayDaemon:
                     acts_summary = "0"
                 self._log(
                     f"daemon.chat ok elapsed_ms={elapsed_ms:.0f} "
+                    f"target={result.speaker_sim_id} "
                     f"model={result.model_used} action_model={result.action_model_used} "
                     f"reply_len={len(result.reply_text)} "
                     f"tokens={result.usage.get('prompt_tokens', 0)}/{result.usage.get('completion_tokens', 0)} "
@@ -243,10 +268,81 @@ class RoleplayDaemon:
             cid = str(params.get("card_id") or self.config.active_character)
             try:
                 card = find_character_card(cid, self.home)
-                bp = build_cas_blueprint(card, mode=str(params.get("mode") or "spawn"))
+                bp = build_cas_blueprint(
+                    card,
+                    mode=str(params.get("mode") or "spawn"),
+                    home=self.home,
+                    force_new=bool(params.get("force_new", False)),
+                )
             except Exception as exc:  # noqa: BLE001
                 return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-            return await self.hub.rpc("generate_sim_from_card", bp)
+            res = await self.hub.rpc("generate_sim_from_card", bp)
+            if isinstance(res, dict) and res.get("sim_id"):
+                self.harness.bind_card_sim(cid, int(res["sim_id"]))
+            return res
+
+        if method == "daemon.save_look":
+            cid = str(params.get("card_id") or self.config.active_character)
+            sim_id = int(params.get("sim_id") or 0)
+            if not sim_id:
+                return {"ok": False, "error": "missing sim_id"}
+            try:
+                card = find_character_card(cid, self.home)
+            except FileNotFoundError as exc:
+                return {"ok": False, "error": str(exc)}
+            res = await self.hub.rpc("capture_sim_appearance", {"sim_id": sim_id})
+            if not isinstance(res, dict) or not res.get("ok"):
+                return res if isinstance(res, dict) else {"ok": False, "error": "capture_failed"}
+            look_payload = {
+                **dict(res.get("appearance") or {}),
+                "source_sim_id": int(res.get("sim_id") or sim_id),
+                "source_name": str(res.get("full_name") or ""),
+                "outfit_count": int(res.get("outfit_count") or 0),
+            }
+            look_path = save_character_look(
+                card.card_id,
+                look_payload,
+                self.home,
+                look_file=card.sidecar.look_file,
+            )
+            self.harness.bind_card_sim(card.card_id, int(res.get("sim_id") or sim_id))
+            return {
+                "ok": True,
+                "card_id": card.card_id,
+                "sim_id": int(res.get("sim_id") or sim_id),
+                "look_path": str(look_path),
+                "summary": summarize_character_look(card, self.home),
+            }
+
+        if method == "daemon.apply_look":
+            cid = str(params.get("card_id") or self.config.active_character)
+            sim_id = int(params.get("sim_id") or 0)
+            if not sim_id:
+                return {"ok": False, "error": "missing sim_id"}
+            try:
+                card = find_character_card(cid, self.home)
+            except FileNotFoundError as exc:
+                return {"ok": False, "error": str(exc)}
+            bp = build_cas_blueprint(card, mode="edit_existing", target_sim_id=sim_id, home=self.home)
+            if not bp.get("appearance") and not bp.get("cas_parts_by_slot"):
+                return {"ok": False, "error": "no_saved_look"}
+            return await self.hub.rpc(
+                "apply_sim_appearance",
+                {
+                    "sim_id": sim_id,
+                    "appearance": bp.get("appearance") or {},
+                    "cas_parts_by_slot": bp.get("cas_parts_by_slot") or {},
+                },
+            )
+
+        if method == "daemon.open_cas":
+            sim_id = int(params.get("sim_id") or 0)
+            if not sim_id:
+                return {"ok": False, "error": "missing sim_id"}
+            return await self.hub.rpc(
+                "open_sim_in_cas",
+                {"sim_id": sim_id, "full_edit": bool(params.get("full_edit", True))},
+            )
 
         if method == "daemon.assign_card":
             cid = str(params.get("card_id") or "")
@@ -468,8 +564,34 @@ class RoleplayDaemon:
             elif event == "spawn_from_card":
                 cid = str(data.get("card_id") or self.config.active_character)
                 card = find_character_card(cid, self.home)
-                bp = build_cas_blueprint(card, mode=str(data.get("mode") or "spawn"))
-                await self.hub.rpc("generate_sim_from_card", bp)
+                bp = build_cas_blueprint(card, mode=str(data.get("mode") or "spawn"), home=self.home)
+                res = await self.hub.rpc("generate_sim_from_card", bp)
+                if isinstance(res, dict) and res.get("sim_id"):
+                    self.harness.bind_card_sim(cid, int(res["sim_id"]))
+            elif event == "save_look":
+                cid = str(data.get("card_id") or self.config.active_character)
+                sim_id = int(data.get("sim_id") or 0)
+                if sim_id:
+                    card = find_character_card(cid, self.home)
+                    res = await self.hub.rpc("capture_sim_appearance", {"sim_id": sim_id})
+                    if isinstance(res, dict) and res.get("ok"):
+                        look_payload = {
+                            **dict(res.get("appearance") or {}),
+                            "source_sim_id": int(res.get("sim_id") or sim_id),
+                            "source_name": str(res.get("full_name") or ""),
+                            "outfit_count": int(res.get("outfit_count") or 0),
+                        }
+                        save_character_look(
+                            card.card_id,
+                            look_payload,
+                            self.home,
+                            look_file=card.sidecar.look_file,
+                        )
+                        self.harness.bind_card_sim(card.card_id, int(res.get("sim_id") or sim_id))
+                        await self.hub.rpc("show_notification", {
+                            "title": "Sims 4-ST Look Saved",
+                            "text": f"Saved look from {look_payload['source_name']} to {card.name}.",
+                        })
             elif event == "reindex_mods":
                 res = await asyncio.to_thread(catalog.build_catalog_index, run_extractor=True)
                 await self.hub.rpc("show_notification", {

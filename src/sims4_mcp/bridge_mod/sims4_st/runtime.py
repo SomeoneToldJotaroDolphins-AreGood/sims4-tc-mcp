@@ -6,7 +6,13 @@ from .config import load_bridge_config, log_info
 from .context import get_scene_context
 from .executor import SceneAutonomyLock, execute_sim_actions
 from .ipc import BridgeIPCClient
-from .state_mutator import generate_sim_from_card, mutate_game_state
+from .state_mutator import (
+    apply_sim_appearance_rpc,
+    capture_sim_appearance,
+    generate_sim_from_card,
+    mutate_game_state,
+    open_sim_in_cas,
+)
 from .ui.native_dialogs import NativeRoleplayUI
 
 _RUNTIME = None
@@ -145,7 +151,16 @@ class BridgeRuntime(object):
             return {"released": True}
 
         if method == "generate_sim_from_card":
-            return generate_sim_from_card(params)
+            return generate_sim_from_card(params, autonomy_lock=self.autonomy_lock)
+
+        if method == "capture_sim_appearance":
+            return capture_sim_appearance(params)
+
+        if method == "apply_sim_appearance":
+            return apply_sim_appearance_rpc(params)
+
+        if method == "open_sim_in_cas":
+            return open_sim_in_cas(params)
 
         if method == "invoke_mod_adapter":
             return self.adapters.invoke(

@@ -165,7 +165,9 @@ _OBJECT_INTERACTION_KEYWORDS = (
     "drink", "eat", "sit", "seating", "cook", "bed", "sleep", "nap", "relax",
     "sofa", "chair", "couch", "table", "desk", "sink", "fridge", "toilet",
     "shower", "bath", "book", "read", "watch", "tv", "computer", "bar",
-    "wash", "piano", "guitar", "easel", "mirror",
+    "wash", "piano", "guitar", "easel", "mirror", "bench", "plant", "garden",
+    "soil", "counter", "cabinet", "door", "stereo", "grill", "fireplace",
+    "pool", "fountain", "chess", "workbench", "telescope", "microphone",
 )
 
 
@@ -174,6 +176,7 @@ def _infer_target_type(root: etree._Element, class_name: str, name: str) -> str:
     lcls = class_name.lower()
     if "social" in lcls or "sim_" in lname or "mixer_social" in lname:
         return "sim"
+    has_object_enum = False
     for el in root.iter():
         if not isinstance(el.tag, str):
             continue
@@ -188,6 +191,10 @@ def _infer_target_type(root: etree._Element, class_name: str, name: str) -> str:
                 return "object"
         if attr_n in ("object_tests", "required_objects", "carry_target"):
             return "object"
+        if etree.QName(el).localname == "E" and txt == "object":
+            has_object_enum = True
+    if has_object_enum and "social" not in lcls:
+        return "object"
     if any(kw in lname for kw in _OBJECT_INTERACTION_KEYWORDS):
         return "object"
     if "self" in lname:
@@ -680,8 +687,26 @@ _NON_PLAYABLE_INTERACTION_TOKENS = (
     "dog_",
     "cat_",
     "horse_",
+    "liveevents",
+    "liveevent",
+    "ev00",
+    "continuation",
+    "autonomous",
+    "purchase_",
+    "saygoodbye",
+    "_greetings",
+    "si_touching_greeting",
+    "leave_lot",
+    "leavelot",
+    "knitting_",
+    "sellall",
+    "tosell",
+    "harvest_unit",
+    "askmovein",
+    "invite_to_household",
 )
 _YOUNG_AGE_RE = re.compile(r"(^|_)(infant|toddler|child|childonly|ct|teen)($|_)")
+_YOUNG_AGE_TOKENS = frozenset({"infant", "toddler", "child", "childonly", "ct", "teen"})
 _NON_PLAYABLE_BUFF_TOKENS = (
     "trait_",
     "careertone",
@@ -701,7 +726,8 @@ def is_playable_interaction_hit(hit: dict, *, actor_age: str = "YOUNGADULT", que
     cls = str(hit.get("class") or "").lower()
     if any(bad in cls for bad in ("clubinteractiongroup", "picker", "situationgoal")):
         return False
-    lname = str(hit.get("name") or "").lower()
+    raw_name = str(hit.get("name") or "")
+    lname = raw_name.lower()
     qlow = (query_text or "").lower()
     for tok in _NON_PLAYABLE_INTERACTION_TOKENS:
         if tok in lname and tok.strip("_") not in qlow:
@@ -711,6 +737,10 @@ def is_playable_interaction_hit(hit: dict, *, actor_age: str = "YOUNGADULT", que
         m = _YOUNG_AGE_RE.search(lname)
         if m and m.group(2) not in qlow:
             return False
+        name_tokens = tokenize_identifier(raw_name).split()
+        for tok in name_tokens:
+            if tok in _YOUNG_AGE_TOKENS and tok not in qlow:
+                return False
     return True
 
 

@@ -827,19 +827,97 @@ def generate_sim_from_card(
     mode: Literal["spawn", "edit_existing"] = "spawn",
     target_sim_id: Optional[int] = None,
     spawn_on_lot: bool = True,
+    force_new: bool = False,
 ) -> dict:
-    """Resolve a Character Card into catalog CASP/Trait IDs and spawn or edit a Sim."""
+    """Resolve a Character Card into saved look / CASP / Trait IDs and spawn or edit a Sim."""
     try:
         card = find_character_card(card_id)
     except FileNotFoundError as exc:
         return {"ok": False, "error": str(exc)}
     blueprint = build_cas_blueprint(
-        card, mode=mode, target_sim_id=target_sim_id, spawn_on_lot=spawn_on_lot
+        card,
+        mode=mode,
+        target_sim_id=target_sim_id,
+        spawn_on_lot=spawn_on_lot,
+        force_new=force_new,
     )
     res = get_bridge_client().call_sync("generate_sim_from_card", blueprint)
     if not res.get("ok"):
         res["blueprint"] = blueprint
     return res
+
+
+@mcp.tool()
+def capture_sim_look(
+    sim_id: int,
+    card_id: Optional[str] = None,
+) -> dict:
+    """Capture a Sim's exact visual appearance (face, body, skin, outfits, voice) and optionally save it to a Character Card."""
+    from .roleplay.cards import save_character_look, summarize_character_look
+
+    res = get_bridge_client().call_sync("capture_sim_appearance", {"sim_id": sim_id})
+    if not isinstance(res, dict) or not res.get("ok"):
+        return res if isinstance(res, dict) else {"ok": False, "error": "capture_failed"}
+    if not card_id:
+        return res
+    try:
+        card = find_character_card(card_id)
+    except FileNotFoundError as exc:
+        return {"ok": False, "error": str(exc)}
+    appearance = dict(res.get("appearance") or {})
+    look_payload = {
+        **appearance,
+        "source_sim_id": int(res.get("sim_id") or sim_id),
+        "source_name": str(res.get("full_name") or ""),
+        "outfit_count": int(res.get("outfit_count") or 0),
+    }
+    look_path = save_character_look(
+        card.card_id,
+        look_payload,
+        look_file=card.sidecar.look_file,
+    )
+    return {
+        "ok": True,
+        "card_id": card.card_id,
+        "sim_id": int(res.get("sim_id") or sim_id),
+        "source_name": look_payload["source_name"],
+        "outfit_count": look_payload["outfit_count"],
+        "look_path": str(look_path),
+        "has_outfits": bool(appearance.get("outfits_b64")),
+        "has_facial_attributes": bool(appearance.get("facial_attributes_b64")),
+        "outfits_bytes_b64": len(appearance.get("outfits_b64") or ""),
+        "facial_attributes_bytes_b64": len(appearance.get("facial_attributes_b64") or ""),
+        "summary": summarize_character_look(card),
+    }
+
+
+@mcp.tool()
+def apply_card_look(card_id: str, sim_id: int) -> dict:
+    """Apply a Character Card's saved look and pinned CAS overrides onto an existing Sim."""
+    try:
+        card = find_character_card(card_id)
+    except FileNotFoundError as exc:
+        return {"ok": False, "error": str(exc)}
+    bp = build_cas_blueprint(card, mode="edit_existing", target_sim_id=sim_id)
+    if not bp.get("appearance") and not bp.get("cas_parts_by_slot"):
+        return {"ok": False, "error": f"No saved look or CAS overrides found for card {card_id!r}"}
+    return get_bridge_client().call_sync(
+        "apply_sim_appearance",
+        {
+            "sim_id": sim_id,
+            "appearance": bp.get("appearance") or {},
+            "cas_parts_by_slot": bp.get("cas_parts_by_slot") or {},
+        },
+    )
+
+
+@mcp.tool()
+def open_sim_in_cas(sim_id: int, full_edit: bool = True) -> dict:
+    """Open an existing Sim in native Create-a-Sim (with cas.fulleditmode enabled by default)."""
+    return get_bridge_client().call_sync(
+        "open_sim_in_cas",
+        {"sim_id": sim_id, "full_edit": full_edit},
+    )
 
 
 @mcp.tool()

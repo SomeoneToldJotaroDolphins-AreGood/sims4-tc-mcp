@@ -244,6 +244,7 @@ def _serialize_sim(sim_info, actor_info=None, autonomy_lock=None, adapters=None)
         "running_interactions": running[:6],
         "in_social_group_with": social_peers,
         "autonomy_held": bool(autonomy_lock.is_locked(sim_id)) if autonomy_lock is not None else False,
+        "instanced": bool(sim is not None),
     }
     if adapters is not None:
         astate = adapters.sim_states(sim_info)
@@ -263,8 +264,15 @@ _DEPRIORITIZED_TAG_PREFIXES = (
 )
 _IGNORED_AFFORDANCE_SUBSTRINGS = (
     "debug", "cheat", "setashead", "putdown", "moveaway", "destroy",
-    "upgrade", "repair", "autonomous_only", "si_touching",
+    "upgrade", "repair", "autonomous_only", "_autonomous", "si_touching",
     "infant_", "toddler_", "ghost_", "picker_", "collect_trash", "fire_replace",
+    "continuation", "purchase_", "knitting_", "generic_sitintimate",
+    "generic_sittogether", "leave_lot", "leavelot", "gohome",
+    "tosell", "sellall", "harvest_unit", "liveevents_",
+)
+_PRIMARY_AFFORDANCE_SUBSTRINGS = (
+    "seating_sit", "bed_sleep", "bed_nap", "drink_", "eat_", "cook",
+    "read", "watch", "shower", "toilet", "wash",
 )
 _CORE_INTERACTIVE_VERBS = (
     "sit", "sleep", "nap", "relax", "drink", "eat", "cook", "read",
@@ -363,7 +371,12 @@ def _sample_object_affordances(obj, limit=6):
         if any(bad in lname for bad in _IGNORED_AFFORDANCE_SUBSTRINGS):
             continue
         seen_ids.add(gid)
-        score = 1 if any(v in lname for v in _CORE_INTERACTIVE_VERBS) else 0
+        if any(p in lname for p in _PRIMARY_AFFORDANCE_SUBSTRINGS):
+            score = 2
+        elif any(v in lname for v in _CORE_INTERACTIVE_VERBS):
+            score = 1
+        else:
+            score = 0
         candidates.append((score, aname, gid))
     candidates.sort(key=lambda item: (-item[0], item[1].lower()))
     return [{"id": gid, "name": aname} for _, aname, gid in candidates[:limit]]
@@ -439,10 +452,18 @@ def get_scene_context(params=None, adapters=None, autonomy_lock=None, ui_mode="n
             actor_info = services.active_sim_info()
 
         seen_ids = set()
+        actor_sid = int(getattr(actor_info, "sim_id", 0) or 0) if actor_info is not None else 0
         for candidate_id in (actor_sim_id, target_sim_id):
             if candidate_id:
                 sinfo = sim_mgr.get(int(candidate_id))
                 if sinfo is not None and int(sinfo.sim_id) not in seen_ids:
+                    is_other_target = (
+                        target_sim_id
+                        and int(candidate_id) == int(target_sim_id)
+                        and int(sinfo.sim_id) != actor_sid
+                    )
+                    if is_other_target and hasattr(sinfo, "get_sim_instance") and sinfo.get_sim_instance() is None:
+                        continue
                     seen_ids.add(int(sinfo.sim_id))
                     sims_out.append(_serialize_sim(sinfo, actor_info, autonomy_lock, adapters))
 

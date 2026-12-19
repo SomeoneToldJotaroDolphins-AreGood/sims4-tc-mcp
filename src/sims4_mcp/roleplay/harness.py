@@ -166,24 +166,38 @@ _LIVE_AFF_SKIP_TOKENS = (
     "destroy",
     "upgrade",
     "repair",
-    "knitting_createobject_workinprogress",
+    "knitting",
+    "continuation",
+    "autonomous",
+    "purchase",
+    "generic_sitintimate",
+    "generic_sittogether",
+    "leave_lot",
+    "leavelot",
+    "saygoodbye",
+    "tosell",
+    "sellall",
 )
+_GENERIC_OBJ_MATCH_STOP_WORDS = frozenset({
+    "object", "all", "the", "sim", "func", "interaction", "super",
+    "mixer", "generic", "with", "from",
+})
 
 _REAL_SOCIAL_BASELINE: list[dict[str, Any]] = [
     {"id": 13998, "kind": "interaction", "name": "sim_Chat", "display_name": "Chat / Talk", "target_type": "sim", "class": "SocialSuperInteraction", "tags": ["Friendly", "Chat"], "source": "vanilla:curated"},
-    {"id": 26177, "kind": "interaction", "name": "mixer_social_FriendlyIntroduction_greetings", "display_name": "Friendly Greeting", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Friendly", "Greeting"], "source": "vanilla:curated"},
     {"id": 130523, "kind": "interaction", "name": "socialMixer_Greetings_Wave", "display_name": "Wave Hello", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Greeting", "Wave"], "source": "vanilla:curated"},
     {"id": 26909, "kind": "interaction", "name": "mixer_social_AskAboutDay_targeted_Friendly_alwaysOn", "display_name": "Ask About Day / Warm Chat", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Friendly", "Chat"], "source": "vanilla:curated"},
     {"id": 26913, "kind": "interaction", "name": "mixer_social_Flatter_targeted_Friendly_alwaysOn", "display_name": "Compliment / Flatter", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Friendly", "Compliment"], "source": "vanilla:curated"},
     {"id": 24556, "kind": "interaction", "name": "mixer_Social_GetToKnow_Friendly_STC", "display_name": "Get To Know", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Friendly", "SmallTalk"], "source": "vanilla:curated"},
     {"id": 25911, "kind": "interaction", "name": "mixer_social_BrightenDay_targeted_friendly_emotionSpecific", "display_name": "Brighten Day / Cheer Up", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Friendly", "Comfort"], "source": "vanilla:curated"},
+    {"id": 25670, "kind": "interaction", "name": "mixer_socials_TellJoke_group_Funny_alwaysOn", "display_name": "Tell a Joke", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Funny", "Joke"], "source": "vanilla:curated"},
+    {"id": 26911, "kind": "interaction", "name": "mixer_social_ExpressAdmiration_targeted_Friendly_MiddleScore", "display_name": "Express Admiration", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Friendly", "Admire"], "source": "vanilla:curated"},
     {"id": 316225, "kind": "interaction", "name": "mixer_social_Hug_Friendly_Middlescore_NoMoodTest", "display_name": "Warm Hug", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Friendly", "Hug"], "source": "vanilla:curated"},
-    {"id": 121385, "kind": "interaction", "name": "si_touching_Greetings_Hug", "display_name": "Hug Greeting", "target_type": "sim", "class": "SocialSuperInteraction", "tags": ["Greeting", "Hug"], "source": "vanilla:curated"},
     {"id": 26162, "kind": "interaction", "name": "mixer_social_Flirt_targeted_romance_alwaysOn", "display_name": "Flirt", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Flirt"], "source": "vanilla:curated"},
+    {"id": 26164, "kind": "interaction", "name": "mixer_social_PickupLine_targeted_romance_alwaysOn", "display_name": "Flirty Pickup Line", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Flirt"], "source": "vanilla:curated"},
     {"id": 26163, "kind": "interaction", "name": "mixer_social_ComplimentAppearance_targeted_romance_alwaysOn", "display_name": "Compliment Appearance", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Compliment"], "source": "vanilla:curated"},
     {"id": 26918, "kind": "interaction", "name": "mixer_social_ExpressFondness_targeted_Romance_alwaysOn", "display_name": "Express Fondness", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Affection"], "source": "vanilla:curated"},
     {"id": 97070, "kind": "interaction", "name": "mixer_social_KissCheek_targeted_romance_alwaysOn", "display_name": "Kiss Cheek", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Kiss"], "source": "vanilla:curated"},
-    {"id": 99778, "kind": "interaction", "name": "mixer_social_SayGoodbye_targeted_Friendly_alwaysOn", "display_name": "Say Goodbye", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Friendly", "Goodbye"], "source": "vanilla:curated"},
 ]
 
 _REAL_BUFF_BASELINE: list[dict[str, Any]] = [
@@ -274,7 +288,68 @@ class RoleplayHarness:
         self.home = resolve_home(home)
         self.llm: LLMClient = llm or OpenAICompatClient()
         self.systemone: SystemOneClient = systemone or SystemOneClient()
+        self._card_sim_bindings: dict[str, int] = {}
         catalog.seed_builtin_fallback_catalog()
+
+    def bind_card_sim(self, card_id: str, sim_id: int) -> None:
+        cid = str(card_id or "").strip()
+        if cid and sim_id:
+            self._card_sim_bindings[cid] = int(sim_id)
+
+    def get_bound_sim_id(self, card_id: str) -> int | None:
+        return self._card_sim_bindings.get(str(card_id or "").strip())
+
+    def _resolve_scene_sim_ids(
+        self,
+        scene_sims: list[dict[str, Any]],
+        p_sim_id: int,
+        c_sim_id: int,
+        card: CharacterCard,
+        *,
+        explicit_target_sim_id: int | None = None,
+    ) -> tuple[int, int]:
+        live_sims = [s for s in scene_sims if s.get("sim_id") and s.get("instanced", True)]
+        if not live_sims:
+            live_sims = [s for s in scene_sims if s.get("sim_id")]
+        if not live_sims:
+            return p_sim_id, c_sim_id
+
+        live_ids = [int(s["sim_id"]) for s in live_sims]
+        resolved_p = p_sim_id if p_sim_id in live_ids else live_ids[0]
+
+        if explicit_target_sim_id is not None:
+            exp_id = int(explicit_target_sim_id)
+            if exp_id in live_ids and exp_id != resolved_p:
+                return resolved_p, exp_id
+
+        bound_id = self._card_sim_bindings.get(card.card_id)
+        if bound_id is not None and bound_id in live_ids and bound_id != resolved_p:
+            return resolved_p, bound_id
+
+        if c_sim_id in live_ids and c_sim_id != resolved_p:
+            return resolved_p, c_sim_id
+
+        card_name_low = str(card.name or "").strip().lower()
+        card_first = card_name_low.split()[0] if card_name_low else ""
+        if card_name_low:
+            for s in live_sims:
+                sid = int(s["sim_id"])
+                if sid == resolved_p:
+                    continue
+                sname = str(s.get("name") or "").strip().lower()
+                if sname == card_name_low:
+                    return resolved_p, sid
+            if card_first:
+                for s in live_sims:
+                    sid = int(s["sim_id"])
+                    if sid == resolved_p:
+                        continue
+                    sname = str(s.get("name") or "").strip().lower()
+                    if sname.split() and sname.split()[0] == card_first:
+                        return resolved_p, sid
+
+        other_id = next((sid for sid in live_ids if sid != resolved_p), resolved_p)
+        return resolved_p, other_id
 
     def _load_persona(self, persona_id: str | None) -> PersonaProfile:
         pid = persona_id or self.config.active_persona
@@ -681,6 +756,7 @@ class RoleplayHarness:
 
         nearby_sorted = sorted(list(scene.get("nearby_objects") or []), key=_obj_sort_key)
         live_added = 0
+        objs_with_live_affs: set[int] = set()
         for obj in nearby_sorted:
             if live_added >= 10:
                 break
@@ -703,6 +779,7 @@ class RoleplayHarness:
                     continue
                 seen_inter.add(key)
                 seen_inter_ids.add(aid)
+                objs_with_live_affs.add(int(obj_id))
                 human_aff = _humanize_affordance_name(aname)
                 interactions.append({
                     "id": aid,
@@ -725,8 +802,16 @@ class RoleplayHarness:
             hid = int(hit["id"])
             if hid in seen_inter_ids:
                 return
-            if not has_partner and str(hit.get("target_type") or "") == "sim":
+            ttype = str(hit.get("target_type") or "")
+            if not has_partner and ttype == "sim":
                 return
+            src = str(hit.get("source") or "")
+            if ttype == "sim" and src not in ("vanilla:curated", "vanilla:seed"):
+                upper_tags = {str(t).upper() for t in (hit.get("tags") or [])}
+                cls_low = str(hit.get("class") or "").lower()
+                name_low = str(hit.get("name") or "").lower()
+                if "OBJECT" in upper_tags and "social" not in cls_low and "sim_chat" not in name_low:
+                    return
             seen_inter_ids.add(hid)
             seen_inter.add((hid, hit.get("_target_object_id")))
             interactions.append(hit)
@@ -749,7 +834,12 @@ class RoleplayHarness:
             _add_interactions(cue.requires_object or cue.intent, 6)
         _add_interactions(player_text, 8)
         for obj in nearby_sorted[:4]:
-            _add_interactions(str(obj.get("name") or ""), 2)
+            obj_id = obj.get("object_id")
+            if obj_id is not None and int(obj_id) in objs_with_live_affs:
+                continue
+            human_obj = _humanize_object_name(str(obj.get("name") or ""), obj.get("tags") or [])
+            if human_obj:
+                _add_interactions(human_obj, 2)
 
         # 3. Social baseline & buffs (real Sims 4 IDs on full catalog; seed fallback for offline tests)
         is_full_catalog = catalog.catalog_status().get("items", 0) > 100
@@ -819,13 +909,17 @@ class RoleplayHarness:
                         + str(hit.get("name") or "").replace("_", " ").split()
                         + [str(t) for t in (hit.get("tags") or [])]
                     )
-                    if len(w) >= 3
+                    if len(w) >= 3 and w.lower() not in _GENERIC_OBJ_MATCH_STOP_WORDS
                 }
                 matched_obj_id = None
                 for obj in scene.get("nearby_objects") or []:
-                    obj_blob = " ".join(
-                        [str(obj.get("name") or "")] + [str(t) for t in (obj.get("tags") or [])]
-                    ).lower()
+                    raw_obj_name = str(obj.get("name") or "").lower()
+                    obj_tags_low = [str(t).lower() for t in (obj.get("tags") or [])]
+                    if any(skip in raw_obj_name for skip in _IGNORED_SCENE_OBJECTS):
+                        continue
+                    if any(skip in obj_tags_low for skip in _IGNORED_SCENE_OBJECTS):
+                        continue
+                    obj_blob = " ".join([raw_obj_name] + obj_tags_low)
                     if any(tok in obj_blob for tok in hit_words):
                         matched_obj_id = obj.get("object_id")
                         break
@@ -1015,6 +1109,22 @@ class RoleplayHarness:
                 if not (a.get("target_sim_id") is not None and int(a["target_sim_id"]) == int(a["sim_id"]))
             ]
 
+            # De-conflict mutual simultaneous socials targeting each other in the same tick
+            if (
+                len(chosen_actions) == 2
+                and chosen_actions[0].get("target_sim_id") is not None
+                and chosen_actions[1].get("target_sim_id") is not None
+                and int(chosen_actions[0]["target_sim_id"]) == int(chosen_actions[1]["sim_id"])
+                and int(chosen_actions[1]["target_sim_id"]) == int(chosen_actions[0]["sim_id"])
+            ):
+                if (
+                    int(chosen_actions[0].get("affordance_id") or 0) == 13998
+                    and int(chosen_actions[1].get("affordance_id") or 0) != 13998
+                ):
+                    chosen_actions = [chosen_actions[1]]
+                else:
+                    chosen_actions = [chosen_actions[0]]
+
             if chosen_actions:
                 act_out = await self._run_tool("execute_sim_actions", {"actions": chosen_actions})
                 actions_dispatched.extend(act_out.get("results") or chosen_actions)
@@ -1078,7 +1188,7 @@ class RoleplayHarness:
         persona = self._load_persona(persona_id)
         card = self._load_card(card_id)
         p_sim_id = actor_sim_id or persona.sim_id or 1001
-        c_sim_id = target_sim_id or card.sidecar.sim_id or 2001
+        c_sim_id = target_sim_id or self._card_sim_bindings.get(card.card_id) or card.sidecar.sim_id or 2001
 
         scene = await self.bridge.call_async(
             "get_scene_context",
@@ -1089,12 +1199,13 @@ class RoleplayHarness:
             scene = {"ok": True, "lot": {"name": "Offline Lot"}, "sims": [], "nearby_objects": [], "adapters": []}
 
         scene_sims = scene.get("sims") or []
-        live_ids = [int(s["sim_id"]) for s in scene_sims if s.get("sim_id")]
-        if live_ids:
-            if p_sim_id not in live_ids:
-                p_sim_id = live_ids[0]
-            if c_sim_id not in live_ids:
-                c_sim_id = next((sid for sid in live_ids if sid != p_sim_id), live_ids[0])
+        p_sim_id, c_sim_id = self._resolve_scene_sim_ids(
+            scene_sims,
+            p_sim_id,
+            c_sim_id,
+            card,
+            explicit_target_sim_id=target_sim_id,
+        )
 
         decision = await classify_turn(
             player_text,

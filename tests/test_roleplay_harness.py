@@ -858,3 +858,234 @@ def test_jev_candidates_live_affordances_full_catalog_baseline_and_solo_guard(tm
         has_partner=False,
     )
     assert all(h["target_type"] != "sim" for h in solo_inters)
+
+
+def test_social_baseline_filters_bindings_name_match_and_deconflict(tmp_path, monkeypatch):
+    from sims4_mcp.roleplay.cards import CharacterCard
+    from sims4_mcp.roleplay.harness import _REAL_SOCIAL_BASELINE
+    from sims4_mcp.roleplay.systemone import SystemOneAnswer, SystemOneResponse
+    from sims4_mcp.tuning import catalog
+
+    # 1. Baseline excludes SayGoodbye (99778) and greeting-only FriendlyIntroduction (26177) / Greetings_Hug (121385)
+    base_ids = {int(h["id"]) for h in _REAL_SOCIAL_BASELINE}
+    assert 13998 in base_ids
+    assert 99778 not in base_ids
+    assert 26177 not in base_ids
+    assert 121385 not in base_ids
+
+    # 2. is_playable_interaction_hit filters camelCase InfantToSim, liveEvents, SayGoodbye, Continuation, autonomous
+    for bad_name in (
+        "socials_InfantToSim_Smile_Friendly_AlwaysOn_STC",
+        "liveEvents_EV008_InvestigateBenchLow",
+        "mixer_social_SayGoodbye_targeted_Friendly_alwaysOn",
+        "Gardening_Harvest_Continuation",
+        "Gardening_Water_Unit_autonomous",
+    ):
+        assert catalog.is_playable_interaction_hit(
+            {"name": bad_name, "class": "SocialMixerInteraction"},
+            actor_age="YOUNGADULT",
+            query_text="smiles warmly",
+        ) is False
+
+    # 3. Binding + name match + recovery from self-target
+    home = init_workspace(tmp_path / "st_bind")
+    cfg = load_config(home)
+    harness = RoleplayHarness(cfg, BridgeRPCClient(), home=home)
+    card = CharacterCard(card_id="jane_doe", name="Jane Doe")
+    sims = [
+        {"sim_id": 1001, "name": "Nova Curious", "instanced": True},
+        {"sim_id": 2002, "name": "Alex Solano", "instanced": True},
+        {"sim_id": 3003, "name": "Jane Doe", "instanced": True},
+    ]
+    assert harness._resolve_scene_sim_ids(sims, 1001, 1001, card) == (1001, 3003)
+    assert harness._resolve_scene_sim_ids(sims, 1001, 2002, card) == (1001, 2002)
+    harness.bind_card_sim("jane_doe", 3003)
+    assert harness.get_bound_sim_id("jane_doe") == 3003
+    assert harness._resolve_scene_sim_ids(sims, 1001, 2002, card) == (1001, 3003)
+    assert harness._resolve_scene_sim_ids(sims, 1001, 2002, card, explicit_target_sim_id=2002) == (1001, 2002)
+
+    # 4. De-conflict mutual simultaneous socials in _run_jev_action_selector
+    dispatched_batches: list[list[dict]] = []
+
+    class FakeBridge:
+        async def call_async(self, method, params=None, timeout=6.0):
+            if method == "execute_sim_actions":
+                actions = list((params or {}).get("actions") or [])
+                dispatched_batches.append(actions)
+                return {"results": actions}
+            return {"ok": True}
+
+    class FakeSystemOne:
+        async def decide(self, **_kw):
+            return SystemOneResponse(
+                model="typesafe/jev-latest",
+                provider="nanogpt_decisions",
+                answers={
+                    "persona_action": SystemOneAnswer(type="choice", choice="id_13998"),
+                    "character_action": SystemOneAnswer(type="choice", choice="id_26913"),
+                    "friendship_delta": SystemOneAnswer(type="choice", choice="none"),
+                    "romance_delta": SystemOneAnswer(type="choice", choice="none"),
+                    "character_buff": SystemOneAnswer(type="choice", choice="none"),
+                },
+            )
+
+    monkeypatch.setattr(catalog, "catalog_status", lambda: {"indexed": True, "items": 5000})
+    monkeypatch.setattr(catalog, "search_catalog", lambda *_a, **_kw: {"count": 0, "results": []})
+    harness2 = RoleplayHarness(cfg, FakeBridge(), home=home, systemone=FakeSystemOne())
+    persona = harness2._load_persona(None)
+
+    asyncio.run(
+        harness2._run_jev_action_selector(
+            player_text="*compliments Jane*",
+            scene={"sims": sims, "nearby_objects": [], "lot": {"name": "Lot"}, "adapters": []},
+            p_sim_id=1001,
+            c_sim_id=3003,
+            decision=heuristic_classify("*compliments Jane*"),
+            history=[],
+            persona=persona,
+            card=card,
+            tier_cfg=cfg.current_profile().action_recognizer,
+            provider_cfg=cfg.providers["nanogpt_decisions"],
+        )
+    )
+    assert len(dispatched_batches) == 1
+    assert len(dispatched_batches[0]) == 1
+    assert dispatched_batches[0][0]["affordance_id"] == 26913
+
+
+def test_saved_look_sidecar_blueprint_daemon_and_mcp_tools(tmp_path, monkeypatch):
+    from sims4_mcp import server
+    from sims4_mcp.roleplay.cards import (
+        build_cas_blueprint,
+        find_character_card,
+        load_character_look,
+        save_character_look,
+        summarize_character_look,
+    )
+    from sims4_mcp.roleplay.daemon import RoleplayDaemon
+    from sims4_mcp.tuning import catalog
+
+    home = init_workspace(tmp_path / "st_look")
+    sidecar_path = home / "characters" / "jane_doe.sims4.toml"
+    sidecar_path.write_text(
+        sidecar_path.read_text(encoding="utf-8")
+        + '\nreuse_existing = true\nskin_tone = 555\nphysique = "0.1,0.4"\n[cas_parts]\nhair = 98765\n',
+        encoding="utf-8",
+    )
+    card = find_character_card("jane_doe", home)
+    assert card.sidecar.reuse_existing is True
+    assert card.sidecar.skin_tone == 555
+    assert card.sidecar.cas_parts == {"hair": 98765}
+
+    look_path = save_character_look(
+        "jane_doe",
+        {
+            "source_name": "Jane Doe",
+            "outfit_count": 3,
+            "outfits_b64": "AAAA",
+            "facial_attributes_b64": "BBBB",
+            "skin_tone": 111,
+            "cas_parts_by_slot": {"hair": 222, "top": 333},
+        },
+        home,
+    )
+    assert look_path.is_file()
+    loaded = load_character_look(card, home)
+    assert loaded is not None and loaded["outfit_count"] == 3
+    summary = summarize_character_look(card, home)
+    assert summary["has_saved_look"] is True
+    assert summary["source_name"] == "Jane Doe"
+    assert summary["outfit_count"] == 3
+
+    # When outfits_b64 is present, build_cas_blueprint skips fuzzy CASP catalog lookup,
+    # keeps pinned cas_parts, and overlays sidecar skin_tone/physique.
+    casp_queries = []
+    orig_search = catalog.search_catalog
+
+    def _spy_search(query, *a, **kw):
+        if kw.get("kind") == "casp":
+            casp_queries.append(query)
+        return orig_search(query, *a, **kw)
+
+    monkeypatch.setattr(catalog, "search_catalog", _spy_search)
+    bp = build_cas_blueprint(card, home=home)
+    assert casp_queries == []
+    assert bp["has_saved_look"] is True
+    assert bp["reuse_existing"] is True
+    assert bp["appearance"]["outfits_b64"] == "AAAA"
+    assert bp["appearance"]["skin_tone"] == 555
+    assert bp["appearance"]["physique"] == "0.1,0.4"
+    assert bp["cas_parts_by_slot"]["hair"]["id"] == 98765
+
+    bp_force = build_cas_blueprint(card, home=home, force_new=True)
+    assert bp_force["reuse_existing"] is False
+
+    # Daemon control methods: daemon.save_look, daemon.apply_look, daemon.open_cas, daemon.scene
+    async def _run_daemon():
+        daemon = RoleplayDaemon(home=home, host="127.0.0.1", port=0, control_port=0, dry_run=True)
+        rpc_calls = []
+
+        async def _fake_rpc(method, params=None, timeout=4.0):
+            rpc_calls.append((method, params))
+            if method == "capture_sim_appearance":
+                return {
+                    "ok": True,
+                    "sim_id": 2001,
+                    "full_name": "Jane Doe",
+                    "outfit_count": 4,
+                    "appearance": {"outfits_b64": "CCCC", "cas_parts_by_slot": {"hair": 444}},
+                }
+            if method == "apply_sim_appearance":
+                return {"ok": True, "sim_id": params["sim_id"], "applied_appearance": ["outfits"]}
+            if method == "open_sim_in_cas":
+                return {"ok": True, "sim_id": params["sim_id"], "full_edit": True}
+            return {"ok": True, "sims": [], "lot": {}}
+
+        daemon.hub.rpc = _fake_rpc
+        save_res = await daemon.handle_control("daemon.save_look", {"sim_id": 2001, "card_id": "jane_doe"})
+        assert save_res["ok"] is True
+        assert save_res["summary"]["outfit_count"] == 4
+        assert daemon.harness.get_bound_sim_id("jane_doe") == 2001
+
+        apply_res = await daemon.handle_control("daemon.apply_look", {"sim_id": 2001, "card_id": "jane_doe"})
+        assert apply_res["ok"] is True
+
+        cas_res = await daemon.handle_control("daemon.open_cas", {"sim_id": 2001, "full_edit": True})
+        assert cas_res["ok"] is True
+
+        scene_res = await daemon.handle_control("daemon.scene", {})
+        assert scene_res["active_character_look"]["has_saved_look"] is True
+        assert scene_res["active_character_look"]["outfit_count"] == 4
+
+    asyncio.run(_run_daemon())
+
+    # MCP tools: capture_sim_look, apply_card_look, open_sim_in_cas
+    mcp_calls = []
+
+    class _FakeMCPBridge:
+        def call_sync(self, method, params=None):
+            mcp_calls.append((method, params))
+            if method == "capture_sim_appearance":
+                return {
+                    "ok": True,
+                    "sim_id": 2001,
+                    "full_name": "Jane Doe",
+                    "outfit_count": 2,
+                    "appearance": {"outfits_b64": "DDDD", "facial_attributes_b64": "EEEE"},
+                }
+            return {"ok": True, "method": method}
+
+    monkeypatch.setenv("SIMS4_ST_HOME", str(home))
+    monkeypatch.setattr(server, "get_bridge_client", lambda: _FakeMCPBridge())
+    cap_res = server.capture_sim_look(2001, card_id="jane_doe")
+    assert cap_res["ok"] is True
+    assert cap_res["outfits_bytes_b64"] == 4
+    assert "outfits_b64" not in cap_res
+
+    app_res = server.apply_card_look("jane_doe", 2001)
+    assert app_res["ok"] is True
+    cas_mcp = server.open_sim_in_cas(2001, full_edit=True)
+    assert cas_mcp["ok"] is True
+    assert [m for m, _p in mcp_calls] == ["capture_sim_appearance", "apply_sim_appearance", "open_sim_in_cas"]
+
+

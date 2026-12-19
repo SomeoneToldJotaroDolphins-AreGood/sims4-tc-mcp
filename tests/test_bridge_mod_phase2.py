@@ -1321,3 +1321,590 @@ def test_autonomy_lock_fills_and_freezes_needs(monkeypatch):
     assert sim_a.autonomy_component.settings.values[0] == AutonomyState.FULL
     assert hunger.progress_calls == prog_before
 
+
+def test_visit_situation_keep_in_scene_and_executor_hardening(monkeypatch):
+    import sys
+    import types
+
+    from sims4_mcp.bridge_mod.sims4_st import context as ctx_mod
+    from sims4_mcp.bridge_mod.sims4_st import executor as exec_mod
+    from sims4_mcp.bridge_mod.sims4_st import state_mutator as mut_mod
+
+    class FakeInteraction:
+        def __init__(self, name, guid64=0, target=None, tags=()):
+            self.affordance = type(name, (), {"__name__": name, "guid64": guid64})
+            self.target = target
+            self._tags = tags
+            self.cancelled = []
+
+        def get_tags(self):
+            return self._tags
+
+        def cancel(self, finishing_type, cancel_reason_msg=""):
+            self.cancelled.append((finishing_type, cancel_reason_msg))
+
+    class FakeTracker:
+        def __init__(self):
+            self.bits = set()
+
+        def has_bit(self, other_id, bit):
+            return (other_id, bit) in self.bits
+
+        def add_relationship_bit(self, other_id, bit):
+            self.bits.add((other_id, bit))
+
+    class LeaveSituation:
+        def __init__(self, sid):
+            self.id = sid
+
+    class VisitSituation:
+        def __init__(self, sid):
+            self.id = sid
+
+    class FakeSitType:
+        @staticmethod
+        def default_job():
+            return "visitor_job"
+
+    class FakeGuestInfo:
+        def __init__(self, sim_id, job, purpose):
+            self.sim_id = sim_id
+            self.job = job
+            self.purpose = purpose
+
+        @classmethod
+        def construct_from_purpose(cls, sim_id, job, purpose):
+            return cls(sim_id, job, purpose)
+
+    class FakeGuestList:
+        def __init__(self, invite_only=False):
+            self.invite_only = invite_only
+            self.guests = []
+
+        def add_guest_info(self, info):
+            self.guests.append(info)
+
+    class FakeSitMgr:
+        _leave_situation_id = 999
+        DEFAULT_VISIT_SITUATION = FakeSitType
+        LEAVE_INTERACTION_TAGS = frozenset({"leave_tag"})
+
+        def __init__(self):
+            self.removed = []
+            self.destroyed = []
+            self.created = []
+            self.sim_sits = {}
+            self.active_sits = {}
+
+        def get_situations_sim_is_in(self, sim):
+            return list(self.sim_sits.get(sim.sim_id, ()))
+
+        def remove_sim_from_situation(self, sim, sit_id):
+            self.removed.append((sim.sim_id, sit_id))
+            self.sim_sits[sim.sim_id] = [s for s in self.sim_sits.get(sim.sim_id, ()) if s.id != sit_id]
+
+        def get(self, sit_id):
+            return self.active_sits.get(sit_id)
+
+        def create_visit_situation(self, sim, duration_override=None):
+            sit_id = 500 + len(self.created)
+            self.created.append(("visit", sim.sim_id, duration_override))
+            self.active_sits[sit_id] = VisitSituation(sit_id)
+            return sit_id
+
+        def create_situation(self, sit_type, guest_list=None, user_facing=False, duration_override=None):
+            sit_id = 700 + len(self.created)
+            self.created.append(("create", sit_type, guest_list, user_facing, duration_override))
+            self.active_sits[sit_id] = VisitSituation(sit_id)
+            return sit_id
+
+        def destroy_situation_by_id(self, sit_id):
+            self.destroyed.append(sit_id)
+            self.active_sits.pop(sit_id, None)
+
+    class FakePart:
+        def __init__(self, idx):
+            self.idx = idx
+            self.in_use = False
+
+        def is_disabled(self):
+            return False
+
+        def supports_affordance(self, _aff):
+            return True
+
+    class FakeBench:
+        id = 888001
+        is_sim = False
+        definition = type("Def", (), {"id": 30099, "name": "object_sitDecoBenchCE3x1_01", "cls": None})()
+        position = types.SimpleNamespace(x=1.0, z=1.0)
+        routing_surface = 0
+        in_use = False
+
+        def __init__(self):
+            self.parts = [FakePart(0), FakePart(1)]
+
+        def get_tags(self):
+            return ["buycatss_outdoorbench"]
+
+        def super_affordances(self):
+            return []
+
+    class FakeSim:
+        def __init__(self, sim_id):
+            self.sim_id = sim_id
+            self.is_sim = True
+            self.position = types.SimpleNamespace(x=0.0, z=0.0)
+            self.routing_surface = 0
+            self.interactions = []
+            self.pushed = []
+            self.sim_info = None
+
+        def get_all_running_and_queued_interactions(self):
+            return list(self.interactions)
+
+        def push_super_affordance(self, aff, target, _ctx):
+            self.pushed.append((aff, target))
+            return types.SimpleNamespace(interaction=None)
+
+    class FakeSimInfo:
+        def __init__(self, sim_id, name, sim_obj=None, is_selectable=False):
+            self.sim_id = sim_id
+            self.first_name, self.last_name = (name.split(" ", 1) + [""])[:2]
+            self.full_name = name
+            self._sim_obj = sim_obj
+            self.is_selectable = is_selectable
+            self.is_npc = not is_selectable
+            self.relationship_tracker = FakeTracker()
+            if sim_obj is not None:
+                sim_obj.sim_info = self
+
+        def get_sim_instance(self):
+            return self._sim_obj
+
+        def get_mood(self):
+            return None
+
+        def get_mood_intensity(self):
+            return 0
+
+        def get_current_outfit(self):
+            return ("EVERYDAY", 0)
+
+    has_met_bit = object()
+    player_sim = FakeSim(1001)
+    npc_sim = FakeSim(2001)
+    player_info = FakeSimInfo(1001, "Nova Curious", player_sim, is_selectable=True)
+    npc_info = FakeSimInfo(2001, "Jane Doe", npc_sim, is_selectable=False)
+    gone_info = FakeSimInfo(3001, "Departed Sim", None, is_selectable=False)
+    spawned_info = FakeSimInfo(4001, "Jane Doe", None, is_selectable=False)
+
+    leave_si = FakeInteraction("npc_leave_lot_now", guid64=111)
+    npc_sim.interactions.append(leave_si)
+    bench = FakeBench()
+    aff_sit = type("seating_Sit", (), {"is_super": True, "guid64": 31564})
+    aff_chat = type("sim_Chat", (), {"is_super": True, "guid64": 13998})
+    sit_mgr = FakeSitMgr()
+    sit_mgr.sim_sits[2001] = [LeaveSituation(999)]
+
+    sim_map = {1001: player_info, 2001: npc_info, 3001: gone_info, 4001: spawned_info}
+
+    class FakeMgr:
+        def __init__(self, m):
+            self._m = m
+
+        def get(self, k):
+            return self._m.get(k)
+
+        def values(self):
+            return self._m.values()
+
+        def instanced_sims_gen(self):
+            return [s._sim_obj for s in self._m.values() if s._sim_obj is not None]
+
+    services_mod = types.ModuleType("services")
+    services_mod.sim_info_manager = lambda: FakeMgr(sim_map)
+    services_mod.active_sim_info = lambda: player_info
+    services_mod.object_manager = lambda: FakeMgr({bench.id: bench})
+    services_mod.get_zone_situation_manager = lambda: sit_mgr
+    services_mod.account_service = lambda: types.SimpleNamespace(get_current_account=lambda: "acct")
+    services_mod.current_zone = lambda: None
+    services_mod.venue_service = lambda: None
+    services_mod.weather_service = lambda: None
+    services_mod.time_service = lambda: None
+    services_mod.get_instance_manager = lambda t: (
+        FakeMgr({31564: aff_sit, 13998: aff_chat})
+        if t == 1
+        else FakeMgr({ctx_mod.BIT_HAS_MET: has_met_bit})
+        if t == 2
+        else FakeMgr({})
+    )
+
+    class FakeSimCreator:
+        def __init__(self, **kw):
+            self.kw = kw
+
+    class FakeSimSpawner:
+        @staticmethod
+        def create_sim_infos(creators, **_kw):
+            return ([spawned_info], None)
+
+        @staticmethod
+        def spawn_sim(_sinfo, sim_position=None):
+            return True
+
+    mods = {
+        "services": services_mod,
+        "date_and_time": types.SimpleNamespace(TimeSpan=types.SimpleNamespace(ZERO=0)),
+        "interactions": types.ModuleType("interactions"),
+        "interactions.interaction_finisher": types.SimpleNamespace(
+            FinishingType=types.SimpleNamespace(SITUATIONS=17)
+        ),
+        "interactions.context": types.SimpleNamespace(
+            InteractionContext=type(
+                "IC",
+                (),
+                {
+                    "SOURCE_SCRIPT": 4,
+                    "SOURCE_SCRIPT_WITH_USER_INTENT": 10,
+                    "__init__": lambda self, s, src, pri, insert_strategy=None: setattr(self, "source", src),
+                },
+            ),
+            QueueInsertStrategy=types.SimpleNamespace(NEXT=1, FIRST=2, LAST=0),
+        ),
+        "interactions.priority": types.SimpleNamespace(Priority=types.SimpleNamespace(Low=1, High=2, Critical=3)),
+        "situations": types.ModuleType("situations"),
+        "situations.situation_guest_list": types.SimpleNamespace(
+            SituationGuestInfo=FakeGuestInfo,
+            SituationGuestList=FakeGuestList,
+            SituationInvitationPurpose=types.SimpleNamespace(INVITED=1),
+        ),
+        "sims4": types.ModuleType("sims4"),
+        "sims4.resources": types.SimpleNamespace(
+            Types=types.SimpleNamespace(INTERACTION=1, RELATIONSHIP_BIT=2, TRAIT=3)
+        ),
+        "sims": types.ModuleType("sims"),
+        "sims.sim_info_types": types.SimpleNamespace(
+            Age=types.SimpleNamespace(TODDLER=1, CHILD=2, TEEN=3, YOUNGADULT=4, ADULT=5, ELDER=6),
+            Gender=types.SimpleNamespace(MALE=1, FEMALE=2),
+        ),
+        "sims.sim_spawner": types.SimpleNamespace(SimCreator=FakeSimCreator, SimSpawner=FakeSimSpawner),
+    }
+    for k, v in mods.items():
+        monkeypatch.setitem(sys.modules, k, v)
+
+    # 1. generate_sim_from_card sets has_met, locks NPC, creates visit situation with TimeSpan.ZERO
+    lock = exec_mod.SceneAutonomyLock(default_seconds=60, freeze_needs=False)
+    spawn_res = mut_mod.generate_sim_from_card(
+        {"first_name": "Jane", "last_name": "Doe", "age": "young_adult", "gender": "female", "spawn_on_lot": True},
+        autonomy_lock=lock,
+    )
+    assert spawn_res["visit_situation_id"] == 700
+    assert player_info.relationship_tracker.has_bit(4001, has_met_bit)
+    assert spawned_info.relationship_tracker.has_bit(1001, has_met_bit)
+    assert lock.is_locked(4001)
+
+    # 2. Locking NPC cancels leave_lot, removes LeaveSituation, creates visit situation, unlock destroys it
+    assert lock.lock_sim(2001)
+    assert leave_si.cancelled == [(17, "Sims4ST keep in scene")]
+    assert (2001, 999) in sit_mgr.removed
+    assert ("visit", 2001, 0) in sit_mgr.created
+    npc_visit_id = lock._visit_situations[2001]
+    assert lock.unlock_sim(2001)
+    assert npc_visit_id in sit_mgr.destroyed
+
+    # 3. execute_sim_actions rejects uninstanced target cleanly
+    uninst = exec_mod.execute_sim_actions(
+        [{"sim_id": 1001, "affordance_id": 13998, "target_sim_id": 3001}],
+        autonomy_lock=lock,
+    )
+    assert uninst["results"][0]["status"] == "failed"
+    assert uninst["results"][0]["reason"] == "target_sim_not_instanced"
+
+    # 4. execute_sim_actions locks target_sim_id and skips duplicate opposing social in same batch
+    dup_res = exec_mod.execute_sim_actions(
+        [
+            {"sim_id": 1001, "affordance_id": 13998, "target_sim_id": 2001},
+            {"sim_id": 2001, "affordance_id": 13998, "target_sim_id": 1001},
+        ],
+        autonomy_lock=lock,
+    )
+    assert dup_res["results"][0]["status"] == "queued"
+    assert dup_res["results"][1]["status"] == "skipped_duplicate_social"
+    assert lock.is_locked(1001) and lock.is_locked(2001)
+
+    # 5. Distinct multi-part bench slots assigned in one batch + already_active check
+    bench_res = exec_mod.execute_sim_actions([
+        {"sim_id": 1001, "affordance_id": 31564, "target_object_id": bench.id},
+        {"sim_id": 2001, "affordance_id": 31564, "target_object_id": bench.id},
+    ])
+    assert bench_res["results"][0]["status"] == "queued"
+    assert bench_res["results"][1]["status"] == "queued"
+    assert player_sim.pushed[-1][1] is bench.parts[0]
+    assert npc_sim.pushed[-1][1] is bench.parts[1]
+
+    player_sim.interactions.append(FakeInteraction("seating_Sit", guid64=31564, target=bench.parts[0]))
+    already_res = exec_mod.execute_sim_actions([
+        {"sim_id": 1001, "affordance_id": 31564, "target_object_id": bench.id},
+    ])
+    assert already_res["results"][0]["status"] == "already_active"
+
+    # 6. context.py omits uninstanced target_sim_id, adds instanced flag, filters noise, prioritizes seating_Sit
+    sc = ctx_mod.get_scene_context({"actor_sim_id": 1001, "target_sim_id": 3001, "radius": 12.0})
+    assert all(s["sim_id"] != 3001 for s in sc["sims"])
+    assert all(s["instanced"] is True for s in sc["sims"])
+
+    sample_obj = types.SimpleNamespace(
+        super_affordances=lambda: [
+            type("Gardening_Water_Unit_autonomous", (), {"guid64": 1, "cheat": False, "debug": False}),
+            type("Gardening_Harvest_Continuation", (), {"guid64": 2, "cheat": False, "debug": False}),
+            type("Purchase_Seeds_Common", (), {"guid64": 3, "cheat": False, "debug": False}),
+            type("knitting_CreateObject_Finished", (), {"guid64": 4, "cheat": False, "debug": False}),
+            type("generic_SitIntimate", (), {"guid64": 5, "cheat": False, "debug": False}),
+            type("generic_SofaNap", (), {"guid64": 6, "cheat": False, "debug": False}),
+            type("seating_Sit", (), {"guid64": 31564, "cheat": False, "debug": False}),
+        ]
+    )
+    sampled = ctx_mod._sample_object_affordances(sample_obj, limit=6)
+    assert [a["id"] for a in sampled] == [31564, 6]
+
+
+def test_capture_apply_reuse_sim_appearance_and_open_cas(monkeypatch):
+    import base64
+    import sys
+    import types
+
+    from sims4_mcp.bridge_mod.sims4_st import state_mutator as mut_mod
+
+    class FakeBodyType:
+        HAT = 1
+        HAIR = 2
+        FULL_BODY = 5
+        UPPER_BODY = 6
+        LOWER_BODY = 7
+        SHOES = 8
+        EYECOLOR = 35
+
+    class FakeOutfitCategory:
+        EVERYDAY = 0
+
+    class FakeOutfitMsg:
+        def __init__(self, ids=(101, 202, 303), btypes=(2, 6, 7)):
+            self.category = FakeOutfitCategory.EVERYDAY
+            self.parts = types.SimpleNamespace(ids=list(ids))
+            self.body_types_list = types.SimpleNamespace(body_types=list(btypes))
+
+    class FakeOutfitList:
+        def __init__(self):
+            self.outfits = [FakeOutfitMsg()]
+
+        def ParseFromString(self, raw):
+            if raw == b"saved_outfits_blob":
+                self.outfits = [FakeOutfitMsg(ids=(999, 888, 777), btypes=(2, 6, 7))]
+
+        def SerializeToString(self):
+            return b"saved_outfits_blob"
+
+    class FakeGeneticData:
+        def __init__(self, raw=b""):
+            self.raw = raw
+
+        def SerializeToString(self):
+            return self.raw
+
+        def MergeFromString(self, data):
+            self.raw = data
+
+    class FakeSimInfo:
+        def __init__(self, sim_id, first_name, last_name, inst=None):
+            self.sim_id = sim_id
+            self.first_name = first_name
+            self.last_name = last_name
+            self.age = types.SimpleNamespace(name="YOUNGADULT")
+            self.gender = types.SimpleNamespace(name="FEMALE")
+            self.physique = "0.2,0.5"
+            self.skin_tone = 12345
+            self.skin_tone_val_shift = -0.25
+            self.voice_pitch = 0.65
+            self.voice_actor = 2
+            self.voice_effect = 0
+            self.facial_attributes = b"face_bytes_v1"
+            self.genetic_data = FakeGeneticData(b"gen_bytes_v1")
+            self._base = types.SimpleNamespace(outfits=b"saved_outfits_blob")
+            self._inst = inst
+            self.resent = []
+            self.outfits_set = []
+            self.relationship_tracker = types.SimpleNamespace(
+                has_bit=lambda _o, _b: True,
+                add_relationship_bit=lambda _o, _b: None,
+            )
+
+        def get_sim_instance(self):
+            return self._inst
+
+        def add_trait(self, _t):
+            pass
+
+        def resend_physical_attributes(self):
+            self.resent.append("physical")
+
+        def resend_outfits(self):
+            self.resent.append("outfits")
+
+        def resend_current_outfit(self):
+            self.resent.append("current_outfit")
+
+        def set_current_outfit(self, val):
+            self.outfits_set.append(val)
+
+    active_info = FakeSimInfo(1001, "Nova", "Curious", inst=types.SimpleNamespace(position=None))
+    jane_src = FakeSimInfo(2001, "Jane", "Doe", inst=None)
+    jane_fresh = FakeSimInfo(3001, "Jane", "Doe", inst=None)
+    jane_fresh.physique = "0,0"
+    jane_fresh.skin_tone = 1
+    jane_fresh.facial_attributes = b""
+    jane_fresh._base.outfits = b""
+    jane_fresh.genetic_data = FakeGeneticData(b"")
+
+    sim_map = {1001: active_info, 2001: jane_src}
+    create_calls = []
+    spawn_calls = []
+    cheat_calls = []
+
+    class FakeMgr:
+        def __init__(self, m):
+            self._m = m
+
+        def get(self, k):
+            return self._m.get(k)
+
+        def values(self):
+            return self._m.values()
+
+    class FakeSimSpawner:
+        @staticmethod
+        def create_sim_infos(creators, **_kw):
+            create_calls.append(creators[0])
+            sim_map[3001] = jane_fresh
+            return ([jane_fresh], None)
+
+        @staticmethod
+        def spawn_sim(sinfo, sim_position=None):
+            spawn_calls.append(sinfo.sim_id)
+            return True
+
+    services_mod = types.ModuleType("services")
+    services_mod.sim_info_manager = lambda: FakeMgr(sim_map)
+    services_mod.active_sim_info = lambda: active_info
+    services_mod.account_service = lambda: types.SimpleNamespace(get_current_account=lambda: "acct")
+    services_mod.client_manager = lambda: types.SimpleNamespace(
+        get_first_client=lambda: types.SimpleNamespace(id=7)
+    )
+    services_mod.get_instance_manager = lambda _t: FakeMgr({})
+
+    sims4_mod = types.ModuleType("sims4")
+    sims4_commands_mod = types.SimpleNamespace(
+        client_cheat=lambda cmd, cid: cheat_calls.append((cmd, cid))
+    )
+    sims4_mod.commands = sims4_commands_mod
+
+    mods = {
+        "services": services_mod,
+        "protocolbuffers": types.SimpleNamespace(
+            Outfits_pb2=types.SimpleNamespace(OutfitList=FakeOutfitList)
+        ),
+        "sims4": sims4_mod,
+        "sims4.resources": types.SimpleNamespace(
+            Types=types.SimpleNamespace(TRAIT=1, RELATIONSHIP_BIT=2)
+        ),
+        "sims4.commands": sims4_commands_mod,
+        "sims": types.ModuleType("sims"),
+        "sims.outfits": types.ModuleType("sims.outfits"),
+        "sims.outfits.outfit_enums": types.SimpleNamespace(
+            BodyType=FakeBodyType,
+            OutfitCategory=FakeOutfitCategory,
+        ),
+        "sims.sim_info_types": types.SimpleNamespace(
+            Age=types.SimpleNamespace(TODDLER=1, CHILD=2, TEEN=3, YOUNGADULT=4, ADULT=5, ELDER=6),
+            Gender=types.SimpleNamespace(MALE=1, FEMALE=2),
+        ),
+        "sims.sim_spawner": types.SimpleNamespace(
+            SimCreator=lambda **kw: kw,
+            SimSpawner=FakeSimSpawner,
+        ),
+    }
+    for k, v in mods.items():
+        monkeypatch.setitem(sys.modules, k, v)
+
+    # 1. Capture Jane's look
+    cap = mut_mod.capture_sim_appearance({"sim_id": 2001})
+    assert cap["ok"] is True
+    assert cap["full_name"] == "Jane Doe"
+    assert cap["outfit_count"] == 1
+    app = cap["appearance"]
+    assert app["physique"] == "0.2,0.5"
+    assert app["skin_tone"] == 12345
+    assert app["skin_tone_val_shift"] == -0.25
+    assert app["voice_pitch"] == 0.65
+    assert app["voice_actor"] == 2
+    assert base64.b64decode(app["facial_attributes_b64"]) == b"face_bytes_v1"
+    assert base64.b64decode(app["outfits_b64"]) == b"saved_outfits_blob"
+    assert base64.b64decode(app["genetic_data_b64"]) == b"gen_bytes_v1"
+    assert app["cas_parts_by_slot"] == {"hair": 999, "top": 888, "bottom": 777}
+
+    # 2. Spawn with reuse_existing=True reuses existing Jane Doe (2001), no create_sim_infos call
+    reuse_res = mut_mod.generate_sim_from_card({
+        "first_name": "Jane",
+        "last_name": "Doe",
+        "age": "young_adult",
+        "gender": "female",
+        "reuse_existing": True,
+        "spawn_on_lot": True,
+        "appearance": app,
+    })
+    assert reuse_res["sim_id"] == 2001
+    assert reuse_res["reused_existing"] is True
+    assert create_calls == []
+    assert spawn_calls == [2001]
+
+    # 3. Spawn with reuse_existing=False creates fresh copy (3001) and restores full saved appearance
+    fresh_res = mut_mod.generate_sim_from_card({
+        "first_name": "Jane",
+        "last_name": "Doe",
+        "age": "young_adult",
+        "gender": "female",
+        "reuse_existing": False,
+        "spawn_on_lot": True,
+        "appearance": app,
+    })
+    assert fresh_res["sim_id"] == 3001
+    assert fresh_res["reused_existing"] is False
+    assert len(create_calls) == 1
+    assert jane_fresh.physique == "0.2,0.5"
+    assert jane_fresh.skin_tone == 12345
+    assert jane_fresh.facial_attributes == b"face_bytes_v1"
+    assert jane_fresh._base.outfits == b"saved_outfits_blob"
+    assert jane_fresh.genetic_data.raw == b"gen_bytes_v1"
+    assert "physical" in jane_fresh.resent
+    assert "outfits" in jane_fresh.resent
+    assert "outfits" in fresh_res["applied_appearance"]
+
+    # 4. apply_sim_appearance_rpc applies appearance onto target
+    jane_fresh.physique = "0,0"
+    apply_res = mut_mod.apply_sim_appearance_rpc({
+        "sim_id": 3001,
+        "appearance": {"physique": "0.8,0.1"},
+    })
+    assert apply_res["ok"] is True
+    assert jane_fresh.physique == "0.8,0.1"
+
+    # 5. open_sim_in_cas runs cas.fulleditmode + sims.modify_in_cas_with_householdId
+    cas_res = mut_mod.open_sim_in_cas({"sim_id": 2001, "full_edit": True})
+    assert cas_res == {"ok": True, "sim_id": 2001, "full_edit": True}
+    assert cheat_calls == [
+        ("cas.fulleditmode", 7),
+        ("sims.modify_in_cas_with_householdId 2001", 7),
+    ]
+
+
+
