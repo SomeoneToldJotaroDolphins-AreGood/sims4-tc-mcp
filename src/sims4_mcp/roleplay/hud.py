@@ -201,6 +201,27 @@ class HUDClient:
             params["apply_to_sim_id"] = int(apply_to_sim_id)
         return self._call("daemon.import_tray", params, timeout=15.0)
 
+    def auto_generate_look(
+        self,
+        card_id: str | None = None,
+        *,
+        style_prompt: str = "",
+        apply_to_sim_id: int | None = None,
+        replace: bool = False,
+        switch_to_outfit: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "style_prompt": style_prompt,
+            "replace": bool(replace),
+        }
+        if card_id:
+            params["card_id"] = card_id
+        if apply_to_sim_id is not None:
+            params["apply_to_sim_id"] = int(apply_to_sim_id)
+        if switch_to_outfit:
+            params["switch_to_outfit"] = switch_to_outfit
+        return self._call("daemon.auto_generate_look", params, timeout=90.0)
+
     def open_cas(self, sim_id: int, *, full_edit: bool = True) -> dict[str, Any]:
         return self._call(
             "daemon.open_cas",
@@ -547,6 +568,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             self._poll_source_id: int | None = None
             self._thinking_row: Gtk.Widget | None = None
             self._active_file_chooser: Any = None
+            self._active_tray_dialog: Any = None
 
             self._target_items: list[tuple[int, str]] = []
             self._card_items: list[str] = []
@@ -780,7 +802,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             pop.set_autohide(True)
 
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-            box.set_size_request(260, -1)
+            box.set_size_request(290, -1)
             box.set_margin_start(8)
             box.set_margin_end(8)
             box.set_margin_top(8)
@@ -794,13 +816,34 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             self.look_status_label.set_wrap(True)
             box.append(self.look_status_label)
 
+            self.look_prompt_entry = Gtk.Entry()
+            self.look_prompt_entry.set_placeholder_text("Optional style note (e.g. gothic, glasses)…")
+            self.look_prompt_entry.connect("activate", lambda _e: self._on_auto_generate_look())
+            box.append(self.look_prompt_entry)
+
+            self.auto_look_btn = Gtk.Button(label="Auto-Generate Look (AI)")
+            self.auto_look_btn.add_css_class("suggested-action")
+            self.auto_look_btn.set_tooltip_text(
+                "Use active LLM + CAS catalog to generate outfits & apply to target Sim"
+            )
+            self.auto_look_btn.connect("clicked", lambda _b: self._on_auto_generate_look())
+            box.append(self.auto_look_btn)
+
+            self.import_tray_btn = Gtk.Button(label="Import Base Sim from Tray…")
+            self.import_tray_btn.set_tooltip_text(
+                "Load a hand-crafted Sim face/body from The Sims 4/Tray/"
+            )
+            self.import_tray_btn.connect("clicked", lambda _b: self._on_import_tray_clicked())
+            box.append(self.import_tray_btn)
+
+            box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+
             self.edit_cas_btn = Gtk.Button(label="Edit Target in CAS")
             self.edit_cas_btn.set_tooltip_text("Open target Sim in Create-a-Sim (full edit mode)")
             self.edit_cas_btn.connect("clicked", lambda _b: self._on_open_cas())
             box.append(self.edit_cas_btn)
 
             self.save_look_btn = Gtk.Button(label="Save Target's Look to Card")
-            self.save_look_btn.add_css_class("suggested-action")
             self.save_look_btn.set_tooltip_text("Capture target Sim's face, body, skin, voice, and outfits")
             self.save_look_btn.connect("clicked", lambda _b: self._on_save_look())
             box.append(self.save_look_btn)
@@ -1648,6 +1691,162 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             def _work() -> None:
                 res = self.client.apply_look(int(sid), str(cid) if cid else None)
                 self._post_ui(lambda: self._on_action(res, f"Applied saved look to target"))
+
+            self._spawn_worker(_work)
+
+        def _on_auto_generate_look(self) -> None:
+            if hasattr(self, "look_popover"):
+                self.look_popover.popdown()
+            cid = self._selected_card_id()
+            sid = self._selected_target_sim_id()
+            style_prompt = self.look_prompt_entry.get_text().strip() if hasattr(self, "look_prompt_entry") else ""
+            if hasattr(self, "auto_look_btn"):
+                self.auto_look_btn.set_sensitive(False)
+            start_msg = f"Generating AI look for {cid or 'card'}…"
+            self._show_toast(start_msg)
+            self._append_system(start_msg)
+
+            def _work() -> None:
+                res = self.client.auto_generate_look(
+                    str(cid) if cid else None,
+                    style_prompt=style_prompt,
+                    apply_to_sim_id=int(sid) if sid else None,
+                )
+                self._post_ui(lambda: self._on_auto_look_done(res, cid))
+
+            self._spawn_worker(_work)
+
+        def _on_auto_look_done(self, res: dict[str, Any], cid: str | None) -> None:
+            if hasattr(self, "auto_look_btn"):
+                self.auto_look_btn.set_sensitive(True)
+            if not res.get("ok"):
+                err_msg = f"AI look failed: {res.get('error', 'unknown')}"
+                self._show_toast(err_msg)
+                self._append_system(err_msg)
+                return
+            if hasattr(self, "look_prompt_entry"):
+                self.look_prompt_entry.set_text("")
+            outfits_n = len(res.get("outfits_by_category") or {})
+            model_used = str(res.get("model_used") or "heuristic")
+            applied_note = ""
+            applied = res.get("applied")
+            if isinstance(applied, dict):
+                applied_note = " · applied live" if applied.get("ok") else f" · apply failed: {applied.get('error', 'unknown')}"
+            msg = f"AI look generated for {cid or res.get('card_id') or 'card'} ({outfits_n} outfits, {model_used}){applied_note}"
+            self._show_toast(msg)
+            self._append_system(msg)
+            notes = str(res.get("notes") or "").strip()
+            if notes:
+                self._append_system(f"Stylist note: {notes}")
+            self.refresh_scene()
+
+        def _on_import_tray_clicked(self) -> None:
+            if hasattr(self, "look_popover"):
+                self.look_popover.popdown()
+
+            def _work() -> None:
+                res = self.client.list_tray()
+                self._post_ui(lambda: self._on_tray_list_loaded(res))
+
+            self._spawn_worker(_work)
+
+        def _on_tray_list_loaded(self, res: dict[str, Any]) -> None:
+            if not res.get("ok"):
+                err_msg = f"Tray list failed: {res.get('error', 'unknown')}"
+                self._show_toast(err_msg)
+                self._append_system(err_msg)
+                return
+            households = list(res.get("households") or [])
+            rows_data: list[tuple[str, int, str, str]] = []
+            for hh in households:
+                tid = str(hh.get("tray_id") or "")
+                hh_name = str(hh.get("name") or tid)
+                sims = list(hh.get("sims") or [])
+                if not sims:
+                    rows_data.append((tid, 0, hh_name, hh_name))
+                else:
+                    for idx, sim in enumerate(sims):
+                        sname = str(sim.get("full_name") or f"{sim.get('first_name', '')} {sim.get('last_name', '')}").strip() or hh_name
+                        rows_data.append((tid, idx, sname, hh_name))
+
+            if not rows_data:
+                msg = "No Sim presets found in The Sims 4/Tray/"
+                self._show_toast(msg)
+                self._append_system(msg)
+                return
+
+            dlg = Gtk.Window(title="Import Base Sim from Tray")
+            dlg.set_transient_for(self)
+            dlg.set_modal(True)
+            dlg.set_default_size(380, 320)
+            self._active_tray_dialog = dlg
+
+            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            outer.set_margin_start(12)
+            outer.set_margin_end(12)
+            outer.set_margin_top(12)
+            outer.set_margin_bottom(12)
+            dlg.set_child(outer)
+
+            hint = Gtk.Label(label="Select a Sim preset to import into the active card's look:")
+            hint.add_css_class("caption")
+            hint.add_css_class("dim-label")
+            hint.set_xalign(0.0)
+            outer.append(hint)
+
+            scroll = Gtk.ScrolledWindow()
+            scroll.set_vexpand(True)
+            outer.append(scroll)
+
+            listbox = Gtk.ListBox()
+            listbox.set_selection_mode(Gtk.SelectionMode.NONE)
+            scroll.set_child(listbox)
+
+            for tid, sidx, sname, hh_name in rows_data:
+                row = Gtk.ListBoxRow()
+                rbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                rbox.set_margin_start(8)
+                rbox.set_margin_end(8)
+                rbox.set_margin_top(6)
+                rbox.set_margin_bottom(6)
+                title_lbl = Gtk.Label(label=sname)
+                title_lbl.set_xalign(0.0)
+                sub_lbl = Gtk.Label(label=f"{hh_name} · {tid}")
+                sub_lbl.add_css_class("caption")
+                sub_lbl.add_css_class("dim-label")
+                sub_lbl.set_xalign(0.0)
+                rbox.append(title_lbl)
+                rbox.append(sub_lbl)
+                row.set_child(rbox)
+                row._tray_meta = (tid, sidx, sname)  # type: ignore[attr-defined]
+                listbox.append(row)
+
+            def _on_row_activated(_lb: Any, row: Any) -> None:
+                tid, sidx, sname = row._tray_meta
+                dlg.close()
+                self._active_tray_dialog = None
+                self._import_tray_preset(tid, sidx, sname)
+
+            def _on_close(_win: Any) -> bool:
+                self._active_tray_dialog = None
+                return False
+
+            listbox.connect("row-activated", _on_row_activated)
+            dlg.connect("close-request", _on_close)
+            dlg.present()
+
+        def _import_tray_preset(self, tray_id: str, sim_index: int = 0, label: str = "") -> None:
+            cid = self._selected_card_id()
+            sid = self._selected_target_sim_id()
+
+            def _work() -> None:
+                res = self.client.import_tray(
+                    tray_id,
+                    card_id=str(cid) if cid else None,
+                    sim_index=sim_index,
+                    apply_to_sim_id=int(sid) if sid else None,
+                )
+                self._post_ui(lambda: self._on_action(res, f"Imported Tray base Sim: {label or tray_id}"))
 
             self._spawn_worker(_work)
 

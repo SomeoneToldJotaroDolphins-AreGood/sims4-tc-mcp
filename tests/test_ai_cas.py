@@ -615,3 +615,142 @@ def test_mcp_and_daemon_ai_cas_tools(tmp_path, monkeypatch):
         ]
 
     asyncio.run(_exercise_daemon())
+
+
+def test_auto_generate_card_look_heuristic_llm_daemon_and_mcp(tmp_path, monkeypatch):
+    from sims4_mcp.roleplay import cas_generator
+    from sims4_mcp.roleplay.config import RoleplayConfig, default_config
+    from sims4_mcp.roleplay.llm_client import DryRunLLMClient, LLMResponse
+
+    home = tmp_path / "rp_home"
+    _write_test_card(home, "elena", "Elena Vance")
+    monkeypatch.setenv("SIMS4_ST_HOME", str(home))
+    monkeypatch.setenv("SIMS4_MCP_CACHE_DIR", str(tmp_path / "cache"))
+    catalog.seed_builtin_fallback_catalog()
+
+    card = cards.find_character_card("elena", home)
+    # Seed existing facial sliders + tray_preset_id to confirm auto-generate preserves them
+    cards.save_character_look(
+        "elena",
+        {
+            "tray_preset_id": "0x00000000!0xdeadbeef",
+            "facial_sliders": {
+                "sculpts": [0x1234],
+                "face_modifiers": [{"key": 0xAAAA, "amount": 0.25}],
+                "body_modifiers": [],
+            },
+        },
+        home,
+    )
+
+    # 1. DryRun / heuristic fallback produces multi-outfit look and preserves sliders + tray_preset_id
+    cfg = RoleplayConfig()
+    res_h = asyncio.run(
+        cas_generator.auto_generate_card_look(
+            card,
+            config=cfg,
+            llm=DryRunLLMClient(),
+            home=home,
+            style_prompt="glasses rose lipstick",
+        )
+    )
+    assert res_h["ok"] is True
+    assert res_h["used_llm"] is False
+    assert res_h["model_used"] == "heuristic"
+    assert "EVERYDAY" in res_h["outfits_by_category"]
+    assert "FORMAL" in res_h["outfits_by_category"]
+    assert res_h["cas_parts_by_slot"]["glasses"] == 0x10009
+    assert res_h["cas_parts_by_slot"]["lipstick"] == 0x1000B
+    saved_after = cards.load_character_look(card, home)
+    assert saved_after is not None
+    assert saved_after["tray_preset_id"] == "0x00000000!0xdeadbeef"
+    assert saved_after["facial_sliders"]["sculpts"] == [0x1234]
+
+    # 2. Fake live LLM returns fenced JSON with one hallucinated CASP ID -> hallucinated ID dropped w/ warning
+    class _FakeLLM:
+        async def chat(self, **_kw):
+            return LLMResponse(
+                model="fake-stylist-v1",
+                content=(
+                    "```json\n"
+                    + json.dumps({
+                        "notes": "Refined dark formal styling",
+                        "physique": "0.1,0.35",
+                        "cas_parts_by_slot": {
+                            "hair": 0x10001,
+                            "eyes": 0x10006,
+                            "top": 0x10003,
+                            "bottom": 0x10004,
+                            "shoes": 0x10005,
+                            "hat": 999999999,  # hallucinated!
+                        },
+                        "outfits_by_category": {
+                            "FORMAL": {"full_body": 0x10007, "lipstick": 0x1000B, "shoes": 0x10005},
+                        },
+                    })
+                    + "\n```"
+                ),
+            )
+
+    cfg_live = default_config()
+    cfg_live.active_profile = "openrouter_balanced"
+    res_llm = asyncio.run(
+        cas_generator.auto_generate_card_look(
+            card,
+            config=cfg_live,
+            llm=_FakeLLM(),
+            home=home,
+            style_prompt="dark formal",
+        )
+    )
+    assert res_llm["ok"] is True
+    assert res_llm["used_llm"] is True
+    assert res_llm["model_used"] == "fake-stylist-v1"
+    assert any("999999999" in w for w in res_llm["warnings"])
+    assert res_llm["outfits_by_category"]["FORMAL"]["full_body"] == 0x10007
+    assert res_llm["outfits_by_category"]["FORMAL"]["hair"] == 0x10001
+    saved_after_llm = cards.load_character_look(card, home)
+    assert saved_after_llm is not None
+    assert saved_after_llm["physique"] == "0.10,0.35"
+
+    # 3. Daemon control handler + live RPC forwarding
+    rpc_calls: list[tuple[str, dict]] = []
+
+    async def _exercise_daemon() -> None:
+        daemon = RoleplayDaemon(home=home, dry_run=True)
+        daemon.hub._writer = types.SimpleNamespace(is_closing=lambda: False)  # type: ignore[assignment]
+
+        async def _fake_rpc(method, params, timeout=10.0):
+            rpc_calls.append((method, params))
+            return {"ok": True, "sim_id": params.get("sim_id", 2001)}
+
+        monkeypatch.setattr(daemon.hub, "rpc", _fake_rpc)
+        dres = await daemon.handle_control("daemon.auto_generate_look", {
+            "card_id": "elena",
+            "style_prompt": "cozy casual",
+            "apply_to_sim_id": 2001,
+            "switch_to_outfit": "FORMAL",
+        })
+        assert dres["ok"] is True
+        assert dres["applied"]["ok"] is True
+        assert rpc_calls[-1][0] == "apply_sim_appearance"
+        assert rpc_calls[-1][1]["switch_to_outfit"] == "FORMAL"
+
+    asyncio.run(_exercise_daemon())
+
+    # 4. MCP tool smoke test (with dry_run profile)
+    class _FakeBridge:
+        def call_sync(self, method, params):
+            rpc_calls.append((f"mcp:{method}", params))
+            return {"ok": True, "sim_id": params.get("sim_id", 2001)}
+
+    monkeypatch.setattr(server, "get_bridge_client", lambda: _FakeBridge())
+    monkeypatch.setattr(
+        "sims4_mcp.roleplay.config.load_config",
+        lambda *_a, **_kw: RoleplayConfig(active_profile="dry_run"),
+    )
+    mres = server.auto_generate_card_look("elena", style_prompt="classic", apply_to_sim_id=2001)
+    assert mres["ok"] is True
+    assert mres["applied"]["ok"] is True
+    assert rpc_calls[-1][0] == "mcp:apply_sim_appearance"
+

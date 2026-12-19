@@ -29,7 +29,7 @@ from .cards import (
     summarize_character_look,
     update_character_look,
 )
-from . import facial, tray
+from . import cas_generator, facial, tray
 from .config import RoleplayConfig, init_workspace, load_config, load_env_file, resolve_home, save_config
 from .harness import RoleplayHarness
 from .llm_client import DryRunLLMClient, LLMClient, OpenAICompatClient
@@ -408,6 +408,40 @@ class RoleplayDaemon:
                     },
                 )
             res.pop("look", None)
+            return res
+
+        if method == "daemon.auto_generate_look":
+            cid = str(params.get("card_id") or self.config.active_character)
+            try:
+                card = find_character_card(cid, self.home)
+            except FileNotFoundError as exc:
+                return {"ok": False, "error": str(exc)}
+            res = await cas_generator.auto_generate_card_look(
+                card,
+                config=self.config,
+                llm=self.harness.llm,
+                home=self.home,
+                style_prompt=str(params.get("style_prompt") or ""),
+                replace=bool(params.get("replace", False)),
+            )
+            apply_sid = int(params.get("apply_to_sim_id") or 0)
+            if apply_sid and self.hub.is_connected:
+                bp = build_cas_blueprint(card, mode="edit_existing", target_sim_id=apply_sid, home=self.home)
+                rpc_payload: dict[str, Any] = {
+                    "sim_id": apply_sid,
+                    "appearance": bp.get("appearance") or {},
+                    "cas_parts_by_slot": bp.get("cas_parts_by_slot") or {},
+                    "outfits_by_category": bp.get("outfits_by_category") or {},
+                    "facial_sliders": bp.get("facial_sliders") or {},
+                }
+                if params.get("switch_to_outfit"):
+                    rpc_payload["switch_to_outfit"] = str(params["switch_to_outfit"])
+                res["applied"] = await self.hub.rpc("apply_sim_appearance", rpc_payload)
+            self._log(
+                f"daemon.auto_generate_look ok card_id={card.card_id} "
+                f"llm={res.get('used_llm')} model={res.get('model_used')} "
+                f"outfits={len(res.get('outfits_by_category') or {})}"
+            )
             return res
 
         if method == "daemon.apply_look":

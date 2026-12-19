@@ -1040,7 +1040,38 @@ def test_hud_client_import_card_and_gtk_button(gtk_offscreen, monkeypatch):
         assert fake_client.imported_paths == ["/tmp/mara.png"]
         assert win._card_items == ["jane_doe", "mara"]
         assert win._selected_card_id() == "mara"
+        assert hasattr(win, "auto_look_btn")
+        assert hasattr(win, "import_tray_btn")
     finally:
         win.close()
         pump()
+
+
+def test_hud_client_auto_generate_look_payload(monkeypatch):
+    seen: list[tuple[str, dict, float]] = []
+    client = HUDClient()
+    monkeypatch.setattr(
+        client,
+        "_call",
+        lambda m, p, timeout=10.0: (seen.append((m, p, timeout)) or {"ok": True}),
+    )
+    res = client.auto_generate_look(
+        "elena",
+        style_prompt="gothic glasses",
+        apply_to_sim_id=2001,
+        replace=True,
+        switch_to_outfit="FORMAL",
+    )
+    assert res["ok"] is True
+    assert seen == [(
+        "daemon.auto_generate_look",
+        {
+            "style_prompt": "gothic glasses",
+            "replace": True,
+            "card_id": "elena",
+            "apply_to_sim_id": 2001,
+            "switch_to_outfit": "FORMAL",
+        },
+        90.0,
+    )]
 

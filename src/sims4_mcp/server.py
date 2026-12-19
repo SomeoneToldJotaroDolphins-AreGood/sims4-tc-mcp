@@ -1005,6 +1005,47 @@ def edit_card_look(
 
 
 @mcp.tool()
+def auto_generate_card_look(
+    card_id: str,
+    style_prompt: str = "",
+    replace: bool = False,
+    apply_to_sim_id: Optional[int] = None,
+    switch_to_outfit: Optional[str] = None,
+) -> dict:
+    """Use the active roleplay LLM + indexed CASP catalog to generate and save a Character Card look."""
+    import asyncio
+    from .roleplay.cas_generator import auto_generate_card_look as _auto_generate
+    from .roleplay.config import load_config as _load_rp_config
+    from .roleplay.config import load_env_file as _load_rp_env
+    from .roleplay.llm_client import DryRunLLMClient, OpenAICompatClient
+
+    try:
+        card = find_character_card(card_id)
+    except FileNotFoundError as exc:
+        return {"ok": False, "error": str(exc)}
+
+    _load_rp_env()
+    rp_cfg = _load_rp_config()
+    llm_client = DryRunLLMClient() if rp_cfg.active_profile == "dry_run" else OpenAICompatClient()
+    res = asyncio.run(
+        _auto_generate(
+            card,
+            config=rp_cfg,
+            llm=llm_client,
+            style_prompt=style_prompt,
+            replace=replace,
+        )
+    )
+    if apply_to_sim_id:
+        res["applied"] = apply_card_look(
+            card.card_id,
+            int(apply_to_sim_id),
+            switch_to_outfit=switch_to_outfit,
+        )
+    return res
+
+
+@mcp.tool()
 def list_tray_presets(tray_dir: Optional[str] = None) -> dict:
     """List household & Sim presets available under ``The Sims 4/Tray/``."""
     from .roleplay.tray import list_tray_households
