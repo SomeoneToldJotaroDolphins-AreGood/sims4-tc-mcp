@@ -3203,11 +3203,13 @@ def test_filter_valid_affordances_walk_to_sim_and_self_stand(monkeypatch):
             return types.SimpleNamespace(position=pos, routing_surface=routing_surface, is_terrain=True)
 
     class FakePickInfo:
-        def __init__(self, pick_type=0, target=None, location=None, routing_surface=None):
+        def __init__(self, pick_type=0, target=None, location=None, routing_surface=None, lot_id=None, level=0):
             self.pick_type = pick_type
             self.target = target
             self.location = location
             self.routing_surface = routing_surface
+            self.lot_id = lot_id
+            self.level = level
 
     class FakePickType:
         PICK_TERRAIN = 6
@@ -3322,7 +3324,7 @@ def test_filter_valid_affordances_walk_to_sim_and_self_stand(monkeypatch):
             if affordance.guid64 in (77365, 14410) and reject_all_terrain[0]:
                 return _RejectResult("routing_blocked")
             if (
-                affordance.guid64 == 77365
+                affordance.guid64 == 14410
                 and reject_gonear_terrain[0]
                 and getattr(getattr(context, "pick", None), "pick_type", None) == FakePickType.PICK_TERRAIN
             ):
@@ -3352,6 +3354,8 @@ def test_filter_valid_affordances_walk_to_sim_and_self_stand(monkeypatch):
     services_mod = sys.modules["services"]
     services_mod.sim_info_manager = lambda: types.SimpleNamespace(get=lambda sid: info_map.get(sid))
     services_mod.get_instance_manager = lambda _t: types.SimpleNamespace(get=lambda aid: aff_map.get(int(aid)), types=aff_map)
+    services_mod.active_lot_id = lambda: 4242
+    services_mod.active_lot = lambda: types.SimpleNamespace(is_position_on_lot=lambda _pos: True)
 
     # 1. filter_valid_affordances via BridgeRuntime RPC
     rt = rt_mod.BridgeRuntime()
@@ -3361,34 +3365,37 @@ def test_filter_valid_affordances_walk_to_sim_and_self_stand(monkeypatch):
     assert vres["valid_ids"] == [77365, 13983]
     assert vres["invalid_ids"] == [259665, 99001, 99002]
 
-    # 2. Direct walk_to_sim via terrain-gonear with TerrainPoint + PickInfo
+    # 2. Direct walk_to_sim routes via exact terrain-gohere (14410) FIRST with lot_id + level in PickInfo
     res_walk = exec_mod.execute_sim_actions([
         {"sim_id": 1001, "target_sim_id": 2002, "affordance_id": 77365, "action_type": "walk_to_sim", "intent": "walk towards Jane"}
     ])["results"][0]
     assert res_walk["status"] == "queued"
-    assert res_walk["affordance_id"] == 77365
+    assert res_walk["affordance_id"] == 14410
+    assert res_walk.get("adapted") is None
     assert res_walk["fallback_used"] is False
-    assert pushed_calls[-1][1] == 77365
+    assert pushed_calls[-1][1] == 14410
     assert getattr(pushed_calls[-1][2], "is_terrain", False) is True
     assert pushed_calls[-1][3].pick_type == FakePickType.PICK_TERRAIN
+    assert pushed_calls[-1][3].lot_id == 4242
+    assert pushed_calls[-1][3].level == 0
 
-    # 3. Unloaded DLC affordance (259665 Fox_Walk_ToPoint) with walk intent routes via terrain-gonear
+    # 3. Unloaded DLC affordance (259665 Fox_Walk_ToPoint) with walk intent routes via terrain-gohere (14410)
     res_rec = exec_mod.execute_sim_actions([
         {"sim_id": 1001, "target_sim_id": 2002, "affordance_id": 259665, "intent": "walk towards Jane"}
     ])["results"][0]
     assert res_rec["status"] == "queued"
-    assert res_rec["affordance_id"] == 77365
+    assert res_rec["affordance_id"] == 14410
     assert res_rec["adapted"] is True
     assert res_rec["requested_affordance_id"] == 259665
 
-    # 4. PICK_TERRAIN rejection falls back to PICK_FLOOR cleanly
+    # 4. PICK_TERRAIN rejection falls back to PICK_FLOOR cleanly on terrain-gohere (14410)
     reject_gonear_terrain[0] = True
     pushed_calls.clear()
     res_floor = exec_mod.execute_sim_actions([
         {"sim_id": 1001, "target_sim_id": 2002, "affordance_id": 77365, "action_type": "walk_to_sim", "intent": "approach"}
     ])["results"][0]
     assert res_floor["status"] == "queued"
-    assert res_floor["affordance_id"] == 77365
+    assert res_floor["affordance_id"] == 14410
     assert pushed_calls[0][3].pick_type == FakePickType.PICK_TERRAIN
     assert pushed_calls[1][3].pick_type == FakePickType.PICK_FLOOR
 
@@ -3436,11 +3443,13 @@ def test_attractor_point_ignored_sit_intimate_skipped_and_walk_away_routing(monk
             return types.SimpleNamespace(position=pos, routing_surface=routing_surface, is_terrain=True)
 
     class FakePickInfo:
-        def __init__(self, pick_type=0, target=None, location=None, routing_surface=None):
+        def __init__(self, pick_type=0, target=None, location=None, routing_surface=None, lot_id=None, level=0):
             self.pick_type = pick_type
             self.target = target
             self.location = location
             self.routing_surface = routing_surface
+            self.lot_id = lot_id
+            self.level = level
 
     class FakePickType:
         PICK_TERRAIN = 6
@@ -3584,6 +3593,232 @@ def test_attractor_point_ignored_sit_intimate_skipped_and_walk_away_routing(monk
     assert res_away_fail["status"] == "failed"
     assert res_away_fail["fallback_used"] is False
     assert all(gid != 13998 for gid, _ in pushed)
+
+
+def test_mutual_walk_to_sim_converges_at_midpoint_and_multipart_bench_seating(monkeypatch):
+    import sys
+    import types
+
+    from sims4_mcp.bridge_mod.sims4_st import executor as exec_mod
+
+    class FakeVec3:
+        def __init__(self, x, y, z):
+            self.x = float(x)
+            self.y = float(y)
+            self.z = float(z)
+
+    class FakeTerrainPoint:
+        @classmethod
+        def create_for_position_and_orientation(cls, pos, routing_surface):
+            return types.SimpleNamespace(position=pos, routing_surface=routing_surface, is_terrain=True)
+
+    class FakePickInfo:
+        def __init__(self, pick_type=0, target=None, location=None, routing_surface=None, lot_id=None, level=0):
+            self.pick_type = pick_type
+            self.target = target
+            self.location = location
+            self.routing_surface = routing_surface
+            self.lot_id = lot_id
+            self.level = level
+
+    class FakePickType:
+        PICK_TERRAIN = 6
+        PICK_FLOOR = 5
+
+    class FakeInteractionContext:
+        SOURCE_SCRIPT = 1
+        SOURCE_SCRIPT_WITH_USER_INTENT = 2
+
+        def __init__(self, sim, source, priority, insert_strategy=None, pick=None):
+            self.sim = sim
+            self.source = source
+            self.priority = priority
+            self.insert_strategy = insert_strategy
+            self.pick = pick
+
+    class FakeSurface:
+        primary_id = 100
+        secondary_id = 1
+
+        def __eq__(self, other):
+            return isinstance(other, FakeSurface) and self.primary_id == other.primary_id and self.secondary_id == other.secondary_id
+
+    services_mod = types.ModuleType("services")
+    monkeypatch.setitem(sys.modules, "services", services_mod)
+
+    sims4_pkg = types.ModuleType("sims4")
+    resources_mod = types.ModuleType("sims4.resources")
+    resources_mod.Types = types.SimpleNamespace(INTERACTION=1, RELATIONSHIP_BIT=2)
+    math_mod = types.ModuleType("sims4.math")
+    math_mod.Vector3 = FakeVec3
+    sims4_pkg.resources = resources_mod
+    sims4_pkg.math = math_mod
+    monkeypatch.setitem(sys.modules, "sims4", sims4_pkg)
+    monkeypatch.setitem(sys.modules, "sims4.resources", resources_mod)
+    monkeypatch.setitem(sys.modules, "sims4.math", math_mod)
+
+    inter_pkg = types.ModuleType("interactions")
+    prio_mod = types.ModuleType("interactions.priority")
+    prio_mod.Priority = types.SimpleNamespace(Low=1, High=2, Critical=3)
+    ctx_mod = types.ModuleType("interactions.context")
+    ctx_mod.InteractionContext = FakeInteractionContext
+    ctx_mod.QueueInsertStrategy = types.SimpleNamespace(NEXT=1, FIRST=2, LAST=3)
+    inter_pkg.priority = prio_mod
+    inter_pkg.context = ctx_mod
+    monkeypatch.setitem(sys.modules, "interactions", inter_pkg)
+    monkeypatch.setitem(sys.modules, "interactions.priority", prio_mod)
+    monkeypatch.setitem(sys.modules, "interactions.context", ctx_mod)
+
+    terrain_mod = types.ModuleType("objects.terrain")
+    terrain_mod.TerrainPoint = FakeTerrainPoint
+    objects_pkg = types.ModuleType("objects")
+    objects_pkg.terrain = terrain_mod
+    monkeypatch.setitem(sys.modules, "objects", objects_pkg)
+    monkeypatch.setitem(sys.modules, "objects.terrain", terrain_mod)
+
+    pick_mod = types.ModuleType("server.pick_info")
+    pick_mod.PickInfo = FakePickInfo
+    pick_mod.PickType = FakePickType
+    server_pkg = types.ModuleType("server")
+    server_pkg.pick_info = pick_mod
+    monkeypatch.setitem(sys.modules, "server", server_pkg)
+    monkeypatch.setitem(sys.modules, "server.pick_info", pick_mod)
+
+    # 1. Mutual walk_to_sim converges at midpoint with terrain height snapping and PickInfo lot_id/level
+    aff_gohere = types.SimpleNamespace(guid64=14410, __name__="terrain-gohere", is_super=True, cheat=False, debug=False)
+    aff_gonear = types.SimpleNamespace(guid64=77365, __name__="terrain-gonear", is_super=True, cheat=False, debug=False)
+    aff_sit = types.SimpleNamespace(guid64=31564, __name__="seating_Sit", is_super=True, cheat=False, debug=False)
+    aff_map = {14410: aff_gohere, 77365: aff_gonear, 31564: aff_sit}
+
+    pushed_walk = {}
+    surf = FakeSurface()
+
+    class _Sim:
+        def __init__(self, sim_id, pos, fwd):
+            self.sim_id = sim_id
+            self.is_sim = True
+            self.position = pos
+            self.forward = fwd
+            self.routing_surface = surf
+            self.parts = ()
+            self.sim_info = None
+            self.queue = []
+            self.pushed_targets = []
+
+        def get_all_running_and_queued_interactions(self):
+            return list(self.queue)
+
+        def push_super_affordance(self, affordance, target, context):
+            if affordance.guid64 in (14410, 77365):
+                pushed_walk[self.sim_id] = (affordance.guid64, target.position, getattr(context, "pick", None))
+            else:
+                self.pushed_targets.append((affordance.guid64, target))
+            return True
+
+    sim_a = _Sim(1001, FakeVec3(0.0, 0.0, 0.0), FakeVec3(1.0, 0.0, 0.0))
+    sim_b = _Sim(2002, FakeVec3(10.0, 0.0, 0.0), FakeVec3(-1.0, 0.0, 0.0))
+    info_a = types.SimpleNamespace(sim_id=1001, first_name="Nova", last_name="Curious", age=types.SimpleNamespace(name="YOUNGADULT"), get_sim_instance=lambda: sim_a)
+    info_b = types.SimpleNamespace(sim_id=2002, first_name="Jane", last_name="Doe", age=types.SimpleNamespace(name="YOUNGADULT"), get_sim_instance=lambda: sim_b)
+    sim_a.sim_info = info_a
+    sim_b.sim_info = info_b
+
+    sim_mgr = types.SimpleNamespace(
+        get=lambda sid: {1001: info_a, 2002: info_b}.get(sid),
+        instanced_sims_gen=lambda: (sim_a, sim_b),
+    )
+    terrain_obj = types.SimpleNamespace(
+        get_routing_surface_height_at=lambda _x, _z, _surf: 152.5,
+    )
+    services_mod.sim_info_manager = lambda: sim_mgr
+    services_mod.get_instance_manager = lambda _t: types.SimpleNamespace(get=lambda aid: aff_map.get(int(aid)), types=aff_map)
+    services_mod.terrain_service = lambda: types.SimpleNamespace(terrain_object=lambda: terrain_obj)
+    services_mod.active_lot_id = lambda: 777
+    services_mod.active_lot = lambda: types.SimpleNamespace(is_position_on_lot=lambda _p: True)
+
+    res_mutual = exec_mod.execute_sim_actions([
+        {"sim_id": 1001, "target_sim_id": 2002, "affordance_id": 77365, "action_type": "walk_to_sim", "intent": "walk towards Jane"},
+        {"sim_id": 2002, "target_sim_id": 1001, "affordance_id": 77365, "action_type": "walk_to_sim", "intent": "walk towards Nova"},
+    ])["results"]
+    assert all(r["status"] == "queued" and r["affordance_id"] == 14410 for r in res_mutual)
+    pos_a = pushed_walk[1001][1]
+    pos_b = pushed_walk[2002][1]
+    assert abs(pos_a.x - 4.45) < 0.05
+    assert abs(pos_b.x - 5.55) < 0.05
+    assert pos_a.y == 152.5
+    assert pos_b.y == 152.5
+    assert pushed_walk[1001][2].lot_id == 777
+    assert pushed_walk[1001][2].level == 1
+
+    # 2. 3-seat bench + overlapping nap part: same-batch seating claims distinct adjacent seats
+    class FakeBenchPart:
+        def __init__(self, idx, def_name, owner):
+            self.part_group_index = idx
+            self.part_definition = types.SimpleNamespace(__name__=def_name)
+            self.part_owner = owner
+            self.in_use = False
+            self._overlapping = []
+            self._adjacent = []
+
+        def is_disabled(self):
+            return False
+
+        def supports_affordance(self, _aff):
+            return True
+
+        def get_overlapping_parts(self):
+            return list(self._overlapping)
+
+        def adjacent_parts_gen(self):
+            return iter(self._adjacent)
+
+    bench = types.SimpleNamespace(
+        id=9001, is_sim=False, definition=types.SimpleNamespace(name="object_sitDecoBenchCE3x1_01"),
+        position=FakeVec3(5.0, 0.0, 5.0), routing_surface=surf, get_tags=lambda: (), in_use=False,
+    )
+    p0 = FakeBenchPart(0, "objectPart_Sit", bench)
+    p1 = FakeBenchPart(1, "objectPart_Sit", bench)
+    p2 = FakeBenchPart(2, "objectPart_Sit", bench)
+    p3_nap = FakeBenchPart(3, "objectPart_Nap", bench)
+    p0._adjacent = [p1]
+    p1._adjacent = [p0, p2]
+    p2._adjacent = [p1]
+    p0._overlapping = [p3_nap]
+    p1._overlapping = [p3_nap]
+    p2._overlapping = [p3_nap]
+    p3_nap._overlapping = [p0, p1, p2]
+    bench.parts = [p0, p1, p2, p3_nap]
+    services_mod.object_manager = lambda: {9001: bench}
+
+    res_sit_batch = exec_mod.execute_sim_actions([
+        {"sim_id": 1001, "affordance_id": 31564, "target_object_id": 9001, "intent": "sit on bench"},
+        {"sim_id": 2002, "affordance_id": 31564, "target_object_id": 9001, "intent": "sit on bench"},
+    ])["results"]
+    assert all(r["status"] == "queued" for r in res_sit_batch)
+    assert sim_a.pushed_targets[-1][1] is p0
+    assert sim_b.pushed_targets[-1][1] is p1
+
+    # 3. Across separate turns: Sim A has seating_Sit queued on p0 (in_use still False) -> Sim B picks adjacent p1
+    sim_a.queue = [types.SimpleNamespace(target=p0, affordance=aff_sit)]
+    sim_b.pushed_targets.clear()
+    res_sit_later = exec_mod.execute_sim_actions([
+        {"sim_id": 2002, "affordance_id": 31564, "target_object_id": 9001, "intent": "sit on bench"},
+    ])["results"][0]
+    assert res_sit_later["status"] == "queued"
+    assert sim_b.pushed_targets[-1][1] is p1
+
+    # 4. When all seats are queued/occupied, fail cleanly with all_parts_busy instead of stealing p0
+    sim_c = _Sim(3003, FakeVec3(2.0, 0.0, 2.0), FakeVec3(1.0, 0.0, 0.0))
+    info_c = types.SimpleNamespace(sim_id=3003, first_name="Alex", last_name="Solano", age=types.SimpleNamespace(name="YOUNGADULT"), get_sim_instance=lambda: sim_c)
+    sim_c.sim_info = info_c
+    p1.in_use = True
+    p2.in_use = True
+    sim_mgr.get = lambda sid: {1001: info_a, 2002: info_b, 3003: info_c}.get(sid)
+    sim_mgr.instanced_sims_gen = lambda: (sim_a, sim_b, sim_c)
+    res_full = exec_mod.execute_sim_actions([
+        {"sim_id": 3003, "affordance_id": 31564, "target_object_id": 9001, "intent": "sit on bench"},
+    ])["results"][0]
+    assert res_full["status"] == "failed"
+    assert res_full["reason"] == "all_parts_busy"
 
 
 

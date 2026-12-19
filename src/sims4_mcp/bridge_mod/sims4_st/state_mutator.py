@@ -1924,7 +1924,14 @@ def generate_sim_from_card(blueprint, autonomy_lock=None):
     if blueprint.get("spawn_on_lot", True) and sim_info.get_sim_instance() is None:
         active_sim = active_info.get_sim_instance() if active_info is not None else None
         pos = active_sim.position if active_sim is not None else None
-        SimSpawner.spawn_sim(sim_info, sim_position=pos)
+        loc = getattr(active_sim, "location", None) if active_sim is not None else None
+        if loc is not None:
+            try:
+                SimSpawner.spawn_sim(sim_info, sim_location=loc, use_fgl=True)
+            except TypeError:
+                SimSpawner.spawn_sim(sim_info, sim_position=pos)
+        else:
+            SimSpawner.spawn_sim(sim_info, sim_position=pos)
 
     if active_info is not None and int(getattr(active_info, "sim_id", 0) or 0) != int(sim_info.sim_id):
         _ensure_has_met(active_info, sim_info)

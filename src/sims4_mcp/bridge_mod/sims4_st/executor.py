@@ -1132,22 +1132,110 @@ def _compute_retreat_position(sim, target_sim, retreat_dist=3.5):
     return _make_vector3(tx + dist_r, ty, tz, template=tpos)
 
 
-def _make_terrain_point_and_pick(sim, target_sim, pick_type, retreat=False):
-    pos = (
-        _compute_retreat_position(sim, target_sim)
-        if retreat
-        else _compute_approach_position(sim, target_sim)
-    )
+def _snap_position_y(pos, routing_surface):
+    if pos is None or routing_surface is None:
+        return pos
+    try:
+        import services
+        ts = getattr(services, "terrain_service", None)
+        t_obj = None
+        if callable(ts):
+            t_svc = ts()
+            if t_svc is not None and callable(getattr(t_svc, "terrain_object", None)):
+                t_obj = t_svc.terrain_object()
+        elif ts is not None and callable(getattr(ts, "terrain_object", None)):
+            t_obj = ts.terrain_object()
+        height_fn = getattr(t_obj, "get_routing_surface_height_at", None) if t_obj is not None else None
+        if callable(height_fn):
+            h = height_fn(float(pos.x), float(pos.z), routing_surface)
+            if isinstance(h, (int, float)) and not isinstance(h, bool):
+                return _make_vector3(pos.x, h, pos.z, template=pos)
+    except Exception:
+        pass
+    return pos
+
+
+def _compute_meeting_positions(sim_a, sim_b, separation=1.1):
+    apos = getattr(sim_a, "position", None)
+    bpos = getattr(sim_b, "position", None)
+    asurf = getattr(sim_a, "routing_surface", None)
+    bsurf = getattr(sim_b, "routing_surface", None)
+    if apos is None or bpos is None:
+        return None, None, bsurf or asurf
+
+    ax = float(getattr(apos, "x", 0.0))
+    ay = float(getattr(apos, "y", 0.0))
+    az = float(getattr(apos, "z", 0.0))
+    bx = float(getattr(bpos, "x", 0.0))
+    by = float(getattr(bpos, "y", 0.0))
+    bz = float(getattr(bpos, "z", 0.0))
+
+    same_surface = (asurf is not None and bsurf is not None and asurf == bsurf) or (asurf is None or bsurf is None)
+    shared_surface = asurf if (asurf is not None and same_surface) else (bsurf or asurf)
+    if same_surface:
+        mid = _make_vector3((ax + bx) * 0.5, (ay + by) * 0.5, (az + bz) * 0.5, template=bpos)
+    else:
+        mid = _make_vector3(bx, by, bz, template=bpos)
+
+    mid = _snap_position_y(mid, shared_surface)
+    try:
+        import placement
+        start_loc = placement.create_starting_location(position=mid, routing_surface=shared_surface)
+        fgl_ctx = placement.create_fgl_context_for_sim(start_loc, sim_a)
+        fgl_res = placement.find_good_location(fgl_ctx)
+        if fgl_res and fgl_res[0] is not None:
+            mid = _snap_position_y(fgl_res[0], shared_surface)
+    except Exception:
+        pass
+
+    dx = bx - ax
+    dz = bz - az
+    dist = math.sqrt(dx * dx + dz * dz)
+    if dist < 0.05:
+        ux, uz = 1.0, 0.0
+    else:
+        ux, uz = dx / dist, dz / dist
+
+    half = float(separation) * 0.5
+    mx = float(getattr(mid, "x", (ax + bx) * 0.5))
+    my = float(getattr(mid, "y", by))
+    mz = float(getattr(mid, "z", (az + bz) * 0.5))
+    pos_a = _snap_position_y(_make_vector3(mx - ux * half, my, mz - uz * half, template=bpos), shared_surface)
+    pos_b = _snap_position_y(_make_vector3(mx + ux * half, my, mz + uz * half, template=bpos), shared_surface)
+    return pos_a, pos_b, shared_surface
+
+
+def _make_terrain_point_and_pick(
+    sim,
+    target_sim,
+    pick_type,
+    retreat=False,
+    override_pos=None,
+    override_surface=None,
+):
+    if override_pos is not None:
+        pos = override_pos
+    else:
+        pos = (
+            _compute_retreat_position(sim, target_sim)
+            if retreat
+            else _compute_approach_position(sim, target_sim)
+        )
     if pos is None:
         return None, None
-    routing_surface = getattr(target_sim, "routing_surface", None) or getattr(sim, "routing_surface", None)
+    routing_surface = (
+        override_surface
+        if override_surface is not None
+        else (getattr(target_sim, "routing_surface", None) or getattr(sim, "routing_surface", None))
+    )
+    pos = _snap_position_y(pos, routing_surface)
     try:
         import placement
         start_loc = placement.create_starting_location(position=pos, routing_surface=routing_surface)
         fgl_ctx = placement.create_fgl_context_for_sim(start_loc, sim)
         fgl_res = placement.find_good_location(fgl_ctx)
         if fgl_res and fgl_res[0] is not None:
-            pos = fgl_res[0]
+            pos = _snap_position_y(fgl_res[0], routing_surface)
     except Exception:
         pass
 
@@ -1164,29 +1252,66 @@ def _make_terrain_point_and_pick(sim, target_sim, pick_type, retreat=False):
     except Exception:
         terrain_pt = None
 
+    level = 0
+    try:
+        level = int(getattr(routing_surface, "secondary_id", 0) or 0)
+    except Exception:
+        level = 0
+
+    lot_id = 0
+    try:
+        import services
+        on_lot = True
+        active_lot_fn = getattr(services, "active_lot", None)
+        if callable(active_lot_fn):
+            lot = active_lot_fn()
+            if lot is not None and callable(getattr(lot, "is_position_on_lot", None)):
+                on_lot = bool(lot.is_position_on_lot(pos))
+        if on_lot:
+            lot_id_fn = getattr(services, "active_lot_id", None)
+            if callable(lot_id_fn):
+                lot_id = int(lot_id_fn() or 0)
+    except Exception:
+        lot_id = 0
+
     pick = None
     try:
         from server.pick_info import PickInfo
-        pick = PickInfo(
-            pick_type=pick_type,
-            target=terrain_pt,
-            location=pos,
-            routing_surface=routing_surface,
-        )
+        try:
+            pick = PickInfo(
+                pick_type=pick_type,
+                target=terrain_pt,
+                location=pos,
+                routing_surface=routing_surface,
+                lot_id=lot_id,
+                level=level,
+            )
+        except TypeError:
+            pick = PickInfo(
+                pick_type=pick_type,
+                target=terrain_pt,
+                location=pos,
+                routing_surface=routing_surface,
+            )
     except Exception:
         pick = None
 
     return terrain_pt, pick
 
 
-def _dispatch_walk_to_sim(sim, target_sim, inter_mgr, priority_name="high", insert_name="next", retreat=False):
+def _dispatch_walk_to_sim(
+    sim,
+    target_sim,
+    inter_mgr,
+    priority_name="high",
+    insert_name="next",
+    retreat=False,
+    override_pos=None,
+    override_surface=None,
+):
     if inter_mgr is None or target_sim is None:
         return False, "failed", "walk_unavailable", None
-    order = (
-        (TERRAIN_GOHERE_AFFORDANCE_ID, TERRAIN_GONEAR_AFFORDANCE_ID)
-        if retreat
-        else (TERRAIN_GONEAR_AFFORDANCE_ID, TERRAIN_GOHERE_AFFORDANCE_ID)
-    )
+    order = (TERRAIN_GOHERE_AFFORDANCE_ID, TERRAIN_GONEAR_AFFORDANCE_ID)
     aff_cands = []
     for cid in order:
         cand = inter_mgr.get(cid)
@@ -1204,7 +1329,14 @@ def _dispatch_walk_to_sim(sim, target_sim, inter_mgr, priority_name="high", inse
     last_reason = None
     for aff in aff_cands:
         for ptype in pick_types:
-            terrain_pt, pick = _make_terrain_point_and_pick(sim, target_sim, ptype, retreat=retreat)
+            terrain_pt, pick = _make_terrain_point_and_pick(
+                sim,
+                target_sim,
+                ptype,
+                retreat=retreat,
+                override_pos=override_pos,
+                override_surface=override_surface,
+            )
             if terrain_pt is None:
                 last_reason = "terrain_point_unavailable"
                 continue
@@ -1908,46 +2040,167 @@ class PendingMixerQueue(object):
         return dispatched
 
 
-def _candidate_targets(target, affordance, claimed_parts=None):
-    parts = getattr(target, "parts", None)
+def _part_and_overlapping_ids(part):
+    ids = {id(part)}
+    get_ov = getattr(part, "get_overlapping_parts", None)
+    if callable(get_ov):
+        try:
+            for op in (get_ov() or ()):
+                if op is not None:
+                    ids.add(id(op))
+        except Exception:
+            pass
+    return ids
+
+
+def _collect_busy_parts_and_adjacent(target, sim=None, claimed_parts=None):
+    parts = list(getattr(target, "parts", None) or ())
+    part_by_id = {id(p): p for p in parts}
+    busy_ids = set(claimed_parts or ())
+    occupied_parts = []
+
+    for p in parts:
+        pid = id(p)
+        if pid in busy_ids:
+            occupied_parts.append(p)
+            continue
+        is_mine = False
+        in_use_by = getattr(p, "in_use_by", None)
+        if sim is not None and callable(in_use_by):
+            try:
+                is_mine = bool(in_use_by(sim))
+            except Exception:
+                is_mine = False
+        if bool(getattr(p, "in_use", False)) and not is_mine:
+            busy_ids.update(_part_and_overlapping_ids(p))
+            occupied_parts.append(p)
+            continue
+        get_users = getattr(p, "get_users", None)
+        if callable(get_users):
+            try:
+                users = get_users(sims_only=True) or ()
+                if any(u is not None and u is not sim for u in users):
+                    busy_ids.update(_part_and_overlapping_ids(p))
+                    occupied_parts.append(p)
+                    continue
+            except Exception:
+                pass
+        if sim is not None and not is_mine:
+            may_res = getattr(p, "may_reserve", None)
+            if callable(may_res):
+                try:
+                    if not may_res(sim):
+                        busy_ids.add(pid)
+                except Exception:
+                    pass
+
+    # Detect parts already targeted by other Sims' running or queued interactions (across turns)
+    try:
+        import services
+        sim_mgr = services.sim_info_manager()
+        other_sims = []
+        inst_gen = getattr(sim_mgr, "instanced_sims_gen", None)
+        if callable(inst_gen):
+            other_sims = list(inst_gen() or ())
+        elif hasattr(sim_mgr, "values"):
+            for sinfo in list(sim_mgr.values() or ()):
+                if hasattr(sinfo, "get_sim_instance"):
+                    inst = sinfo.get_sim_instance()
+                    if inst is not None:
+                        other_sims.append(inst)
+        for other_sim in other_sims:
+            if other_sim is None or other_sim is sim:
+                continue
+            get_q = getattr(other_sim, "get_all_running_and_queued_interactions", None)
+            if not callable(get_q):
+                continue
+            for si in list(get_q() or ()):
+                si_target = getattr(si, "target", None)
+                if si_target is None:
+                    continue
+                if id(si_target) in part_by_id or getattr(si_target, "part_owner", None) is target:
+                    busy_ids.update(_part_and_overlapping_ids(si_target))
+                    occupied_parts.append(si_target)
+    except Exception:
+        pass
+
+    adjacent_ids = set()
+    for op in occupied_parts:
+        adj_fn = getattr(op, "adjacent_parts_gen", None)
+        if callable(adj_fn):
+            try:
+                for adj_p in (adj_fn() or ()):
+                    if adj_p is not None and id(adj_p) not in busy_ids:
+                        adjacent_ids.add(id(adj_p))
+            except Exception:
+                pass
+    return busy_ids, adjacent_ids
+
+
+def _candidate_targets(target, affordance, claimed_parts=None, sim=None):
+    parts = list(getattr(target, "parts", None) or ())
     if not parts:
         return [target]
-    claimed = claimed_parts or set()
+    busy_ids, adjacent_ids = _collect_busy_parts_and_adjacent(
+        target, sim=sim, claimed_parts=claimed_parts
+    )
+    aff_name = str(getattr(affordance, "__name__", "") or "").lower()
+    is_sit_aff = "sit" in aff_name and "nap" not in aff_name and "sleep" not in aff_name
+
+    adj_preferred = []
     preferred = []
-    other_free = []
-    claimed_or_busy = []
+    nap_or_other_free = []
+    enabled_count = 0
     for p in parts:
         is_dis = getattr(p, "is_disabled", None)
         if callable(is_dis) and is_dis():
             continue
-        in_use = bool(getattr(p, "in_use", False))
-        is_claimed = id(p) in claimed
+        enabled_count += 1
+        pid = id(p)
+        if pid in busy_ids:
+            continue
         supports = getattr(p, "supports_affordance", None)
         is_sup = bool(supports(affordance)) if callable(supports) else True
-        if not in_use and not is_claimed and is_sup:
+        part_def_name = str(getattr(getattr(p, "part_definition", None), "__name__", "") or "").lower()
+        is_nap_part = is_sit_aff and ("nap" in part_def_name or "sleep" in part_def_name)
+        if is_sup and not is_nap_part and pid in adjacent_ids:
+            adj_preferred.append(p)
+        elif is_sup and not is_nap_part:
             preferred.append(p)
-        elif not in_use and not is_claimed:
-            other_free.append(p)
         else:
-            claimed_or_busy.append(p)
-    ordered = preferred + other_free + [target] + claimed_or_busy
-    dedup = []
-    seen_ids = set()
-    for item in ordered:
-        oid = id(item)
-        if oid not in seen_ids:
-            seen_ids.add(oid)
-            dedup.append(item)
-    return dedup
+            nap_or_other_free.append(p)
+
+    free_ordered = adj_preferred + preferred + nap_or_other_free
+    if free_ordered:
+        dedup = []
+        seen_ids = set()
+        for item in free_ordered:
+            oid = id(item)
+            if oid not in seen_ids:
+                seen_ids.add(oid)
+                dedup.append(item)
+        return dedup
+
+    if not busy_ids:
+        return [target]
+    if enabled_count == 1 and not (claimed_parts and id(parts[0]) in claimed_parts):
+        return [target]
+    return []
 
 
 def _push_super_with_parts(sim, affordance, target, context, claimed_parts=None):
+    cands = _candidate_targets(target, affordance, claimed_parts=claimed_parts, sim=sim)
+    if not cands:
+        return False, "failed", "all_parts_busy", target
     last_reason = None
-    for cand in _candidate_targets(target, affordance, claimed_parts=claimed_parts):
+    for cand in cands:
         res = sim.push_super_affordance(affordance, cand, context)
         if res:
             if claimed_parts is not None and cand is not target:
-                claimed_parts.add(id(cand))
+                claimed_parts.update(_part_and_overlapping_ids(cand))
+                actual_target = getattr(getattr(res, "interaction", None), "target", None)
+                if actual_target is not None and actual_target is not target:
+                    claimed_parts.update(_part_and_overlapping_ids(actual_target))
             return True, "queued", None, cand
         last_reason = _reject_reason(res, "push_rejected")
     return False, "failed", last_reason or "push_rejected", target
@@ -2285,6 +2538,39 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
     results = []
     claimed_parts = set()
     dispatched_social_pairs = set()
+
+    # Pre-compute shared meeting points when two Sims walk toward each other in the same batch
+    mutual_walk_targets = {}
+    walk_pairs = {}
+    for act in actions or []:
+        sid_p = int(act.get("sim_id") or 0)
+        tsid_p = int(act.get("target_sim_id") or 0)
+        if not sid_p or not tsid_p or sid_p == tsid_p:
+            continue
+        act_type_p = str(act.get("action_type") or "").lower()
+        if act_type_p == "walk_away_from_sim":
+            continue
+        try:
+            aid_p = int(act.get("affordance_id") or 0)
+        except (TypeError, ValueError):
+            aid_p = 0
+        if act_type_p == "walk_to_sim" or aid_p in (TERRAIN_GONEAR_AFFORDANCE_ID, TERRAIN_GOHERE_AFFORDANCE_ID):
+            walk_pairs[(sid_p, tsid_p)] = True
+    seen_mutual = set()
+    for (sid_a, sid_b) in list(walk_pairs.keys()):
+        pair_key = frozenset((sid_a, sid_b))
+        if (sid_b, sid_a) in walk_pairs and pair_key not in seen_mutual:
+            seen_mutual.add(pair_key)
+            sinfo_a = sim_mgr.get(sid_a)
+            sinfo_b = sim_mgr.get(sid_b)
+            inst_a = sinfo_a.get_sim_instance() if sinfo_a is not None else None
+            inst_b = sinfo_b.get_sim_instance() if sinfo_b is not None else None
+            if inst_a is not None and inst_b is not None:
+                pos_a, pos_b, shared_surf = _compute_meeting_positions(inst_a, inst_b)
+                if pos_a is not None and pos_b is not None:
+                    mutual_walk_targets[sid_a] = (pos_a, shared_surf)
+                    mutual_walk_targets[sid_b] = (pos_b, shared_surf)
+
     for act in actions or []:
         sim_id = int(act.get("sim_id") or 0)
         sim_info = sim_mgr.get(sim_id)
@@ -2489,12 +2775,15 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
 
         # Route directly to another Sim for walk/approach actions instead of pushing a bogus affordance.
         if _is_walk_to_sim_action(act, aff_id, affordance, has_other_target_sim):
+            ov_pos, ov_surf = mutual_walk_targets.get(sim_id, (None, None))
             ok_walk, status_walk, walk_reason, used_walk_aff = _dispatch_walk_to_sim(
                 sim,
                 target_sim_obj,
                 inter_mgr,
                 priority_name=priority_name,
                 insert_name=insert_name,
+                override_pos=ov_pos,
+                override_surface=ov_surf,
             )
             if ok_walk:
                 used_walk_gid = int(getattr(used_walk_aff, "guid64", 0) or 0)
@@ -2514,7 +2803,11 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
                     req_aid_int = int(aff_id or 0)
                 except (TypeError, ValueError):
                     req_aid_int = 0
-                if req_aid_int and req_aid_int != used_walk_gid:
+                is_planned_walk_swap = (
+                    str(act.get("action_type") or "").lower() == "walk_to_sim"
+                    and req_aid_int in (TERRAIN_GONEAR_AFFORDANCE_ID, TERRAIN_GOHERE_AFFORDANCE_ID)
+                )
+                if req_aid_int and req_aid_int != used_walk_gid and not is_planned_walk_swap:
                     walk_entry["adapted"] = True
                     walk_entry["requested_affordance_id"] = aff_id
                     if req_aff_name:
