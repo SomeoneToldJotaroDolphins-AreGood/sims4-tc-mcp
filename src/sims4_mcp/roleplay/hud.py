@@ -2488,7 +2488,24 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
 
             def _work() -> None:
                 res = self.client.apply_look(int(sid), str(cid) if cid else None)
-                self._post_ui(lambda: self._on_action(res, f"Applied saved look to target"))
+                warnings = list(res.get("warnings") or [])
+                slots = list(res.get("applied_cas_slots") or [])
+                outfits = dict(res.get("applied_outfits") or {})
+                app_fields = list(res.get("applied_appearance") or [])
+                if not slots and not outfits and not app_fields:
+                    msg = "No saved look parts were applied to target"
+                else:
+                    parts: list[str] = []
+                    if slots:
+                        parts.append(f"{len(slots)} slots")
+                    if outfits:
+                        parts.append(f"{len(outfits)} outfits")
+                    if app_fields:
+                        parts.append(f"{len(app_fields)} traits")
+                    msg = f"Applied saved look to target ({', '.join(parts)})"
+                if warnings:
+                    msg += f" — warnings: {'; '.join(str(w) for w in warnings[:3])}"
+                self._post_ui(lambda: self._on_action(res, msg))
 
             self._spawn_worker(_work)
 

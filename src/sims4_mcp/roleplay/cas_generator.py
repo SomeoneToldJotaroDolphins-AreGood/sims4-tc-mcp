@@ -75,13 +75,14 @@ def _merge_hits(dest: list[dict[str, Any]], new_hits: list[dict[str, Any]], allo
 def _gather_casp_candidates(
     card: cards.CharacterCard,
     style_prompt: str = "",
-    per_slot_limit: int = 6,
+    per_slot_limit: int = 10,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[int, dict[str, Any]]]:
     """Collect age/gender-appropriate CASP candidates per slot from the catalog."""
     if catalog.catalog_status()["items"] == 0:
         catalog.seed_builtin_fallback_catalog()
     has_real = catalog.real_casp_count() > 0
     ag_mask = cards._age_gender_mask(card.sidecar.age, card.sidecar.gender)
+    age_only_mask = ag_mask & 0x0FFF
     base_query = _card_query_text(card, style_prompt)
 
     candidates_by_slot: dict[str, list[dict[str, Any]]] = {}
@@ -93,7 +94,7 @@ def _gather_casp_candidates(
         *,
         outfit_category: str | None = None,
         limit: int = per_slot_limit,
-        use_age_gender: bool = True,
+        age_gender_mask: int | None = ag_mask,
         ui_only: bool = has_real,
     ) -> list[dict[str, Any]]:
         res = catalog.search_catalog(
@@ -101,7 +102,7 @@ def _gather_casp_candidates(
             kind="casp",
             body_type=btype,
             outfit_category=outfit_category,
-            age_gender=ag_mask if use_age_gender else None,
+            age_gender=age_gender_mask,
             exclude_seed=has_real,
             human_only=has_real,
             ui_only=ui_only,
@@ -120,11 +121,24 @@ def _gather_casp_candidates(
         if not bucket:
             _merge_hits(bucket, _query_slot(slot, btype), allowed_by_id, cap)
 
-        if not bucket and has_real:
-            _merge_hits(bucket, _query_slot(slot, btype, ui_only=False), allowed_by_id, cap)
-
         if not bucket:
-            _merge_hits(bucket, _query_slot(slot, btype, use_age_gender=False, ui_only=False), allowed_by_id, cap)
+            _merge_hits(bucket, _query_slot("", btype), allowed_by_id, cap)
+
+        if not bucket and has_real and age_only_mask:
+            _merge_hits(
+                bucket,
+                _query_slot("", btype, age_gender_mask=age_only_mask, ui_only=True),
+                allowed_by_id,
+                cap,
+            )
+
+        if not bucket and has_real:
+            _merge_hits(
+                bucket,
+                _query_slot("", btype, age_gender_mask=ag_mask, ui_only=False),
+                allowed_by_id,
+                cap,
+            )
 
         if slot in _CLOTHING_SLOTS:
             for cat in _NON_EVERYDAY_CATEGORIES:
@@ -137,10 +151,20 @@ def _gather_casp_candidates(
                 )
                 if not cres and has_real:
                     cres = _query_slot(
-                        f"{slot} {cat_low}".strip(),
+                        "",
                         btype,
                         outfit_category=cat_low,
                         limit=2,
+                        age_gender_mask=ag_mask,
+                        ui_only=True,
+                    )
+                if not cres and has_real:
+                    cres = _query_slot(
+                        "",
+                        btype,
+                        outfit_category=cat_low,
+                        limit=2,
+                        age_gender_mask=ag_mask,
                         ui_only=False,
                     )
                 _merge_hits(bucket, cres, allowed_by_id, cap + 6)

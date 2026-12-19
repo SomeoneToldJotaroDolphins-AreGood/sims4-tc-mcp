@@ -337,3 +337,79 @@ def test_bulk_jsonl_streaming_fast_and_reports_progress(tmp_path, monkeypatch):
         assert conn.execute("SELECT COUNT(*) FROM catalog_fts").fetchone()[0] == 2500
     finally:
         conn.close()
+
+
+def test_search_catalog_sql_filters_prevent_age_gender_starvation(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIMS4_CACHE_DIR", str(tmp_path / "cache"))
+    records = []
+    # Flood with 150 child/male/hidden hair parts that would starve a post-LIMIT filter
+    for i in range(150):
+        records.append({
+            "record": "casp",
+            "instance": 0x5000 + i,
+            "name": f"cmHair_Child_{i}",
+            "body_type": 2,
+            "age_gender": 0x1004,  # male child
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        })
+    # Add 2 YA female UI hair parts at the end
+    for i in range(2):
+        records.append({
+            "record": "casp",
+            "instance": 0x9000 + i,
+            "name": f"yfHair_LongWavy_{i}",
+            "body_type": 2,
+            "age_gender": 0x2010,  # female young adult
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        })
+    # Add a non-human (pet) part and hidden part with YA female flags
+    records.append({
+        "record": "casp",
+        "instance": 0x9100,
+        "name": "yfHair_PetFur",
+        "body_type": 2,
+        "age_gender": 0x2010,
+        "species": 2,
+        "show_in_ui": True,
+        "source": "vanilla:base",
+    })
+    records.append({
+        "record": "casp",
+        "instance": 0x9101,
+        "name": "yfHair_HiddenDev",
+        "body_type": 2,
+        "age_gender": 0x2010,
+        "species": 1,
+        "show_in_ui": False,
+        "source": "vanilla:base",
+    })
+    catalog.upsert_records(records)
+
+    hits = catalog.search_catalog(
+        "hair",
+        kind="casp",
+        body_type=2,
+        age_gender=0x2010,
+        human_only=True,
+        ui_only=True,
+        limit=5,
+    )
+    assert hits["count"] == 2
+    assert {h["id"] for h in hits["results"]} == {0x9000, 0x9001}
+
+    # Empty-query structured lookup works cleanly too
+    empty_hits = catalog.search_catalog(
+        "",
+        kind="casp",
+        body_type=2,
+        age_gender=0x2010,
+        human_only=True,
+        ui_only=True,
+        limit=5,
+    )
+    assert empty_hits["count"] == 2
+    assert {h["id"] for h in empty_hits["results"]} == {0x9000, 0x9001}

@@ -1191,15 +1191,37 @@ def _ensure_categories_exist(sim_info, cat_enums):
 def _refresh_sim_visuals(sim_info, modified_cats=None):
     """Mark modified outfits dirty and push full visual updates to the client."""
     dirty_fn = getattr(sim_info, "set_outfit_dirty", None)
-    if callable(dirty_fn) and modified_cats:
+    modified_cat_ints = set()
+    if modified_cats:
         for cat_enum in modified_cats:
             if cat_enum is None:
                 continue
             try:
-                dirty_fn(cat_enum)
+                modified_cat_ints.add(int(cat_enum))
             except Exception:
                 pass
-    for method_name in ("resend_outfits", "resend_current_outfit", "resend_physical_attributes"):
+            if callable(dirty_fn):
+                try:
+                    dirty_fn(cat_enum)
+                except Exception:
+                    pass
+    resend_outfits = getattr(sim_info, "resend_outfits", None)
+    if callable(resend_outfits):
+        try:
+            resend_outfits()
+        except Exception:
+            pass
+    if modified_cat_ints:
+        get_cur = getattr(sim_info, "get_current_outfit", None)
+        set_cur = getattr(sim_info, "set_current_outfit", None)
+        if callable(get_cur) and callable(set_cur):
+            try:
+                cur_outfit = get_cur()
+                if cur_outfit and len(cur_outfit) >= 1 and int(cur_outfit[0]) in modified_cat_ints:
+                    set_cur(cur_outfit)
+            except Exception:
+                pass
+    for method_name in ("resend_current_outfit", "resend_physical_attributes"):
         fn = getattr(sim_info, method_name, None)
         if callable(fn):
             try:

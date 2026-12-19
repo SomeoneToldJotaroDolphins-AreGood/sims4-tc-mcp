@@ -129,8 +129,14 @@ def _decode_resource(tgi: TGI, data: bytes) -> dict:
                 return {"format": "CASP", "data": parse_casp_metadata(data)}
             except Exception:
                 pass
-        return {"format": "Catalog",
-                "data": inspect_catalog_resource(data, tgi.type)}
+        try:
+            return {"format": "Catalog",
+                    "data": inspect_catalog_resource(data, tgi.type)}
+        except Exception as exc:  # noqa: BLE001 - fall back to raw preview
+            preview = base64.b64encode(data[:256]).decode("ascii")
+            return {"format": "Binary", "size": len(data),
+                    "base64_preview": preview,
+                    "decode_error": f"{type(exc).__name__}: {exc}"}
     if tgi.is_tuning:
         try:
             return {"format": "TuningXML",

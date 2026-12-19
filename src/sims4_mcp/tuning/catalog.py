@@ -811,6 +811,43 @@ _QUERY_STOP_WORDS = frozenset({
 })
 
 
+def _casp_sql_filters(
+    alias: str,
+    *,
+    age_gender: int | None = None,
+    human_only: bool = False,
+    ui_only: bool = False,
+) -> tuple[str, list]:
+    """Build SQL WHERE clauses for CASP metadata filters so LIMIT never starves matches."""
+    prefix = f"{alias}." if alias else ""
+    clauses: list[str] = []
+    params: list = []
+    if human_only:
+        clauses.append(
+            f"CAST(COALESCE(json_extract({prefix}meta_json, '$.species'), 1) AS INTEGER) IN (0, 1)"
+        )
+    if ui_only:
+        clauses.append(
+            f"COALESCE(json_extract({prefix}meta_json, '$.show_in_ui'), 1) != 0"
+        )
+    if age_gender is not None:
+        ag_expr = f"CAST(COALESCE(json_extract({prefix}meta_json, '$.age_gender'), 0) AS INTEGER)"
+        req_gender = age_gender & 0x3000
+        req_age = age_gender & 0x0FFF
+        ag_parts: list[str] = []
+        if req_gender != 0:
+            ag_parts.append(f"({ag_expr} & ?) != 0")
+            params.append(req_gender)
+        if req_age != 0:
+            ag_parts.append(f"({ag_expr} & ?) != 0")
+            params.append(req_age)
+        if ag_parts:
+            clauses.append(f"({ag_expr} = 0 OR ({' AND '.join(ag_parts)}))")
+    if not clauses:
+        return "", []
+    return " AND " + " AND ".join(clauses), params
+
+
 def _build_fts_sql(
     fts_expr: str,
     *,
@@ -818,6 +855,9 @@ def _build_fts_sql(
     target_type: str | None = None,
     source: str | None = None,
     body_type: int | None = None,
+    age_gender: int | None = None,
+    human_only: bool = False,
+    ui_only: bool = False,
     exclude_seed: bool = False,
     fetch_cap: int = 32,
 ) -> tuple[str, list]:
@@ -850,6 +890,14 @@ def _build_fts_sql(
         params.append(int(body_type))
     if exclude_seed:
         sql += " AND c.source != 'vanilla:seed'"
+    extra_sql, extra_params = _casp_sql_filters(
+        "c",
+        age_gender=age_gender,
+        human_only=human_only,
+        ui_only=ui_only,
+    )
+    sql += extra_sql
+    params.extend(extra_params)
     sql += " ORDER BY bm25(catalog_fts) LIMIT ?"
     params.append(fetch_cap)
     return sql, params
@@ -942,6 +990,9 @@ def search_catalog(
                 target_type=target_type,
                 source=source,
                 body_type=body_type,
+                age_gender=age_gender,
+                human_only=human_only,
+                ui_only=ui_only,
                 exclude_seed=exclude_seed,
                 fetch_cap=fetch_cap,
             )
@@ -1003,6 +1054,14 @@ def search_catalog(
                 like_params.append(int(body_type))
             if exclude_seed:
                 like_sql += " AND source != 'vanilla:seed'"
+            extra_like_sql, extra_like_params = _casp_sql_filters(
+                "",
+                age_gender=age_gender,
+                human_only=human_only,
+                ui_only=ui_only,
+            )
+            like_sql += extra_like_sql
+            like_params.extend(extra_like_params)
             like_sql += " LIMIT ?"
             like_params.append(fetch_cap)
             rows = conn.execute(like_sql, like_params).fetchall()
@@ -1034,6 +1093,14 @@ def search_catalog(
                 fb_params.append(f"%{source}%")
             if exclude_seed:
                 fb_sql += " AND source != 'vanilla:seed'"
+            extra_fb_sql, extra_fb_params = _casp_sql_filters(
+                "",
+                age_gender=age_gender,
+                human_only=human_only,
+                ui_only=ui_only,
+            )
+            fb_sql += extra_fb_sql
+            fb_params.extend(extra_fb_params)
             fb_sql += " ORDER BY (source = 'vanilla:seed') ASC, item_id ASC LIMIT ?"
             fb_params.append(max(limit * 32, 256))
             for r in conn.execute(fb_sql, fb_params).fetchall():

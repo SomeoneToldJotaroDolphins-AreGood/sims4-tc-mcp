@@ -1003,3 +1003,65 @@ def test_bridge_parallel_arrays_outfit_id_real_bodytypes_and_cas_guard(monkeypat
         "7:sims.modify_in_cas_with_householdId 3001",
     ]
 
+
+def test_gather_casp_candidates_never_drops_age_and_finds_unnamed_slots(tmp_path, monkeypatch):
+    from sims4_mcp.roleplay import cas_generator
+
+    monkeypatch.setenv("SIMS4_CACHE_DIR", str(tmp_path / "cache"))
+    catalog.upsert_records([
+        # Child shoes only -> must NOT be selected for a young_adult card!
+        {
+            "record": "casp",
+            "instance": 0x7001,
+            "name": "cmShoes_SneakersSlipon",
+            "body_type": 8,
+            "age_gender": 0x1004,
+            "species": 1,
+            "show_in_ui": False,
+            "source": "vanilla:base",
+        },
+        # EyeColor doesn't contain the literal word "eyes", found via structured fallback
+        {
+            "record": "casp",
+            "instance": 0x7002,
+            "name": "yfEyeColor_Hazel",
+            "body_type": 35,
+            "age_gender": 0x2010,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+        # Full-body name uses "Body", not "full_body"
+        {
+            "record": "casp",
+            "instance": 0x7003,
+            "name": "yfBody_Sundress",
+            "body_type": 5,
+            "age_gender": 0x2010,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+        # Unisex YA hair (male+female) should still be allowed via age-only fallback
+        {
+            "record": "casp",
+            "instance": 0x7004,
+            "name": "ymHair_ShortCrop",
+            "body_type": 2,
+            "age_gender": 0x3010,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+    ])
+
+    home = tmp_path / "rp_home"
+    _write_test_card(home, "jane", "Jane Doe")
+    card = cards.find_character_card("jane", home)
+    cands, _allowed = cas_generator._gather_casp_candidates(card, style_prompt="cozy cardigan")
+
+    assert "shoes" not in cands, "Child shoes must never leak onto a young_adult card"
+    assert [h["id"] for h in cands["eyes"]] == [0x7002]
+    assert [h["id"] for h in cands["full_body"]] == [0x7003]
+    assert [h["id"] for h in cands["hair"]] == [0x7004]
+
