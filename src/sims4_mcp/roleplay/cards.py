@@ -31,6 +31,9 @@ class Sims4CardSidecar(BaseModel):
     skin_tone_val_shift: float | None = None
     physique: str | None = None
     cas_parts: dict[str, int] = Field(default_factory=dict)
+    outfits: dict[str, dict[str, int | None]] = Field(default_factory=dict)
+    facial_sliders: dict[str, Any] = Field(default_factory=dict)
+    tray_preset: str | None = None
 
 
 class CharacterCard(BaseModel):
@@ -195,6 +198,120 @@ def save_character_look(
     return path
 
 
+OUTFIT_CATEGORIES: tuple[str, ...] = (
+    "EVERYDAY",
+    "FORMAL",
+    "ATHLETIC",
+    "SLEEP",
+    "PARTY",
+    "SWIMWEAR",
+    "HOTWEATHER",
+    "COLDWEATHER",
+)
+
+BODY_TYPE_SLOTS: dict[str, int] = {
+    "hat": 1,
+    "hair": 2,
+    "head": 3,
+    "teeth": 4,
+    "full_body": 5,
+    "top": 6,
+    "bottom": 7,
+    "shoes": 8,
+    "earrings": 10,
+    "glasses": 11,
+    "necklace": 12,
+    "gloves": 13,
+    "wrist_left": 14,
+    "wrist_right": 15,
+    "facial_hair": 28,
+    "lipstick": 29,
+    "eyeshadow": 30,
+    "eyeliner": 31,
+    "blush": 32,
+    "facepaint": 33,
+    "eyebrows": 34,
+    "eyes": 35,
+    "socks": 36,
+    "tights": 42,
+}
+
+SLOT_ALIASES: dict[str, str] = {
+    "upper_body": "top",
+    "lower_body": "bottom",
+    "eyecolor": "eyes",
+    "lips_tick": "lipstick",
+    "makeup": "lipstick",
+    "brows": "eyebrows",
+    "beard": "facial_hair",
+    "fullbody": "full_body",
+}
+
+_DEFAULT_RESOLVE_SLOTS: tuple[str, ...] = (
+    "hat", "hair", "full_body", "top", "bottom", "shoes", "eyes",
+)
+_BODY_TYPE_SLOTS: dict[str, int] = {k: BODY_TYPE_SLOTS[k] for k in _DEFAULT_RESOLVE_SLOTS}
+
+
+def normalize_slot_name(raw: str) -> str:
+    norm = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
+    return SLOT_ALIASES.get(norm, norm)
+
+
+def normalize_outfit_category(raw: str) -> str:
+    norm = str(raw or "").strip().upper().replace("-", "").replace("_", "").replace(" ", "")
+    for cat in OUTFIT_CATEGORIES:
+        if cat.replace("_", "") == norm:
+            return cat
+    return str(raw or "").strip().upper()
+
+
+def _normalize_part_spec(val: Any) -> int | None:
+    """Return CASP int ID, ``None`` to clear/remove a slot, or raise ValueError."""
+    if val is None:
+        return None
+    if isinstance(val, dict):
+        if val.get("remove"):
+            return None
+        raw_id = val.get("id")
+        if raw_id is None or raw_id == 0:
+            return None
+        if isinstance(raw_id, str) and raw_id.strip().lower().startswith("0x"):
+            return int(raw_id.strip(), 16)
+        return int(raw_id)
+    if isinstance(val, str):
+        text = val.strip().lower()
+        if not text or text in ("none", "remove", "clear", "0"):
+            return None
+        return int(text, 16) if text.startswith("0x") else int(text)
+    ival = int(val)
+    return None if ival == 0 else ival
+
+
+def _normalize_slot_map(raw_slots: dict[str, Any] | None) -> dict[str, int | None]:
+    out: dict[str, int | None] = {}
+    for k, v in (raw_slots or {}).items():
+        slot = normalize_slot_name(k)
+        if not slot:
+            continue
+        out[slot] = _normalize_part_spec(v)
+    return out
+
+
+def _normalize_outfits_map(raw_outfits: dict[str, Any] | None) -> dict[str, dict[str, int | None]]:
+    out: dict[str, dict[str, int | None]] = {}
+    for cat_key, slot_map in (raw_outfits or {}).items():
+        if not isinstance(slot_map, dict):
+            continue
+        cat = normalize_outfit_category(cat_key)
+        if cat not in OUTFIT_CATEGORIES:
+            continue
+        norm_slots = _normalize_slot_map(slot_map)
+        if norm_slots:
+            out[cat] = norm_slots
+    return out
+
+
 def summarize_character_look(
     card: CharacterCard,
     home: Path | str | None = None,
@@ -202,25 +319,195 @@ def summarize_character_look(
     path = character_look_path(card.card_id, home, look_file=card.sidecar.look_file)
     data = load_character_look(card, home)
     if data is None:
+        sidecar_cats = [
+            normalize_outfit_category(c) for c in (card.sidecar.outfits or {}).keys()
+            if normalize_outfit_category(c) in OUTFIT_CATEGORIES
+        ]
         return {
             "has_saved_look": False,
             "source_name": "",
-            "outfit_count": 0,
+            "outfit_count": len(sidecar_cats),
+            "outfit_categories": sidecar_cats,
             "slots": list(card.sidecar.cas_parts.keys()),
+            "has_facial_sliders": bool(card.sidecar.facial_sliders),
+            "tray_preset_id": card.sidecar.tray_preset or "",
             "path": str(path),
         }
     slots_map = data.get("cas_parts_by_slot")
     slot_keys = list(slots_map.keys()) if isinstance(slots_map, dict) else []
     for k in card.sidecar.cas_parts:
-        if k not in slot_keys:
-            slot_keys.append(k)
+        nk = normalize_slot_name(k)
+        if nk not in slot_keys:
+            slot_keys.append(nk)
+    outfits_map = data.get("outfits_by_category")
+    cats = list(outfits_map.keys()) if isinstance(outfits_map, dict) else []
+    for k in card.sidecar.outfits:
+        nc = normalize_outfit_category(k)
+        if nc in OUTFIT_CATEGORIES and nc not in cats:
+            cats.append(nc)
+    sliders = data.get("facial_sliders")
+    has_sliders = bool(
+        (isinstance(sliders, dict) and (sliders.get("sculpts") or sliders.get("face_modifiers") or sliders.get("body_modifiers")))
+        or card.sidecar.facial_sliders
+    )
     return {
         "has_saved_look": True,
         "source_name": str(data.get("source_name") or ""),
-        "outfit_count": int(data.get("outfit_count") or 0),
+        "outfit_count": int(data.get("outfit_count") or len(cats) or 0),
+        "outfit_categories": cats,
         "slots": slot_keys,
+        "has_facial_sliders": has_sliders,
+        "has_outfits_blob": bool(data.get("outfits_b64")),
+        "has_facial_blob": bool(data.get("facial_attributes_b64")),
+        "tray_preset_id": str(data.get("tray_preset_id") or card.sidecar.tray_preset or ""),
         "path": str(path),
     }
+
+
+def describe_card_look_for_ai(
+    card: CharacterCard,
+    home: Path | str | None = None,
+    *,
+    include_blobs: bool = False,
+) -> dict[str, Any]:
+    """Return a token-efficient snapshot of a Card + editable look file for AI CAS editing."""
+    path = character_look_path(card.card_id, home, look_file=card.sidecar.look_file)
+    data = load_character_look(card, home) or {}
+    editable_fields = {}
+    for field in ("physique", "skin_tone", "skin_tone_val_shift", "voice_pitch", "voice_actor", "voice_effect", "age", "gender", "source_name", "tray_preset_id"):
+        if field in data and data[field] is not None:
+            editable_fields[field] = data[field]
+    out: dict[str, Any] = {
+        "ok": True,
+        "card_id": card.card_id,
+        "name": card.name,
+        "description": card.description,
+        "personality": card.personality,
+        "tags": list(card.tags),
+        "age": card.sidecar.age,
+        "gender": card.sidecar.gender,
+        "appearance_tags": list(card.sidecar.appearance_tags),
+        "trait_hints": list(card.sidecar.trait_hints),
+        "sidecar_cas_parts": dict(card.sidecar.cas_parts),
+        "sidecar_outfits": dict(card.sidecar.outfits),
+        "look_path": str(path),
+        "summary": summarize_character_look(card, home),
+        "appearance": editable_fields,
+        "cas_parts_by_slot": dict(data.get("cas_parts_by_slot") or {}),
+        "outfits_by_category": dict(data.get("outfits_by_category") or {}),
+        "facial_sliders": dict(data.get("facial_sliders") or {}),
+        "supported_outfit_categories": list(OUTFIT_CATEGORIES),
+        "supported_body_type_slots": dict(BODY_TYPE_SLOTS),
+    }
+    if include_blobs:
+        for bkey in ("outfits_b64", "facial_attributes_b64", "genetic_data_b64"):
+            if data.get(bkey):
+                out[bkey] = data[bkey]
+    return out
+
+
+def update_character_look(
+    card: CharacterCard,
+    *,
+    appearance: dict[str, Any] | None = None,
+    cas_parts_by_slot: dict[str, Any] | None = None,
+    outfits_by_category: dict[str, Any] | None = None,
+    facial_sliders: dict[str, Any] | None = None,
+    replace: bool = False,
+    home: Path | str | None = None,
+) -> tuple[Path, dict[str, Any]]:
+    """Merge (or replace) human-editable CAS look fields into ``<card_id>.sims4.look.json``."""
+    from . import facial
+
+    current = {} if replace else dict(load_character_look(card, home) or {})
+
+    if appearance:
+        for key, val in appearance.items():
+            if val is None:
+                current.pop(key, None)
+            else:
+                current[key] = val
+
+    existing_by_cat = _normalize_outfits_map(current.get("outfits_by_category"))
+    existing_everyday = _normalize_slot_map(current.get("cas_parts_by_slot"))
+
+    if cas_parts_by_slot is not None:
+        patch_slots = _normalize_slot_map(cas_parts_by_slot)
+        if replace:
+            existing_everyday = dict(patch_slots)
+        else:
+            for slot, pid in patch_slots.items():
+                if pid is None:
+                    existing_everyday.pop(slot, None)
+                else:
+                    existing_everyday[slot] = pid
+        if "full_body" in patch_slots and patch_slots["full_body"] is not None:
+            existing_everyday.pop("top", None)
+            existing_everyday.pop("bottom", None)
+        elif ("top" in patch_slots and patch_slots["top"] is not None) or ("bottom" in patch_slots and patch_slots["bottom"] is not None):
+            existing_everyday.pop("full_body", None)
+        # Keep EVERYDAY in outfits_by_category synchronized
+        if existing_everyday:
+            existing_by_cat["EVERYDAY"] = dict(existing_everyday)
+
+    if outfits_by_category is not None:
+        patch_outfits = _normalize_outfits_map(outfits_by_category)
+        if replace:
+            existing_by_cat = {}
+        for cat, slot_patch in patch_outfits.items():
+            cat_slots = {} if replace else dict(existing_by_cat.get(cat) or {})
+            for slot, pid in slot_patch.items():
+                if pid is None:
+                    cat_slots.pop(slot, None)
+                else:
+                    cat_slots[slot] = pid
+            if "full_body" in slot_patch and slot_patch["full_body"] is not None:
+                cat_slots.pop("top", None)
+                cat_slots.pop("bottom", None)
+            elif ("top" in slot_patch and slot_patch["top"] is not None) or ("bottom" in slot_patch and slot_patch["bottom"] is not None):
+                cat_slots.pop("full_body", None)
+            if cat_slots:
+                existing_by_cat[cat] = cat_slots
+            else:
+                existing_by_cat.pop(cat, None)
+        if "EVERYDAY" in patch_outfits:
+            existing_everyday = dict(existing_by_cat.get("EVERYDAY") or {})
+
+    if existing_everyday:
+        current["cas_parts_by_slot"] = existing_everyday
+    elif replace and cas_parts_by_slot is not None:
+        current.pop("cas_parts_by_slot", None)
+
+    if existing_by_cat:
+        current["outfits_by_category"] = existing_by_cat
+        current["outfit_count"] = max(int(current.get("outfit_count") or 0), len(existing_by_cat))
+    elif replace and outfits_by_category is not None:
+        current.pop("outfits_by_category", None)
+
+    if facial_sliders is not None:
+        base_sliders = current.get("facial_sliders")
+        if base_sliders is None and current.get("facial_attributes_b64"):
+            try:
+                base_sliders = facial.decode_facial_attributes(current["facial_attributes_b64"])
+            except ValueError:
+                base_sliders = {}
+        merged_sliders = facial.merge_facial_sliders(base_sliders, facial_sliders, replace=replace)
+        current["facial_sliders"] = merged_sliders
+        # Keep facial_attributes_b64 synced if binary blob already existed or caller passed sliders
+        try:
+            encoded = facial.encode_facial_attributes(merged_sliders)
+            if encoded:
+                current["facial_attributes_b64"] = base64.b64encode(encoded).decode("ascii")
+        except (ValueError, TypeError):
+            pass
+
+    path = save_character_look(
+        card.card_id,
+        current,
+        home,
+        look_file=card.sidecar.look_file,
+    )
+    return path, current
 
 
 def load_persona(path: Path) -> PersonaProfile:
@@ -255,17 +542,6 @@ def list_personas(home: Path | str | None = None) -> list[PersonaProfile]:
         for p in sorted(root.iterdir())
         if p.is_file() and p.suffix.lower() in (".toml", ".json")
     ]
-
-
-_BODY_TYPE_SLOTS: dict[str, int] = {
-    "hat": 1,
-    "hair": 2,
-    "full_body": 5,
-    "top": 6,
-    "bottom": 7,
-    "shoes": 8,
-    "eyes": 35,
-}
 
 
 def _age_gender_mask(age: str, gender: str) -> int:
@@ -307,6 +583,17 @@ def build_cas_blueprint(
 
     has_full_outfits = bool(saved_look and saved_look.get("outfits_b64"))
 
+    # Merge facial sliders from saved look + sidecar overrides
+    merged_sliders: dict[str, Any] = {}
+    if saved_look and isinstance(saved_look.get("facial_sliders"), dict):
+        merged_sliders = dict(saved_look["facial_sliders"])
+    if card.sidecar.facial_sliders:
+        from . import facial
+
+        merged_sliders = facial.merge_facial_sliders(merged_sliders, card.sidecar.facial_sliders)
+    if merged_sliders:
+        appearance["facial_sliders"] = merged_sliders
+
     traits: list[dict[str, Any]] = []
     trait_queries = list(card.sidecar.trait_hints) or list(card.tags[:3])
     for hint in trait_queries[:3]:
@@ -319,11 +606,27 @@ def build_cas_blueprint(
 
     ag_mask = _age_gender_mask(card.sidecar.age, card.sidecar.gender)
     appearance_query = " ".join(card.sidecar.appearance_tags + card.tags)
-    cas_parts_by_slot: dict[str, dict[str, Any]] = {}
+    cas_parts_by_slot: dict[str, Any] = {}
 
-    for slot_name, part_id in (card.sidecar.cas_parts or {}).items():
-        pid = int(part_id or 0)
-        if not pid:
+    # Seed from saved look editable EVERYDAY slots, then sidecar pins override
+    if saved_look and isinstance(saved_look.get("cas_parts_by_slot"), dict):
+        for raw_slot, raw_val in saved_look["cas_parts_by_slot"].items():
+            slot = normalize_slot_name(raw_slot)
+            pid = _normalize_part_spec(raw_val)
+            if pid is None:
+                continue
+            cas_parts_by_slot[slot] = {
+                "id": pid,
+                "hex_id": f"0x{pid:016X}",
+                "name": f"look_{slot}",
+                "display_name": f"Look {slot}",
+            }
+
+    for raw_slot, part_id in (card.sidecar.cas_parts or {}).items():
+        slot_name = normalize_slot_name(raw_slot)
+        pid = _normalize_part_spec(part_id)
+        if pid is None:
+            cas_parts_by_slot.pop(slot_name, None)
             continue
         cas_parts_by_slot[slot_name] = {
             "id": pid,
@@ -332,7 +635,23 @@ def build_cas_blueprint(
             "display_name": f"Pinned {slot_name}",
         }
 
-    if not has_full_outfits:
+    # Multi-outfit overrides: saved_look.outfits_by_category + sidecar.outfits
+    outfits_by_category: dict[str, dict[str, Any]] = {}
+    if saved_look and isinstance(saved_look.get("outfits_by_category"), dict):
+        for cat, smap in _normalize_outfits_map(saved_look["outfits_by_category"]).items():
+            outfits_by_category[cat] = dict(smap)
+    if card.sidecar.outfits:
+        for cat, smap in _normalize_outfits_map(card.sidecar.outfits).items():
+            merged_cat = dict(outfits_by_category.get(cat) or {})
+            merged_cat.update(smap)
+            outfits_by_category[cat] = merged_cat
+    # Ensure sidecar.cas_parts pins always win over saved_look.outfits_by_category["EVERYDAY"]
+    if card.sidecar.cas_parts and "EVERYDAY" in outfits_by_category:
+        for raw_slot, part_id in card.sidecar.cas_parts.items():
+            slot_name = normalize_slot_name(raw_slot)
+            outfits_by_category["EVERYDAY"][slot_name] = _normalize_part_spec(part_id)
+
+    if not has_full_outfits and not outfits_by_category:
         wants_full_body = any(
             kw in appearance_query.lower()
             for kw in ("dress", "gown", "suit", "jumpsuit", "full_body", "robe")
@@ -340,6 +659,11 @@ def build_cas_blueprint(
         slots_to_resolve = dict(_BODY_TYPE_SLOTS)
         if not wants_full_body:
             slots_to_resolve.pop("full_body", None)
+        # Also resolve extended slots explicitly mentioned in appearance_tags
+        low_tags = appearance_query.lower()
+        for ext_slot, ext_bt in BODY_TYPE_SLOTS.items():
+            if ext_slot not in slots_to_resolve and ext_slot in low_tags:
+                slots_to_resolve[ext_slot] = ext_bt
 
         for slot_name, body_type in slots_to_resolve.items():
             if slot_name in cas_parts_by_slot:
@@ -385,5 +709,7 @@ def build_cas_blueprint(
         "walkstyle": card.sidecar.walkstyle,
         "traits": traits,
         "cas_parts_by_slot": cas_parts_by_slot,
+        "outfits_by_category": outfits_by_category,
+        "facial_sliders": merged_sliders,
         "warnings": warnings,
     }

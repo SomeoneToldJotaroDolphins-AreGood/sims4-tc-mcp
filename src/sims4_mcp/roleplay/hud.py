@@ -131,11 +131,75 @@ class HUDClient:
             params["card_id"] = card_id
         return self._call("daemon.save_look", params, timeout=15.0)
 
-    def apply_look(self, sim_id: int, card_id: str | None = None) -> dict[str, Any]:
+    def apply_look(
+        self,
+        sim_id: int,
+        card_id: str | None = None,
+        *,
+        outfit_category: str | None = None,
+        switch_to_outfit: str | None = None,
+    ) -> dict[str, Any]:
         params: dict[str, Any] = {"sim_id": int(sim_id)}
         if card_id:
             params["card_id"] = card_id
+        if outfit_category:
+            params["outfit_category"] = outfit_category
+        if switch_to_outfit:
+            params["switch_to_outfit"] = switch_to_outfit
         return self._call("daemon.apply_look", params, timeout=15.0)
+
+    def get_look(self, card_id: str | None = None) -> dict[str, Any]:
+        return self._call("daemon.get_look", {"card_id": card_id} if card_id else {}, timeout=10.0)
+
+    def edit_look(
+        self,
+        card_id: str | None = None,
+        *,
+        appearance: dict[str, Any] | None = None,
+        cas_parts_by_slot: dict[str, Any] | None = None,
+        outfits_by_category: dict[str, Any] | None = None,
+        facial_sliders: dict[str, Any] | None = None,
+        replace: bool = False,
+        apply_to_sim_id: int | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"replace": bool(replace)}
+        if card_id:
+            params["card_id"] = card_id
+        if appearance is not None:
+            params["appearance"] = appearance
+        if cas_parts_by_slot is not None:
+            params["cas_parts_by_slot"] = cas_parts_by_slot
+        if outfits_by_category is not None:
+            params["outfits_by_category"] = outfits_by_category
+        if facial_sliders is not None:
+            params["facial_sliders"] = facial_sliders
+        if apply_to_sim_id is not None:
+            params["apply_to_sim_id"] = int(apply_to_sim_id)
+        return self._call("daemon.edit_look", params, timeout=15.0)
+
+    def list_tray(self, tray_dir: str | None = None) -> dict[str, Any]:
+        return self._call("daemon.list_tray", {"tray_dir": tray_dir} if tray_dir else {}, timeout=10.0)
+
+    def import_tray(
+        self,
+        tray_id_or_path: str,
+        card_id: str | None = None,
+        *,
+        sim_index: int = 0,
+        sim_name: str | None = None,
+        apply_to_sim_id: int | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "tray_id_or_path": tray_id_or_path,
+            "sim_index": int(sim_index),
+        }
+        if card_id:
+            params["card_id"] = card_id
+        if sim_name:
+            params["sim_name"] = sim_name
+        if apply_to_sim_id is not None:
+            params["apply_to_sim_id"] = int(apply_to_sim_id)
+        return self._call("daemon.import_tray", params, timeout=15.0)
 
     def open_cas(self, sim_id: int, *, full_edit: bool = True) -> dict[str, Any]:
         return self._call(
@@ -1256,15 +1320,22 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             if isinstance(look_info, dict) and hasattr(self, "look_status_label"):
                 if look_info.get("has_saved_look"):
                     src_name = str(look_info.get("source_name") or "").strip()
-                    ocount = int(look_info.get("outfit_count") or 0)
-                    if src_name and ocount:
-                        self.look_status_label.set_text(f"Saved look: {src_name} ({ocount} outfits)")
-                    elif src_name:
-                        self.look_status_label.set_text(f"Saved look: {src_name}")
+                    cats = list(look_info.get("outfit_categories") or [])
+                    ocount = int(look_info.get("outfit_count") or len(cats) or 0)
+                    extras: list[str] = []
+                    if ocount:
+                        extras.append(f"{ocount} outfits")
+                    if look_info.get("has_facial_sliders"):
+                        extras.append("sliders")
+                    if look_info.get("tray_preset_id"):
+                        extras.append("tray")
+                    suffix = f" ({', '.join(extras)})" if extras else ""
+                    if src_name:
+                        self.look_status_label.set_text(f"Saved look: {src_name}{suffix}")
                     else:
-                        self.look_status_label.set_text("Saved look ready")
+                        self.look_status_label.set_text(f"Saved look ready{suffix}")
                 else:
-                    self.look_status_label.set_text("No saved look — edit in CAS & save")
+                    self.look_status_label.set_text("No saved look — edit in CAS, Tray, or JSON")
 
             sims = list(scene.get("sims") or [])
             if sims:

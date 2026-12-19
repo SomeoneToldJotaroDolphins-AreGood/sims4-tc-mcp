@@ -20,12 +20,15 @@ from ..live_bridge.session_client import (
 from ..tuning import catalog
 from .cards import (
     build_cas_blueprint,
+    describe_card_look_for_ai,
     find_character_card,
     list_characters,
     list_personas,
     save_character_look,
     summarize_character_look,
+    update_character_look,
 )
+from . import facial, tray
 from .config import RoleplayConfig, init_workspace, load_config, load_env_file, resolve_home, save_config
 from .harness import RoleplayHarness
 from .llm_client import DryRunLLMClient, LLMClient, OpenAICompatClient
@@ -293,8 +296,14 @@ class RoleplayDaemon:
             res = await self.hub.rpc("capture_sim_appearance", {"sim_id": sim_id})
             if not isinstance(res, dict) or not res.get("ok"):
                 return res if isinstance(res, dict) else {"ok": False, "error": "capture_failed"}
+            appearance = dict(res.get("appearance") or {})
+            if appearance.get("facial_attributes_b64") and not appearance.get("facial_sliders"):
+                try:
+                    appearance["facial_sliders"] = facial.decode_facial_attributes(appearance["facial_attributes_b64"])
+                except ValueError:
+                    pass
             look_payload = {
-                **dict(res.get("appearance") or {}),
+                **appearance,
                 "source_sim_id": int(res.get("sim_id") or sim_id),
                 "source_name": str(res.get("full_name") or ""),
                 "outfit_count": int(res.get("outfit_count") or 0),
@@ -314,6 +323,92 @@ class RoleplayDaemon:
                 "summary": summarize_character_look(card, self.home),
             }
 
+        if method == "daemon.get_look":
+            cid = str(params.get("card_id") or self.config.active_character)
+            try:
+                card = find_character_card(cid, self.home)
+            except FileNotFoundError as exc:
+                return {"ok": False, "error": str(exc)}
+            return describe_card_look_for_ai(
+                card,
+                self.home,
+                include_blobs=bool(params.get("include_blobs", False)),
+            )
+
+        if method == "daemon.edit_look":
+            cid = str(params.get("card_id") or self.config.active_character)
+            try:
+                card = find_character_card(cid, self.home)
+            except FileNotFoundError as exc:
+                return {"ok": False, "error": str(exc)}
+            look_path, updated = update_character_look(
+                card,
+                appearance=params.get("appearance"),
+                cas_parts_by_slot=params.get("cas_parts_by_slot"),
+                outfits_by_category=params.get("outfits_by_category"),
+                facial_sliders=params.get("facial_sliders"),
+                replace=bool(params.get("replace", False)),
+                home=self.home,
+            )
+            result: dict[str, Any] = {
+                "ok": True,
+                "card_id": card.card_id,
+                "look_path": str(look_path),
+                "summary": summarize_character_look(card, self.home),
+                "cas_parts_by_slot": updated.get("cas_parts_by_slot") or {},
+                "outfits_by_category": updated.get("outfits_by_category") or {},
+                "facial_sliders": updated.get("facial_sliders") or {},
+            }
+            apply_sid = int(params.get("apply_to_sim_id") or 0)
+            if apply_sid and self.hub.is_connected:
+                bp = build_cas_blueprint(card, mode="edit_existing", target_sim_id=apply_sid, home=self.home)
+                rpc_payload: dict[str, Any] = {
+                    "sim_id": apply_sid,
+                    "appearance": bp.get("appearance") or {},
+                    "cas_parts_by_slot": bp.get("cas_parts_by_slot") or {},
+                    "outfits_by_category": bp.get("outfits_by_category") or {},
+                    "facial_sliders": bp.get("facial_sliders") or {},
+                }
+                if params.get("switch_to_outfit"):
+                    rpc_payload["switch_to_outfit"] = str(params["switch_to_outfit"])
+                result["applied"] = await self.hub.rpc("apply_sim_appearance", rpc_payload)
+            return result
+
+        if method == "daemon.list_tray":
+            return tray.list_tray_households(tray_dir=params.get("tray_dir"))
+
+        if method == "daemon.import_tray":
+            cid = str(params.get("card_id") or self.config.active_character)
+            tid = str(params.get("tray_id_or_path") or "").strip()
+            if not tid:
+                return {"ok": False, "error": "missing tray_id_or_path"}
+            res = tray.apply_tray_preset_to_card(
+                tid,
+                cid,
+                sim_index=int(params.get("sim_index") or 0),
+                sim_name=params.get("sim_name"),
+                tray_dir=params.get("tray_dir"),
+                home=self.home,
+            )
+            if not res.get("ok"):
+                return res
+            apply_sid = int(params.get("apply_to_sim_id") or 0)
+            if apply_sid and self.hub.is_connected:
+                card = find_character_card(cid, self.home)
+                bp = build_cas_blueprint(card, mode="edit_existing", target_sim_id=apply_sid, home=self.home)
+                res["applied"] = await self.hub.rpc(
+                    "apply_sim_appearance",
+                    {
+                        "sim_id": apply_sid,
+                        "appearance": bp.get("appearance") or {},
+                        "cas_parts_by_slot": bp.get("cas_parts_by_slot") or {},
+                        "outfits_by_category": bp.get("outfits_by_category") or {},
+                        "facial_sliders": bp.get("facial_sliders") or {},
+                    },
+                )
+            res.pop("look", None)
+            return res
+
         if method == "daemon.apply_look":
             cid = str(params.get("card_id") or self.config.active_character)
             sim_id = int(params.get("sim_id") or 0)
@@ -324,16 +419,25 @@ class RoleplayDaemon:
             except FileNotFoundError as exc:
                 return {"ok": False, "error": str(exc)}
             bp = build_cas_blueprint(card, mode="edit_existing", target_sim_id=sim_id, home=self.home)
-            if not bp.get("appearance") and not bp.get("cas_parts_by_slot"):
+            if (
+                not bp.get("appearance")
+                and not bp.get("cas_parts_by_slot")
+                and not bp.get("outfits_by_category")
+                and not bp.get("facial_sliders")
+            ):
                 return {"ok": False, "error": "no_saved_look"}
-            return await self.hub.rpc(
-                "apply_sim_appearance",
-                {
-                    "sim_id": sim_id,
-                    "appearance": bp.get("appearance") or {},
-                    "cas_parts_by_slot": bp.get("cas_parts_by_slot") or {},
-                },
-            )
+            rpc_payload = {
+                "sim_id": sim_id,
+                "appearance": bp.get("appearance") or {},
+                "cas_parts_by_slot": bp.get("cas_parts_by_slot") or {},
+                "outfits_by_category": bp.get("outfits_by_category") or {},
+                "facial_sliders": bp.get("facial_sliders") or {},
+            }
+            if params.get("outfit_category"):
+                rpc_payload["outfit_category"] = str(params["outfit_category"])
+            if params.get("switch_to_outfit"):
+                rpc_payload["switch_to_outfit"] = str(params["switch_to_outfit"])
+            return await self.hub.rpc("apply_sim_appearance", rpc_payload)
 
         if method == "daemon.open_cas":
             sim_id = int(params.get("sim_id") or 0)
@@ -575,8 +679,16 @@ class RoleplayDaemon:
                     card = find_character_card(cid, self.home)
                     res = await self.hub.rpc("capture_sim_appearance", {"sim_id": sim_id})
                     if isinstance(res, dict) and res.get("ok"):
+                        appearance = dict(res.get("appearance") or {})
+                        if appearance.get("facial_attributes_b64") and not appearance.get("facial_sliders"):
+                            try:
+                                appearance["facial_sliders"] = facial.decode_facial_attributes(
+                                    appearance["facial_attributes_b64"]
+                                )
+                            except ValueError:
+                                pass
                         look_payload = {
-                            **dict(res.get("appearance") or {}),
+                            **appearance,
                             "source_sim_id": int(res.get("sim_id") or sim_id),
                             "source_name": str(res.get("full_name") or ""),
                             "outfit_count": int(res.get("outfit_count") or 0),

@@ -296,6 +296,46 @@ def _upsert_item(conn: sqlite3.Connection, *, kind: str, item_id: int,
     )
 
 
+#: Canonical Sims 4 ``BodyType`` name -> integer mapping for catalog search.
+BODY_TYPE_NAME_TO_ID: dict[str, int] = {
+    "hat": 1,
+    "hair": 2,
+    "head": 3,
+    "teeth": 4,
+    "full_body": 5,
+    "top": 6,
+    "upper_body": 6,
+    "bottom": 7,
+    "lower_body": 7,
+    "shoes": 8,
+    "earrings": 10,
+    "glasses": 11,
+    "necklace": 12,
+    "gloves": 13,
+    "wrist_left": 14,
+    "wrist_right": 15,
+    "facial_hair": 28,
+    "lipstick": 29,
+    "lips_tick": 29,
+    "eyeshadow": 30,
+    "eyeliner": 31,
+    "blush": 32,
+    "facepaint": 33,
+    "eyebrows": 34,
+    "eyes": 35,
+    "eyecolor": 35,
+    "socks": 36,
+    "tights": 42,
+}
+
+
+def _body_type_id_to_name(btype: int) -> str:
+    for name, val in BODY_TYPE_NAME_TO_ID.items():
+        if val == btype and name not in ("upper_body", "lower_body", "lips_tick", "eyecolor"):
+            return name
+    return ""
+
+
 def _resolve_stbl_text(conn: sqlite3.Connection, key: int | None, fallback: str = "") -> str:
     if key is None:
         return fallback
@@ -326,15 +366,28 @@ def upsert_records(records: Iterable[dict], stbl: dict[int, str] | None = None) 
                 )
                 continue
             if rtype == "casp":
+                btype = int(rec.get("body_type", 0))
+                btype_name = str(rec.get("body_type_name") or _body_type_id_to_name(btype))
                 raw_tags = rec.get("tags") or []
                 tag_labels = [f"cat_{t[0]}_val_{t[1]}" if isinstance(t, (list, tuple)) else str(t) for t in raw_tags]
-                if rec.get("tag_labels"):
-                    tag_labels = list(dict.fromkeys(tag_labels + list(rec["tag_labels"])))
+                for extra_key in ("tag_labels", "colors", "styles", "outfit_categories"):
+                    vals = rec.get(extra_key)
+                    if vals:
+                        tag_labels.extend(str(v) for v in vals)
+                if btype_name:
+                    tag_labels.append(btype_name)
+                tag_labels = list(dict.fromkeys(t for t in tag_labels if t))
                 disp = rec.get("display_name") or _resolve_stbl_text(conn, rec.get("part_title_key"), rec["name"])
                 meta = {
-                    "body_type": int(rec.get("body_type", 0)),
+                    "body_type": btype,
+                    "body_type_name": btype_name,
                     "age_gender": int(rec.get("age_gender", 0)),
                     "part_flags": int(rec.get("part_flags", 0)),
+                    "simoleon_price": int(rec.get("simoleon_price", 0)),
+                    "colors": [str(c) for c in (rec.get("colors") or [])],
+                    "styles": [str(s) for s in (rec.get("styles") or [])],
+                    "outfit_categories": [str(o) for o in (rec.get("outfit_categories") or [])],
+                    "swatch_colors": [str(s) for s in (rec.get("swatch_colors") or [])],
                     "raw_tags": raw_tags,
                 }
                 _upsert_item(
@@ -417,8 +470,10 @@ def build_catalog_index(
     catalog_jsonl: Path | str | None = None,
     run_extractor: bool = False,
     force: bool = False,
+    include_vanilla: bool = True,
+    game_dir: Path | str | None = None,
 ) -> dict:
-    """Build or refresh ``catalog_index.db`` from vanilla XML, JSONL, and Mods/."""
+    """Build or refresh ``catalog_index.db`` from vanilla XML, vanilla CASP/STBL, JSONL, and Mods/."""
     conn = _connect()
     try:
         if force:
@@ -431,6 +486,7 @@ def build_catalog_index(
     stats = {
         "status": "ok",
         "extractor_ran": False,
+        "include_vanilla": bool(include_vanilla),
         "stbl_loaded": 0,
         "jsonl_items_loaded": 0,
         "xml_items_loaded": 0,
@@ -439,6 +495,7 @@ def build_catalog_index(
 
     resolved_mods = Path(mods_dir) if mods_dir else config.mods_dir()
     resolved_tuning = Path(tuning_dir) if tuning_dir else config.extracted_tuning_dir()
+    resolved_game = Path(game_dir) if game_dir else config.game_dir()
 
     if run_extractor:
         cmd = setup.extractor_command()
@@ -451,6 +508,11 @@ def build_catalog_index(
         full_cmd = list(cmd)
         if resolved_mods and resolved_mods.is_dir():
             full_cmd += ["--mods-dir", str(resolved_mods)]
+        if include_vanilla:
+            if resolved_game and resolved_game.is_dir():
+                full_cmd += ["--game-dir", str(resolved_game)]
+            else:
+                full_cmd.append("--include-vanilla")
         full_cmd += ["--export-catalog", str(out_jsonl), "--json"]
         proc = subprocess.run(full_cmd, capture_output=True, text=True, check=False)
         if proc.returncode not in (0, 1):
@@ -571,12 +633,20 @@ def search_catalog(
     target_type: str | None = None,
     source: str | None = None,
     body_type: int | None = None,
+    body_type_name: str | None = None,
+    outfit_category: str | None = None,
+    color: str | None = None,
     age_gender: int | None = None,
     limit: int = 8,
 ) -> dict:
     """Search the semantic catalog with BM25 FTS5 ranking + structured filters."""
     if kind and kind not in VALID_KINDS:
         return {"count": 0, "results": [], "error": f"invalid kind {kind!r}"}
+    if body_type is None and body_type_name:
+        norm_bt = body_type_name.strip().lower().replace("-", "_").replace(" ", "_")
+        body_type = BODY_TYPE_NAME_TO_ID.get(norm_bt)
+        if body_type is None:
+            return {"count": 0, "results": [], "error": f"unknown body_type_name {body_type_name!r}"}
 
     conn = _connect(readonly=True)
     try:
@@ -584,7 +654,8 @@ def search_catalog(
         filtered_tokens = [t for t in raw_tokens if t not in _QUERY_STOP_WORDS]
         tokens = filtered_tokens or raw_tokens
         rows: list[tuple] = []
-        fetch_cap = max(limit * 4, limit)
+        has_post_filter = any(x is not None for x in (body_type, age_gender, outfit_category, color))
+        fetch_cap = max(limit * 16, 64) if has_post_filter else max(limit * 4, limit)
 
         def _run_fts(fts_expr: str) -> list[tuple]:
             sql, params = _build_fts_sql(
@@ -658,6 +729,22 @@ def search_catalog(
             formatted = [
                 r for r in formatted
                 if (int(r["meta"].get("age_gender", 0)) & age_gender) != 0
+            ]
+        if outfit_category:
+            oc_low = outfit_category.strip().lower()
+            formatted = [
+                r for r in formatted
+                if oc_low in [str(o).lower() for o in (r["meta"].get("outfit_categories") or [])]
+                or oc_low in [str(t).lower() for t in (r.get("tags") or [])]
+            ]
+        if color:
+            col_low = color.strip().lower().replace(" ", "_")
+            formatted = [
+                r for r in formatted
+                if col_low in [str(c).lower() for c in (r["meta"].get("colors") or [])]
+                or col_low in [str(t).lower() for t in (r.get("tags") or [])]
+                or col_low in str(r.get("name") or "").lower()
+                or col_low in str(r.get("display_name") or "").lower()
             ]
         formatted = formatted[:limit]
         return {"count": len(formatted), "results": formatted}
@@ -838,25 +925,114 @@ _STARTER_RECORDS: list[dict] = [
     {"record": "tuning", "kind": "trait", "instance": 27915, "name": "trait_Good",
      "display_name": "Good", "class_name": "Trait", "target_type": "self",
      "tags": ["Personality", "Kind", "Gentle", "Compassionate"], "source": "vanilla:seed"},
-    # CASP parts (body_type: 2=Hair, 6=Top, 7=Bottom, 8=FullBody, 10=Shoes, 15=Eyes)
+    # CASP parts (canonical Sims 4 BodyType: 1=Hat, 2=Hair, 5=FullBody, 6=Top,
+    # 7=Bottom, 8=Shoes, 10=Earrings, 11=Glasses, 12=Necklace, 28=FacialHair,
+    # 29=Lipstick, 30=Eyeshadow, 31=Eyeliner, 32=Blush, 34=Eyebrows, 35=Eyes, 36=Socks)
     {"record": "casp", "instance": 0x0000000000010001, "name": "yfHair_LongWavy_DarkBrown",
-     "display_name": "Long Wavy Dark Brown Hair", "body_type": 2, "age_gender": 0x2088,
+     "display_name": "Long Wavy Dark Brown Hair", "body_type": 2, "body_type_name": "hair", "age_gender": 0x2088,
+     "colors": ["dark_brown", "brown"], "styles": ["long", "wavy", "natural"], "swatch_colors": ["#3B2314"],
      "tag_labels": ["hair", "long", "wavy", "brown", "brunette", "female"], "source": "vanilla:seed"},
     {"record": "casp", "instance": 0x0000000000010002, "name": "ymHair_ShortTextured_Black",
-     "display_name": "Short Textured Black Hair", "body_type": 2, "age_gender": 0x1088,
+     "display_name": "Short Textured Black Hair", "body_type": 2, "body_type_name": "hair", "age_gender": 0x1088,
+     "colors": ["black"], "styles": ["short", "classic"], "swatch_colors": ["#141414"],
      "tag_labels": ["hair", "short", "black", "male"], "source": "vanilla:seed"},
     {"record": "casp", "instance": 0x0000000000010003, "name": "yfTop_CozyCardigan_Cream",
-     "display_name": "Cozy Cream Cardigan", "body_type": 6, "age_gender": 0x2088,
-     "tag_labels": ["top", "cardigan", "sweater", "cream", "casual", "female"], "source": "vanilla:seed"},
+     "display_name": "Cozy Cream Cardigan", "body_type": 6, "body_type_name": "top", "age_gender": 0x2088,
+     "colors": ["cream", "white"], "styles": ["cozy", "casual", "cardigan"], "outfit_categories": ["everyday", "coldweather"],
+     "swatch_colors": ["#F5ECD7"],
+     "tag_labels": ["top", "cardigan", "sweater", "cream", "casual", "everyday", "female"], "source": "vanilla:seed"},
     {"record": "casp", "instance": 0x0000000000010004, "name": "yfBottom_DenimJeans_Blue",
-     "display_name": "Blue Denim Jeans", "body_type": 7, "age_gender": 0x2088,
-     "tag_labels": ["bottom", "jeans", "denim", "blue", "casual", "female"], "source": "vanilla:seed"},
+     "display_name": "Blue Denim Jeans", "body_type": 7, "body_type_name": "bottom", "age_gender": 0x2088,
+     "colors": ["blue"], "styles": ["denim", "casual", "jeans"], "outfit_categories": ["everyday"],
+     "swatch_colors": ["#325B84"],
+     "tag_labels": ["bottom", "jeans", "denim", "blue", "casual", "everyday", "female"], "source": "vanilla:seed"},
     {"record": "casp", "instance": 0x0000000000010005, "name": "yfShoes_AnkleBoots_Leather",
-     "display_name": "Leather Ankle Boots", "body_type": 10, "age_gender": 0x2088,
+     "display_name": "Leather Ankle Boots", "body_type": 8, "body_type_name": "shoes", "age_gender": 0x2088,
+     "colors": ["brown", "black"], "styles": ["boots", "leather", "casual"], "outfit_categories": ["everyday", "formal", "coldweather"],
+     "swatch_colors": ["#4E3122"],
      "tag_labels": ["shoes", "boots", "leather", "female"], "source": "vanilla:seed"},
     {"record": "casp", "instance": 0x0000000000010006, "name": "yuEyes_HazelGreen",
-     "display_name": "Hazel Green Eyes", "body_type": 15, "age_gender": 0x3088,
+     "display_name": "Hazel Green Eyes", "body_type": 35, "body_type_name": "eyes", "age_gender": 0x3088,
+     "colors": ["hazel", "green"], "swatch_colors": ["#6B7A40"],
      "tag_labels": ["eyes", "hazel", "green"], "source": "vanilla:seed"},
+    {"record": "casp", "instance": 0x0000000000010007, "name": "yfBody_EveningGown_Black",
+     "display_name": "Black Satin Evening Gown", "body_type": 5, "body_type_name": "full_body", "age_gender": 0x2088,
+     "colors": ["black"], "styles": ["formal", "elegant", "gown", "dress"], "outfit_categories": ["formal", "party"],
+     "swatch_colors": ["#111111"],
+     "tag_labels": ["full_body", "dress", "gown", "formal", "party", "black", "elegant", "female"], "source": "vanilla:seed"},
+    {"record": "casp", "instance": 0x0000000000010008, "name": "yuHat_WoolBeanie_Gray",
+     "display_name": "Gray Wool Beanie", "body_type": 1, "body_type_name": "hat", "age_gender": 0x3088,
+     "colors": ["gray"], "styles": ["casual", "cozy"], "outfit_categories": ["everyday", "coldweather"],
+     "swatch_colors": ["#7A7D82"],
+     "tag_labels": ["hat", "beanie", "gray", "coldweather", "casual"], "source": "vanilla:seed"},
+    {"record": "casp", "instance": 0x0000000000010009, "name": "yuGlasses_RoundGold",
+     "display_name": "Round Gold Glasses", "body_type": 11, "body_type_name": "glasses", "age_gender": 0x3088,
+     "colors": ["gold"], "styles": ["classic", "hipster"], "outfit_categories": ["everyday", "formal"],
+     "swatch_colors": ["#C7A24B"],
+     "tag_labels": ["glasses", "round", "gold", "eyewear"], "source": "vanilla:seed"},
+    {"record": "casp", "instance": 0x000000000001000A, "name": "yuEyebrows_SoftArch_DarkBrown",
+     "display_name": "Soft Arch Dark Brown Eyebrows", "body_type": 34, "body_type_name": "eyebrows", "age_gender": 0x3088,
+     "colors": ["dark_brown", "brown"], "styles": ["natural"], "swatch_colors": ["#3A2418"],
+     "tag_labels": ["eyebrows", "brows", "dark_brown", "natural"], "source": "vanilla:seed"},
+    {"record": "casp", "instance": 0x000000000001000B, "name": "yfMakeupLipstick_RoseMatte",
+     "display_name": "Rose Matte Lipstick", "body_type": 29, "body_type_name": "lipstick", "age_gender": 0x2088,
+     "colors": ["rose", "pink"], "styles": ["matte", "natural"], "outfit_categories": ["everyday", "formal", "party"],
+     "swatch_colors": ["#A64B5F"],
+     "tag_labels": ["lipstick", "makeup", "rose", "pink", "matte"], "source": "vanilla:seed"},
+    {"record": "casp", "instance": 0x000000000001000C, "name": "yfMakeupEyeshadow_WarmBronze",
+     "display_name": "Warm Bronze Eyeshadow", "body_type": 30, "body_type_name": "eyeshadow", "age_gender": 0x2088,
+     "colors": ["brown", "gold"], "styles": ["natural", "elegant"], "outfit_categories": ["everyday", "formal", "party"],
+     "swatch_colors": ["#8C6239"],
+     "tag_labels": ["eyeshadow", "makeup", "bronze", "brown"], "source": "vanilla:seed"},
+    {"record": "casp", "instance": 0x000000000001000D, "name": "yfMakeupEyeliner_ClassicBlack",
+     "display_name": "Classic Black Eyeliner", "body_type": 31, "body_type_name": "eyeliner", "age_gender": 0x2088,
+     "colors": ["black"], "styles": ["classic"], "outfit_categories": ["everyday", "formal", "party"],
+     "swatch_colors": ["#101010"],
+     "tag_labels": ["eyeliner", "makeup", "black", "classic"], "source": "vanilla:seed"},
+    {"record": "casp", "instance": 0x000000000001000E, "name": "yfMakeupBlush_SoftPeach",
+     "display_name": "Soft Peach Blush", "body_type": 32, "body_type_name": "blush", "age_gender": 0x2088,
+     "colors": ["pink", "coral"], "styles": ["natural"], "outfit_categories": ["everyday", "formal", "party"],
+     "swatch_colors": ["#E59882"],
+     "tag_labels": ["blush", "makeup", "peach", "pink"], "source": "vanilla:seed"},
+    {"record": "casp", "instance": 0x000000000001000F, "name": "yuSocks_CottonCrew_White",
+     "display_name": "White Cotton Crew Socks", "body_type": 36, "body_type_name": "socks", "age_gender": 0x3088,
+     "colors": ["white"], "styles": ["basic", "casual", "sporty"], "outfit_categories": ["everyday", "athletic", "sleep"],
+     "swatch_colors": ["#F2F2F2"],
+     "tag_labels": ["socks", "white", "cotton", "casual", "athletic"], "source": "vanilla:seed"},
+    {"record": "casp", "instance": 0x0000000000010010, "name": "yfEarrings_PearlStuds",
+     "display_name": "Pearl Stud Earrings", "body_type": 10, "body_type_name": "earrings", "age_gender": 0x2088,
+     "colors": ["white"], "styles": ["classic", "elegant"], "outfit_categories": ["everyday", "formal", "party"],
+     "swatch_colors": ["#EFECE6"],
+     "tag_labels": ["earrings", "pearl", "accessories", "formal"], "source": "vanilla:seed"},
+    {"record": "casp", "instance": 0x0000000000010011, "name": "yfNecklace_FineGoldChain",
+     "display_name": "Fine Gold Chain Necklace", "body_type": 12, "body_type_name": "necklace", "age_gender": 0x2088,
+     "colors": ["gold"], "styles": ["classic", "chic"], "outfit_categories": ["everyday", "formal", "party"],
+     "swatch_colors": ["#D4AF37"],
+     "tag_labels": ["necklace", "gold", "accessories", "formal"], "source": "vanilla:seed"},
+    {"record": "casp", "instance": 0x0000000000010012, "name": "ymFacialHair_ShortStubble_Black",
+     "display_name": "Short Black Stubble", "body_type": 28, "body_type_name": "facial_hair", "age_gender": 0x1088,
+     "colors": ["black"], "styles": ["short", "natural"], "swatch_colors": ["#181818"],
+     "tag_labels": ["facial_hair", "beard", "stubble", "black", "male"], "source": "vanilla:seed"},
+    {"record": "casp", "instance": 0x0000000000010013, "name": "yfTop_AthleticTank_Teal",
+     "display_name": "Teal Athletic Tank Top", "body_type": 6, "body_type_name": "top", "age_gender": 0x2088,
+     "colors": ["teal"], "styles": ["sporty"], "outfit_categories": ["athletic", "hotweather"],
+     "swatch_colors": ["#2A8C82"],
+     "tag_labels": ["top", "tank", "athletic", "hotweather", "teal", "sporty", "female"], "source": "vanilla:seed"},
+    {"record": "casp", "instance": 0x0000000000010014, "name": "yfBody_SilkPajamaSet_Navy",
+     "display_name": "Navy Silk Pajama Set", "body_type": 5, "body_type_name": "full_body", "age_gender": 0x2088,
+     "colors": ["navy", "blue"], "styles": ["cozy", "classic"], "outfit_categories": ["sleep"],
+     "swatch_colors": ["#1E2D4F"],
+     "tag_labels": ["full_body", "sleep", "pajama", "navy", "blue", "female"], "source": "vanilla:seed"},
+    {"record": "casp", "instance": 0x0000000000010015, "name": "yfBody_SwimsuitOnePiece_Coral",
+     "display_name": "Coral One-Piece Swimsuit", "body_type": 5, "body_type_name": "full_body", "age_gender": 0x2088,
+     "colors": ["coral", "pink"], "styles": ["sporty"], "outfit_categories": ["swimwear", "hotweather"],
+     "swatch_colors": ["#E06D5E"],
+     "tag_labels": ["full_body", "swimwear", "swimsuit", "coral", "female"], "source": "vanilla:seed"},
+    {"record": "casp", "instance": 0x0000000000010016, "name": "yfBody_WoolWinterCoat_Burgundy",
+     "display_name": "Burgundy Wool Winter Coat", "body_type": 5, "body_type_name": "full_body", "age_gender": 0x2088,
+     "colors": ["burgundy", "red"], "styles": ["classic", "coat", "cozy"], "outfit_categories": ["coldweather"],
+     "swatch_colors": ["#6B1F2A"],
+     "tag_labels": ["full_body", "coldweather", "winter", "coat", "burgundy", "female"], "source": "vanilla:seed"},
 ]
 
 

@@ -14,6 +14,8 @@ from pathlib import Path
 
 _ENV_USER_DIR = "SIMS4_USER_DIR"
 _ENV_MODS_DIR = "SIMS4_MODS_DIR"
+_ENV_TRAY_DIR = "SIMS4_TRAY_DIR"
+_ENV_GAME_DIR = "SIMS4_GAME_DIR"
 _ENV_TUNING_DIR = "SIMS4_EXTRACTED_TUNING_DIR"
 _ENV_TDESC_DIR = "SIMS4_TDESC_DIR"
 _ENV_SCRIPTS_DIR = "SIMS4_DECOMPILED_SCRIPTS_DIR"
@@ -76,6 +78,21 @@ def mods_dir() -> Path | None:
     return None
 
 
+def tray_dir() -> Path | None:
+    p = _resolve_env(_ENV_TRAY_DIR)
+    if p:
+        return p
+    user = sims4_user_dir()
+    if user:
+        guess = user / "Tray"
+        return guess if guess.is_dir() else None
+    return None
+
+
+def game_dir() -> Path | None:
+    return _resolve_env(_ENV_GAME_DIR)
+
+
 def extracted_tuning_dir() -> Path | None:
     return _resolve_env(_ENV_TUNING_DIR)
 
@@ -102,6 +119,8 @@ def status() -> dict[str, str | None]:
         "python": sys.version.split()[0],
         _ENV_USER_DIR: str(p) if (p := sims4_user_dir()) else None,
         _ENV_MODS_DIR: str(p) if (p := mods_dir()) else None,
+        _ENV_TRAY_DIR: str(p) if (p := tray_dir()) else None,
+        _ENV_GAME_DIR: str(p) if (p := game_dir()) else None,
         _ENV_TUNING_DIR: str(p) if (p := extracted_tuning_dir()) else None,
         _ENV_TDESC_DIR: str(p) if (p := tdesc_dir()) else None,
         _ENV_SCRIPTS_DIR: str(p) if (p := decompiled_scripts_dir()) else None,

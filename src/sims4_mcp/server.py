@@ -583,6 +583,9 @@ def search_game_catalog(
     target_type: Optional[str] = None,
     source: Optional[str] = None,
     body_type: Optional[int] = None,
+    body_type_name: Optional[str] = None,
+    outfit_category: Optional[str] = None,
+    color: Optional[str] = None,
     age_gender: Optional[int] = None,
     limit: int = 8,
 ) -> dict:
@@ -593,6 +596,9 @@ def search_game_catalog(
         target_type=target_type,
         source=source,
         body_type=body_type,
+        body_type_name=body_type_name,
+        outfit_category=outfit_category,
+        color=color,
         age_gender=age_gender,
         limit=limit,
     )
@@ -602,8 +608,10 @@ def search_game_catalog(
 def rebuild_catalog_index(
     tuning_dir: Optional[str] = None,
     mods_dir: Optional[str] = None,
+    game_dir: Optional[str] = None,
     catalog_jsonl: Optional[str] = None,
     run_extractor: bool = False,
+    include_vanilla: bool = True,
     seed_fallback: bool = False,
     force: bool = False,
     background: bool = False,
@@ -613,8 +621,10 @@ def rebuild_catalog_index(
         res = catalog.build_catalog_index(
             tuning_dir=tuning_dir,
             mods_dir=mods_dir,
+            game_dir=game_dir,
             catalog_jsonl=catalog_jsonl,
             run_extractor=run_extractor,
+            include_vanilla=include_vanilla,
             force=force,
         )
         if seed_fallback:
@@ -852,19 +862,27 @@ def capture_sim_look(
     sim_id: int,
     card_id: Optional[str] = None,
 ) -> dict:
-    """Capture a Sim's exact visual appearance (face, body, skin, outfits, voice) and optionally save it to a Character Card."""
+    """Capture a Sim's exact visual appearance (face, body, sliders, skin, outfits, voice) and optionally save it to a Character Card."""
+    from .roleplay import facial
     from .roleplay.cards import save_character_look, summarize_character_look
 
     res = get_bridge_client().call_sync("capture_sim_appearance", {"sim_id": sim_id})
     if not isinstance(res, dict) or not res.get("ok"):
         return res if isinstance(res, dict) else {"ok": False, "error": "capture_failed"}
+    appearance = dict(res.get("appearance") or {})
+    if appearance.get("facial_attributes_b64") and not appearance.get("facial_sliders"):
+        try:
+            appearance["facial_sliders"] = facial.decode_facial_attributes(appearance["facial_attributes_b64"])
+        except ValueError:
+            pass
     if not card_id:
+        res = dict(res)
+        res["appearance"] = appearance
         return res
     try:
         card = find_character_card(card_id)
     except FileNotFoundError as exc:
         return {"ok": False, "error": str(exc)}
-    appearance = dict(res.get("appearance") or {})
     look_payload = {
         **appearance,
         "source_sim_id": int(res.get("sim_id") or sim_id),
@@ -885,6 +903,8 @@ def capture_sim_look(
         "look_path": str(look_path),
         "has_outfits": bool(appearance.get("outfits_b64")),
         "has_facial_attributes": bool(appearance.get("facial_attributes_b64")),
+        "has_facial_sliders": bool(appearance.get("facial_sliders")),
+        "outfit_categories": sorted((appearance.get("outfits_by_category") or {}).keys()),
         "outfits_bytes_b64": len(appearance.get("outfits_b64") or ""),
         "facial_attributes_bytes_b64": len(appearance.get("facial_attributes_b64") or ""),
         "summary": summarize_character_look(card),
@@ -892,23 +912,140 @@ def capture_sim_look(
 
 
 @mcp.tool()
-def apply_card_look(card_id: str, sim_id: int) -> dict:
-    """Apply a Character Card's saved look and pinned CAS overrides onto an existing Sim."""
+def apply_card_look(
+    card_id: str,
+    sim_id: int,
+    outfit_category: Optional[str] = None,
+    switch_to_outfit: Optional[str] = None,
+) -> dict:
+    """Apply a Character Card's saved look, facial sliders, and multi-outfit CAS overrides onto an existing Sim."""
     try:
         card = find_character_card(card_id)
     except FileNotFoundError as exc:
         return {"ok": False, "error": str(exc)}
     bp = build_cas_blueprint(card, mode="edit_existing", target_sim_id=sim_id)
-    if not bp.get("appearance") and not bp.get("cas_parts_by_slot"):
+    if (
+        not bp.get("appearance")
+        and not bp.get("cas_parts_by_slot")
+        and not bp.get("outfits_by_category")
+        and not bp.get("facial_sliders")
+    ):
         return {"ok": False, "error": f"No saved look or CAS overrides found for card {card_id!r}"}
-    return get_bridge_client().call_sync(
-        "apply_sim_appearance",
-        {
-            "sim_id": sim_id,
-            "appearance": bp.get("appearance") or {},
-            "cas_parts_by_slot": bp.get("cas_parts_by_slot") or {},
-        },
+    payload: dict = {
+        "sim_id": sim_id,
+        "appearance": bp.get("appearance") or {},
+        "cas_parts_by_slot": bp.get("cas_parts_by_slot") or {},
+        "outfits_by_category": bp.get("outfits_by_category") or {},
+        "facial_sliders": bp.get("facial_sliders") or {},
+    }
+    if outfit_category:
+        payload["outfit_category"] = outfit_category
+    if switch_to_outfit:
+        payload["switch_to_outfit"] = switch_to_outfit
+    return get_bridge_client().call_sync("apply_sim_appearance", payload)
+
+
+@mcp.tool()
+def read_card_look(
+    card_id: str,
+    include_blobs: bool = False,
+) -> dict:
+    """Read a Character Card's description, tags, sidecar, and editable look JSON (token-efficient by default)."""
+    from .roleplay.cards import describe_card_look_for_ai
+
+    try:
+        card = find_character_card(card_id)
+    except FileNotFoundError as exc:
+        return {"ok": False, "error": str(exc)}
+    return describe_card_look_for_ai(card, include_blobs=include_blobs)
+
+
+@mcp.tool()
+def edit_card_look(
+    card_id: str,
+    appearance: Optional[dict] = None,
+    cas_parts_by_slot: Optional[dict] = None,
+    outfits_by_category: Optional[dict] = None,
+    facial_sliders: Optional[dict] = None,
+    replace: bool = False,
+    apply_to_sim_id: Optional[int] = None,
+    switch_to_outfit: Optional[str] = None,
+) -> dict:
+    """Edit ``<card_id>.sims4.look.json`` (multi-outfit CASP slots, appearance, facial sliders) and optionally apply live."""
+    from .roleplay.cards import summarize_character_look, update_character_look
+
+    try:
+        card = find_character_card(card_id)
+    except FileNotFoundError as exc:
+        return {"ok": False, "error": str(exc)}
+    look_path, updated = update_character_look(
+        card,
+        appearance=appearance,
+        cas_parts_by_slot=cas_parts_by_slot,
+        outfits_by_category=outfits_by_category,
+        facial_sliders=facial_sliders,
+        replace=replace,
     )
+    out: dict = {
+        "ok": True,
+        "card_id": card.card_id,
+        "look_path": str(look_path),
+        "summary": summarize_character_look(card),
+        "cas_parts_by_slot": updated.get("cas_parts_by_slot") or {},
+        "outfits_by_category": updated.get("outfits_by_category") or {},
+        "facial_sliders": updated.get("facial_sliders") or {},
+    }
+    if apply_to_sim_id:
+        out["applied"] = apply_card_look(
+            card.card_id,
+            int(apply_to_sim_id),
+            switch_to_outfit=switch_to_outfit,
+        )
+    return out
+
+
+@mcp.tool()
+def list_tray_presets(tray_dir: Optional[str] = None) -> dict:
+    """List household & Sim presets available under ``The Sims 4/Tray/``."""
+    from .roleplay.tray import list_tray_households
+
+    return list_tray_households(tray_dir=tray_dir)
+
+
+@mcp.tool()
+def import_tray_preset(
+    tray_id_or_path: str,
+    card_id: str,
+    sim_index: int = 0,
+    sim_name: Optional[str] = None,
+    tray_dir: Optional[str] = None,
+    apply_to_sim_id: Optional[int] = None,
+    debug: bool = False,
+) -> dict:
+    """Import a Sim base face/body/outfits from ``The Sims 4/Tray/`` into ``<card_id>.sims4.look.json``."""
+    from .roleplay.tray import apply_tray_preset_to_card
+
+    res = apply_tray_preset_to_card(
+        tray_id_or_path,
+        card_id,
+        sim_index=sim_index,
+        sim_name=sim_name,
+        tray_dir=tray_dir,
+        debug=debug,
+    )
+    if not res.get("ok"):
+        return res
+    if apply_to_sim_id:
+        res["applied"] = apply_card_look(res["card_id"], int(apply_to_sim_id))
+    # Omit huge raw b64 blobs from MCP response while reporting decoded structure
+    look = res.pop("look", None)
+    if isinstance(look, dict):
+        res["has_outfits"] = bool(look.get("outfits_b64"))
+        res["has_facial_attributes"] = bool(look.get("facial_attributes_b64"))
+        res["has_facial_sliders"] = bool(look.get("facial_sliders"))
+        res["outfit_categories"] = sorted((look.get("outfits_by_category") or {}).keys())
+        res["cas_parts_by_slot"] = look.get("cas_parts_by_slot") or {}
+    return res
 
 
 @mcp.tool()
