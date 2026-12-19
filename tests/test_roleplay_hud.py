@@ -24,6 +24,7 @@ from sims4_mcp.roleplay.hud import (
     filter_model_dicts,
     format_action_summary,
     format_live_sim_queue_line,
+    format_message_model_label,
     format_model_pill_label,
     format_roleplay_pango,
     format_sim_label,
@@ -128,6 +129,17 @@ def test_hud_pure_helpers():
     # Model name / pill label helpers
     assert short_model_name("deepseek/deepseek-chat-v3-0324") == "deepseek-chat-v3-0324"
     assert len(short_model_name("org/very-long-model-name-that-exceeds-the-pill-width-limit", max_len=20)) <= 20
+    assert format_message_model_label("") == ""
+    assert format_message_model_label("deepseek/deepseek-chat-v3-0324") == "Model: deepseek/deepseek-chat-v3-0324"
+    assert format_message_model_label("deepseek/deepseek-chat-v3-0324", router_tier="standard") == (
+        "Model: deepseek/deepseek-chat-v3-0324 · standard"
+    )
+    long_footer = format_message_model_label(
+        "provider/an-extremely-long-model-identifier-name-for-testing-truncation",
+        max_len=20,
+    )
+    assert long_footer.startswith("Model: ")
+    assert len(long_footer) <= len("Model: ") + 20
     assert format_model_pill_label(
         "openrouter_balanced",
         {
@@ -1334,6 +1346,107 @@ def test_gtk_hud_action_tracker_drawer_and_chip_click(gtk_offscreen):
         win._clear_action_traces()
         pump()
         assert win._action_traces == []
+    finally:
+        win.close()
+        pump()
+
+
+def test_hud_renders_model_label_under_messages(gtk_offscreen):
+    pump = gtk_offscreen
+    from gi.repository import Gtk
+
+    class _ModelLabelClient:
+        def scene(self, radius=16.0):
+            return {
+                "ok": True,
+                "connected": True,
+                "profile": "openrouter_balanced",
+                "active_character": "jane_doe",
+                "characters": ["jane_doe"],
+                "profiles": ["openrouter_balanced"],
+                "providers": {"openrouter": {"protocol": "openai", "has_key": True}},
+                "active_tiers": {
+                    "standard": {"provider": "openrouter", "model": "deepseek/deepseek-chat-v3-0324"},
+                },
+                "scene": {
+                    "lot": {"name": "Park", "sim_time_hhmm": "12:00"},
+                    "sims": [
+                        {"sim_id": 1001, "name": "Alex", "mood": "Fine", "instanced": True},
+                        {"sim_id": 2001, "name": "Jane Doe", "mood": "Happy", "instanced": True},
+                    ],
+                },
+            }
+
+        def history(self, limit=12):
+            return {
+                "ok": True,
+                "turns": [
+                    {"role": "user", "speaker": "Alex", "content": "Hi Jane!"},
+                    {
+                        "role": "assistant",
+                        "speaker": "Jane Doe",
+                        "content": "*waves* Hey Alex!",
+                        "model_used": "google/gemini-2.0-flash-001",
+                        "router_tier": "cheap",
+                    },
+                ],
+            }
+
+        def chat(self, text, **_kw):
+            return {
+                "ok": True,
+                "speaker_name": "Jane Doe",
+                "reply_text": "*smiles* Good to see you!",
+                "model_used": "deepseek/deepseek-chat-v3-0324",
+                "action_model_used": "typesafe/jev-latest",
+                "router_decision": {"interaction_type": "physical_scene", "recommended_tier": "standard"},
+                "actions_dispatched": [],
+                "mutations_applied": [],
+            }
+
+    def _find_model_footers(root):
+        found = []
+        stack = [root]
+        while stack:
+            w = stack.pop()
+            if isinstance(w, Gtk.Label) and w.has_css_class("msg-model-footer"):
+                found.append((w.get_text(), w.get_tooltip_text() or ""))
+            child = w.get_first_child()
+            while child is not None:
+                stack.append(child)
+                child = child.get_next_sibling()
+        return found
+
+    _app, win = _build_hud_app_and_window(_ModelLabelClient())  # type: ignore[arg-type]
+    try:
+        deadline = time.monotonic() + 3.0
+        while not _find_model_footers(win.messages_box) and time.monotonic() < deadline:
+            pump()
+            time.sleep(0.02)
+
+        hist_footers = _find_model_footers(win.messages_box)
+        assert len(hist_footers) == 1
+        assert "Model: google/gemini-2.0-flash-001" in hist_footers[0][0]
+        assert "cheap" in hist_footers[0][0]
+        assert "google/gemini-2.0-flash-001" in hist_footers[0][1]
+
+        win.input_box.set_text("*waves back*")
+        win._send_chat()
+        deadline = time.monotonic() + 3.0
+        while len(_find_model_footers(win.messages_box)) < 2 and time.monotonic() < deadline:
+            pump()
+            time.sleep(0.02)
+        pump()
+
+        all_footers = _find_model_footers(win.messages_box)
+        assert len(all_footers) == 2
+        texts = [t for t, _tt in all_footers]
+        tooltips = [tt for _t, tt in all_footers]
+        assert any("Model: deepseek/deepseek-chat-v3-0324" in t and "standard" in t for t in texts)
+        assert any(
+            "deepseek/deepseek-chat-v3-0324" in tt and "typesafe/jev-latest" in tt
+            for tt in tooltips
+        )
     finally:
         win.close()
         pump()

@@ -781,6 +781,23 @@ def short_model_name(model_id: str, max_len: int = 28) -> str:
     return short
 
 
+def format_message_model_label(
+    model_used: str,
+    *,
+    router_tier: str = "",
+    max_len: int = 44,
+) -> str:
+    """Format the per-message model caption displayed directly under a reply."""
+    raw = str(model_used or "").strip()
+    if not raw:
+        return ""
+    label = f"Model: {short_model_name(raw, max_len=max_len)}"
+    tier = str(router_tier or "").strip()
+    if tier:
+        label = f"{label} · {tier}"
+    return label
+
+
 def format_model_pill_label(profile: str, active_tiers: dict[str, Any] | None) -> str:
     """Format the header model switcher pill label from active tier configs."""
     tiers = active_tiers or {}
@@ -860,6 +877,11 @@ _HUD_CSS = """
     background-color: color-mix(in srgb, currentColor 10%, transparent);
     border-radius: 999px;
     padding: 2px 8px;
+}
+
+.msg-model-footer {
+    margin-left: 4px;
+    opacity: 0.78;
 }
 
 .system-pill {
@@ -1398,6 +1420,8 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
                 card.append(top)
 
                 meta_parts: list[str] = []
+                if trace.get("model_used"):
+                    meta_parts.append(f"Dialogue: {short_model_name(trace['model_used'], max_len=28)}")
                 if trace.get("router_summary"):
                     meta_parts.append(f"Router: {trace['router_summary']}")
                 if trace.get("action_model"):
@@ -1849,6 +1873,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             is_user: bool,
             badge: str = "",
             model_used: str = "",
+            router_tier: str = "",
             trace: dict[str, Any] | None = None,
         ) -> None:
             bubble = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
@@ -1876,37 +1901,48 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             else:
                 bubble.add_css_class("card")
                 bubble.add_css_class("bubble-char")
-                if model_used or badge:
+                if badge:
                     chips = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
                     chips.set_margin_top(2)
-                    if model_used:
-                        mchip = Gtk.Label(label=short_model_name(model_used, max_len=24))
-                        mchip.add_css_class("chip-meta")
-                        mchip.add_css_class("caption")
-                        mchip.add_css_class("dim-label")
-                        mchip.set_tooltip_text(f"Model: {model_used}")
-                        chips.append(mchip)
-                    if badge:
-                        achip = Gtk.Button()
-                        achip.add_css_class("flat")
-                        achip.add_css_class("chip-meta")
-                        achip.add_css_class("chip-action-btn")
-                        if trace is not None:
-                            tlvl = str(trace.get("status_level") or "")
-                            if tlvl in ("warning", "error"):
-                                achip.add_css_class(tlvl)
-                            if trace.get("plain_tooltip"):
-                                achip.set_tooltip_text(str(trace["plain_tooltip"]))
-                        albl = Gtk.Label(label=badge)
-                        albl.add_css_class("caption")
-                        if trace is None or str(trace.get("status_level") or "") not in ("warning", "error"):
-                            albl.add_css_class("dim-label")
-                        albl.set_ellipsize(Pango.EllipsizeMode.END)
-                        albl.set_max_width_chars(44)
-                        achip.set_child(albl)
-                        achip.connect("clicked", lambda _b: self.toggle_action_tracker(True))
-                        chips.append(achip)
+                    achip = Gtk.Button()
+                    achip.add_css_class("flat")
+                    achip.add_css_class("chip-meta")
+                    achip.add_css_class("chip-action-btn")
+                    if trace is not None:
+                        tlvl = str(trace.get("status_level") or "")
+                        if tlvl in ("warning", "error"):
+                            achip.add_css_class(tlvl)
+                        if trace.get("plain_tooltip"):
+                            achip.set_tooltip_text(str(trace["plain_tooltip"]))
+                    albl = Gtk.Label(label=badge)
+                    albl.add_css_class("caption")
+                    if trace is None or str(trace.get("status_level") or "") not in ("warning", "error"):
+                        albl.add_css_class("dim-label")
+                    albl.set_ellipsize(Pango.EllipsizeMode.END)
+                    albl.set_max_width_chars(44)
+                    achip.set_child(albl)
+                    achip.connect("clicked", lambda _b: self.toggle_action_tracker(True))
+                    chips.append(achip)
                     bubble.append(chips)
+
+                msg_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+                msg_col.append(bubble)
+
+                footer_text = format_message_model_label(model_used, router_tier=router_tier)
+                if footer_text:
+                    model_lbl = Gtk.Label(label=footer_text)
+                    model_lbl.add_css_class("msg-model-footer")
+                    model_lbl.add_css_class("caption")
+                    model_lbl.add_css_class("dim-label")
+                    model_lbl.set_xalign(0.0)
+                    model_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                    model_lbl.set_max_width_chars(56)
+                    model_lbl.set_margin_start(4)
+                    tooltip_parts = [f"Dialogue model: {model_used}"]
+                    if trace is not None and trace.get("action_model"):
+                        tooltip_parts.append(f"Action AI: {trace['action_model']}")
+                    model_lbl.set_tooltip_text("\n".join(tooltip_parts))
+                    msg_col.append(model_lbl)
 
                 row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
                 row.set_halign(Gtk.Align.START)
@@ -1914,7 +1950,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
                     avatar = adw_mod.Avatar(size=30, text=speaker, show_initials=True)
                     avatar.set_valign(Gtk.Align.END)
                     row.append(avatar)
-                row.append(bubble)
+                row.append(msg_col)
                 self.messages_box.append(row)
 
             self._scroll_to_bottom()
@@ -2067,12 +2103,15 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
                         action_gate_skipped=bool(r_sum.get("gate_skipped")),
                     )
                     self._record_action_trace(trace)
+                r_sum_obj = turn.get("router_summary") if isinstance(turn.get("router_summary"), dict) else {}
+                hist_tier = str(turn.get("router_tier") or r_sum_obj.get("recommended_tier") or "")
                 self._append_turn(
                     str(turn.get("speaker") or turn.get("role") or "Sim"),
                     str(turn.get("content") or ""),
                     is_user=is_user,
                     badge=badge,
                     model_used=str(turn.get("model_used") or ""),
+                    router_tier=hist_tier,
                     trace=trace,
                 )
 
@@ -2263,12 +2302,14 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             )
             self._record_action_trace(trace)
             badge = format_action_summary(actions, mutations)
+            rdec = res.get("router_decision") if isinstance(res.get("router_decision"), dict) else {}
             self._append_turn(
                 str(res.get("speaker_name") or "Character"),
                 str(res.get("reply_text") or ""),
                 is_user=False,
                 badge=badge,
                 model_used=str(res.get("model_used") or ""),
+                router_tier=str(rdec.get("recommended_tier") or ""),
                 trace=trace,
             )
             self.refresh_scene()
@@ -2477,7 +2518,8 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             if hasattr(self, "auto_look_btn"):
                 self.auto_look_btn.set_sensitive(True)
             if not res.get("ok"):
-                err_msg = f"AI look failed: {res.get('error', 'unknown')}"
+                err_detail = str(res.get("message") or res.get("error") or "unknown")
+                err_msg = f"AI look failed: {err_detail}"
                 self._show_toast(err_msg)
                 self._append_system(err_msg)
                 return
@@ -2495,6 +2537,12 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             notes = str(res.get("notes") or "").strip()
             if notes:
                 self._append_system(f"Stylist note: {notes}")
+            warnings = [str(w).strip() for w in (res.get("warnings") or []) if str(w).strip()]
+            if warnings:
+                summary_warn = "; ".join(warnings[:3])
+                if len(warnings) > 3:
+                    summary_warn += f" (+{len(warnings) - 3} more)"
+                self._append_system(f"Look warnings: {summary_warn}")
             self.refresh_scene()
 
         def _on_import_tray_clicked(self) -> None:
