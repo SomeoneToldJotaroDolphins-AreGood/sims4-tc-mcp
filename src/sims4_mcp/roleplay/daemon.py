@@ -22,6 +22,7 @@ from .cards import (
     build_cas_blueprint,
     describe_card_look_for_ai,
     find_character_card,
+    import_character_card_file,
     list_characters,
     list_personas,
     save_character_look,
@@ -456,6 +457,30 @@ class RoleplayDaemon:
                 return {"ok": False, "error": str(exc)}
             self.config.active_character = cid
             return {"ok": True, "active_character": cid}
+
+        if method == "daemon.import_card":
+            raw_path = str(params.get("path") or "").strip()
+            if not raw_path:
+                return {"ok": False, "error": "missing path"}
+            try:
+                card, dest_path = import_character_card_file(
+                    raw_path,
+                    self.home,
+                    card_id=params.get("card_id"),
+                    overwrite=bool(params.get("overwrite", False)),
+                )
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": False, "error": str(exc)}
+            if bool(params.get("activate", True)):
+                self.config.active_character = card.card_id
+            self._log(f"daemon.import_card ok card_id={card.card_id} name={card.name} path={dest_path}")
+            return {
+                **self._status_payload(),
+                "ok": True,
+                "card_id": card.card_id,
+                "name": card.name,
+                "path": str(dest_path),
+            }
 
         if method == "daemon.switch_profile":
             prof = str(params.get("profile") or "")

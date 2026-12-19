@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import json
+import re
+import shutil
 import struct
 import tomllib
 from pathlib import Path
@@ -156,6 +158,70 @@ def list_character_paths(home: Path | str | None = None) -> list[Path]:
 
 def list_characters(home: Path | str | None = None) -> list[CharacterCard]:
     return [load_character_card(p) for p in list_character_paths(home)]
+
+
+def _sanitize_card_id(raw: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]+", "_", str(raw or "")).strip("_") or "character"
+
+
+def import_character_card_file(
+    source_path: Path | str,
+    home: Path | str | None = None,
+    *,
+    card_id: str | None = None,
+    overwrite: bool = False,
+) -> tuple[CharacterCard, Path]:
+    """Validate and copy a SillyTavern PNG or JSON Character Card into ``<home>/characters/``."""
+    src = Path(source_path).expanduser().resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"Character card file not found: {src}")
+
+    low_name = src.name.lower()
+    if low_name.endswith((".sims4.json", ".sims4.toml", ".sims4.look.json")):
+        raise ValueError(f"Sidecar/look file cannot be imported as a character card: {src.name}")
+
+    suffix = src.suffix.lower()
+    if suffix not in (".png", ".json"):
+        raise ValueError(f"Unsupported character card format {suffix!r} (expected .png or .json)")
+
+    if suffix == ".json":
+        raw_obj = json.loads(src.read_text(encoding="utf-8"))
+        if not isinstance(raw_obj, dict):
+            raise ValueError("Character card JSON must contain a top-level object")
+
+    # Validate before copying (checks JSON structure or PNG tEXt chara/ccv3 chunk)
+    parsed = load_character_card(src)
+
+    raw_stem = card_id if card_id else (src.stem or parsed.name)
+    base_stem = _sanitize_card_id(raw_stem)
+
+    dest_dir = resolve_home(home) / "characters"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / f"{base_stem}{suffix}"
+
+    if dest.exists() and dest.resolve() == src:
+        return load_character_card(dest), dest
+
+    if dest.exists() and not overwrite:
+        idx = 2
+        while True:
+            candidate = dest_dir / f"{base_stem}_{idx}{suffix}"
+            if not candidate.exists():
+                dest = candidate
+                break
+            idx += 1
+
+    shutil.copy2(src, dest)
+
+    dest_stem = dest.stem
+    for extra_ext in (".sims4.toml", ".sims4.json", ".sims4.look.json"):
+        extra_src = src.with_name(f"{src.stem}{extra_ext}")
+        if extra_src.is_file():
+            extra_dest = dest_dir / f"{dest_stem}{extra_ext}"
+            if overwrite or not extra_dest.exists():
+                shutil.copy2(extra_src, extra_dest)
+
+    return load_character_card(dest), dest
 
 
 def character_look_path(

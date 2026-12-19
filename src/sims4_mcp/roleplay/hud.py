@@ -211,6 +211,23 @@ class HUDClient:
     def assign_card(self, card_id: str) -> dict[str, Any]:
         return self._call("daemon.assign_card", {"card_id": card_id}, timeout=5.0)
 
+    def import_card(
+        self,
+        path: str,
+        *,
+        card_id: str | None = None,
+        activate: bool = True,
+        overwrite: bool = False,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "path": path,
+            "activate": bool(activate),
+            "overwrite": bool(overwrite),
+        }
+        if card_id:
+            params["card_id"] = card_id
+        return self._call("daemon.import_card", params, timeout=15.0)
+
     def switch_profile(self, profile: str, *, persist: bool = False) -> dict[str, Any]:
         params: dict[str, Any] = {"profile": profile}
         if persist:
@@ -529,6 +546,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             self._expanded_height = 520
             self._poll_source_id: int | None = None
             self._thinking_row: Gtk.Widget | None = None
+            self._active_file_chooser: Any = None
 
             self._target_items: list[tuple[int, str]] = []
             self._card_items: list[str] = []
@@ -623,6 +641,10 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             self.card_combo = Gtk.DropDown.new_from_strings([])
             self.card_combo.set_tooltip_text("Active Character Card")
 
+            self.add_card_btn = Gtk.Button(icon_name="list-add-symbolic")
+            self.add_card_btn.add_css_class("flat")
+            self.add_card_btn.set_tooltip_text("Add Character Card (.png / .json)")
+
             self.spawn_btn = Gtk.Button()
             self.spawn_btn.set_tooltip_text("Spawn or reuse selected Character Card on lot")
             if adw_mod is not None:
@@ -650,6 +672,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
 
             self.toolbar_box.append(self.target_combo)
             self.toolbar_box.append(self.card_combo)
+            self.toolbar_box.append(self.add_card_btn)
             self.toolbar_box.append(self.spawn_btn)
             self.toolbar_box.append(self.look_btn)
             self.toolbar_box.append(self.end_btn)
@@ -721,6 +744,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             self.collapse_btn.connect("clicked", lambda _btn: self.toggle_collapsed())
             self.target_combo.connect("notify::selected", self._on_target_changed)
             self.card_combo.connect("notify::selected", self._on_card_changed)
+            self.add_card_btn.connect("clicked", lambda _btn: self._on_add_card())
             self.spawn_btn.connect("clicked", lambda _btn: self._on_spawn())
             self.end_btn.connect("clicked", lambda _btn: self._on_end_scene())
             self.input_box.connect("activate", lambda _entry: self._send_chat())
@@ -1315,6 +1339,12 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
                 self._card_items = cards
                 idx = cards.index(active_card) if active_card in cards else 0
                 self._set_dropdown_items(self.card_combo, cards, idx)
+            elif active_card and active_card in self._card_items and self._selected_card_id() != active_card:
+                self._syncing_ui = True
+                try:
+                    self.card_combo.set_selected(self._card_items.index(active_card))
+                finally:
+                    self._syncing_ui = False
 
             look_info = data.get("active_character_look")
             if isinstance(look_info, dict) and hasattr(self, "look_status_label"):
@@ -1462,6 +1492,93 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
                     self._post_ui(lambda: self._on_action(res, f"Card -> {cid}"))
 
                 self._spawn_worker(_work)
+
+        def _on_add_card(self) -> None:
+            card_filter = Gtk.FileFilter()
+            card_filter.set_name("Character Cards (*.png, *.json)")
+            for pat in ("*.png", "*.PNG", "*.json", "*.JSON"):
+                card_filter.add_pattern(pat)
+
+            all_filter = Gtk.FileFilter()
+            all_filter.set_name("All Files")
+            all_filter.add_pattern("*")
+
+            if hasattr(Gtk, "FileDialog"):
+                dialog = Gtk.FileDialog(title="Add Character Card (PNG or JSON)")
+                filters = Gio.ListStore.new(Gtk.FileFilter)
+                filters.append(card_filter)
+                filters.append(all_filter)
+                dialog.set_filters(filters)
+                dialog.set_default_filter(card_filter)
+
+                def _on_done(dlg: Any, result: Any) -> None:
+                    try:
+                        gfile = dlg.open_finish(result)
+                    except GLib.Error:
+                        return
+                    if gfile is None:
+                        return
+                    path = gfile.get_path()
+                    if path:
+                        self._import_card_path(path)
+
+                dialog.open(self, None, _on_done)
+                return
+
+            chooser = Gtk.FileChooserNative.new(
+                "Add Character Card (PNG or JSON)",
+                self,
+                Gtk.FileChooserAction.OPEN,
+                "Add",
+                "Cancel",
+            )
+            chooser.add_filter(card_filter)
+            chooser.add_filter(all_filter)
+            self._active_file_chooser = chooser
+
+            def _on_response(dlg: Any, response: int) -> None:
+                try:
+                    if response == Gtk.ResponseType.ACCEPT:
+                        gfile = dlg.get_file()
+                        path = gfile.get_path() if gfile is not None else None
+                        if path:
+                            self._import_card_path(path)
+                finally:
+                    dlg.destroy()
+                    self._active_file_chooser = None
+
+            chooser.connect("response", _on_response)
+            chooser.show()
+
+        def _import_card_path(self, path: str) -> None:
+            def _work() -> None:
+                res = self.client.import_card(path, activate=True)
+                self._post_ui(lambda: self._on_card_imported(res))
+
+            self._spawn_worker(_work)
+
+        def _on_card_imported(self, res: dict[str, Any]) -> None:
+            if not res.get("ok"):
+                err_msg = f"Import failed: {res.get('error', 'unknown')}"
+                self._show_toast(err_msg)
+                self._append_system(err_msg)
+                return
+            cid = str(res.get("card_id") or "")
+            name = str(res.get("name") or cid)
+            cards = list(res.get("characters") or [])
+            if cards:
+                self._card_items = cards
+                idx = cards.index(cid) if cid in cards else 0
+                self._set_dropdown_items(self.card_combo, cards, idx)
+            elif cid and cid not in self._card_items:
+                self._card_items = list(self._card_items) + [cid]
+                self._set_dropdown_items(self.card_combo, self._card_items, len(self._card_items) - 1)
+            self._user_picked_target = False
+            msg = f"Added character: {name} ({cid})"
+            self._show_toast(msg)
+            self._append_system(msg)
+            self.refresh_scene()
+            self._load_history()
 
         def _on_spawn_done(self, res: dict[str, Any], ok_msg: str) -> None:
             if res.get("sim_id"):

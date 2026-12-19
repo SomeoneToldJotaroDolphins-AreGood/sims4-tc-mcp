@@ -846,3 +846,201 @@ def test_gtk_hud_spawn_autoselect_and_departed_target_fallback(gtk_offscreen):
         win.close()
         pump()
 
+
+def _make_chara_png(payload: dict | None, *, keyword: bytes = b"chara") -> bytes:
+    """Build a minimal valid PNG, optionally embedding a SillyTavern tEXt chunk."""
+    import base64
+    import struct
+    import zlib
+
+    def _chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    parts = [b"\x89PNG\r\n\x1a\n", _chunk(b"IHDR", ihdr)]
+    if payload is not None:
+        encoded = base64.b64encode(json.dumps(payload).encode("utf-8"))
+        parts.append(_chunk(b"tEXt", keyword + b"\x00" + encoded))
+    parts.append(_chunk(b"IEND", b""))
+    return b"".join(parts)
+
+
+def test_import_character_card_file_json_png_and_errors(tmp_path):
+    from sims4_mcp.roleplay import cards as cards_mod
+
+    rp_home = tmp_path / "rp_home"
+    src_dir = tmp_path / "incoming"
+    src_dir.mkdir()
+
+    # 1. Valid V2 JSON card + companion sidecar
+    json_src = src_dir / "Aria Vance.json"
+    json_src.write_text(
+        json.dumps({"spec": "chara_card_v2", "data": {"name": "Aria Vance", "description": "Pilot"}}),
+        encoding="utf-8",
+    )
+    (src_dir / "Aria Vance.sims4.json").write_text(
+        json.dumps({"age": "young_adult", "gender": "female"}),
+        encoding="utf-8",
+    )
+    card1, dest1 = cards_mod.import_character_card_file(json_src, rp_home)
+    assert card1.card_id == "Aria_Vance"
+    assert card1.name == "Aria Vance"
+    assert dest1 == rp_home / "characters" / "Aria_Vance.json"
+    assert (rp_home / "characters" / "Aria_Vance.sims4.json").is_file()
+
+    # 2. Duplicate disambiguation (_2) vs overwrite=True
+    card2, dest2 = cards_mod.import_character_card_file(json_src, rp_home)
+    assert card2.card_id == "Aria_Vance_2"
+    assert dest2 == rp_home / "characters" / "Aria_Vance_2.json"
+
+    json_src.write_text(
+        json.dumps({"spec": "chara_card_v2", "data": {"name": "Aria Updated", "description": "Ace"}}),
+        encoding="utf-8",
+    )
+    card_ow, dest_ow = cards_mod.import_character_card_file(json_src, rp_home, overwrite=True)
+    assert dest_ow == dest1
+    assert card_ow.name == "Aria Updated"
+
+    # 3. Valid PNG card with tEXt chara chunk
+    png_src = src_dir / "mara.png"
+    png_src.write_bytes(_make_chara_png({"spec": "chara_card_v2", "data": {"name": "Mara Jade"}}))
+    card_png, dest_png = cards_mod.import_character_card_file(png_src, rp_home)
+    assert card_png.card_id == "mara"
+    assert card_png.name == "Mara Jade"
+    assert dest_png.suffix == ".png"
+
+    # 4. Error cases (nothing bad copied into characters/)
+    bad_png = src_dir / "no_chara.png"
+    bad_png.write_bytes(_make_chara_png(None))
+    with pytest.raises(ValueError, match="chara"):
+        cards_mod.import_character_card_file(bad_png, rp_home)
+    assert not (rp_home / "characters" / "no_chara.png").exists()
+
+    sidecar_src = src_dir / "extra.sims4.json"
+    sidecar_src.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="Sidecar"):
+        cards_mod.import_character_card_file(sidecar_src, rp_home)
+
+    bad_ext = src_dir / "note.txt"
+    bad_ext.write_text("hi", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsupported"):
+        cards_mod.import_character_card_file(bad_ext, rp_home)
+
+    list_json = src_dir / "list.json"
+    list_json.write_text("[1, 2, 3]", encoding="utf-8")
+    with pytest.raises(ValueError, match="top-level object"):
+        cards_mod.import_character_card_file(list_json, rp_home)
+
+
+def test_daemon_import_card_json_and_png(tmp_path):
+    rp_home = tmp_path / "rp_home"
+    src_dir = tmp_path / "incoming"
+    src_dir.mkdir()
+
+    json_src = src_dir / "nova.json"
+    json_src.write_text(
+        json.dumps({"spec": "chara_card_v2", "data": {"name": "Nova Star"}}),
+        encoding="utf-8",
+    )
+    png_src = src_dir / "kaelen.png"
+    png_src.write_bytes(_make_chara_png({"spec": "chara_card_v2", "data": {"name": "Kaelen Vos"}}))
+
+    daemon = RoleplayDaemon(home=rp_home, dry_run=True)
+
+    res_missing = asyncio.run(daemon.handle_control("daemon.import_card", {}))
+    assert res_missing["ok"] is False
+
+    res_bad = asyncio.run(daemon.handle_control("daemon.import_card", {"path": str(src_dir / "nope.json")}))
+    assert res_bad["ok"] is False
+
+    res_json = asyncio.run(daemon.handle_control("daemon.import_card", {"path": str(json_src)}))
+    assert res_json["ok"] is True
+    assert res_json["card_id"] == "nova"
+    assert res_json["name"] == "Nova Star"
+    assert daemon.config.active_character == "nova"
+    assert "nova" in res_json["characters"]
+
+    res_png = asyncio.run(daemon.handle_control("daemon.import_card", {"path": str(png_src)}))
+    assert res_png["ok"] is True
+    assert res_png["card_id"] == "kaelen"
+    assert res_png["name"] == "Kaelen Vos"
+    assert daemon.config.active_character == "kaelen"
+    assert {"nova", "kaelen"}.issubset(set(res_png["characters"]))
+
+
+def test_hud_client_import_card_and_gtk_button(gtk_offscreen, monkeypatch):
+    pump = gtk_offscreen
+
+    seen: list[tuple[str, dict]] = []
+    client = HUDClient()
+    monkeypatch.setattr(client, "_call", lambda m, p, timeout=10.0: (seen.append((m, p)) or {"ok": True}))
+    client.import_card("/tmp/mara.png", card_id="mara", activate=True, overwrite=True)
+    assert seen == [(
+        "daemon.import_card",
+        {"path": "/tmp/mara.png", "activate": True, "overwrite": True, "card_id": "mara"},
+    )]
+
+    class _FakeHUDClient:
+        def __init__(self) -> None:
+            self.imported_paths: list[str] = []
+            self.cards = ["jane_doe"]
+            self.active = "jane_doe"
+
+        def history(self, **_kw) -> dict:
+            return {"ok": True, "turns": []}
+
+        def scene(self, radius: float = 16.0) -> dict:
+            return {
+                "ok": True,
+                "connected": True,
+                "profile": "dry_run",
+                "ui_mode": "hud",
+                "active_character": self.active,
+                "active_character_name": self.active,
+                "characters": list(self.cards),
+                "profiles": ["dry_run"],
+                "providers": {},
+                "active_tiers": {},
+                "scene": {"ok": True, "lot": {"name": "Lot"}, "sims": []},
+            }
+
+        def import_card(self, path: str, *, activate: bool = True, **_kw) -> dict:
+            self.imported_paths.append(path)
+            if "mara" in path:
+                if "mara" not in self.cards:
+                    self.cards.append("mara")
+                if activate:
+                    self.active = "mara"
+                return {
+                    "ok": True,
+                    "card_id": "mara",
+                    "name": "Mara Jade",
+                    "characters": list(self.cards),
+                    "active_character": self.active,
+                }
+            return {"ok": False, "error": "invalid card"}
+
+    fake_client = _FakeHUDClient()
+    _app, win = _build_hud_app_and_window(fake_client)  # type: ignore[arg-type]
+    try:
+        assert hasattr(win, "add_card_btn")
+        deadline = time.monotonic() + 3.0
+        while win.card_combo.get_model().get_n_items() < 1 and time.monotonic() < deadline:
+            pump()
+            time.sleep(0.02)
+
+        assert win._selected_card_id() == "jane_doe"
+        win._import_card_path("/tmp/mara.png")
+        deadline = time.monotonic() + 3.0
+        while win._selected_card_id() != "mara" and time.monotonic() < deadline:
+            pump()
+            time.sleep(0.02)
+
+        assert fake_client.imported_paths == ["/tmp/mara.png"]
+        assert win._card_items == ["jane_doe", "mara"]
+        assert win._selected_card_id() == "mara"
+    finally:
+        win.close()
+        pump()
+
