@@ -897,6 +897,53 @@ def capture_sim_appearance(params):
     }
 
 
+def _normalize_physique_string(raw_val):
+    """Normalize a physique value to Sims 4's 6-float 'heavy,fit,lean,bony,0.0,0.0' format."""
+    if raw_val is None:
+        return None
+    text = str(raw_val).strip()
+    if not text:
+        return None
+    parts = [p.strip() for p in text.split(",")]
+    if len(parts) == 2:
+        try:
+            fat = float(parts[0])
+            muscle = float(parts[1])
+        except (TypeError, ValueError):
+            return text
+        if fat > 1.0:
+            fat = 1.0
+        elif fat < -1.0:
+            fat = -1.0
+        if muscle > 1.0:
+            muscle = 1.0
+        elif muscle < -1.0:
+            muscle = -1.0
+        heavy = fat if fat > 0.0 else 0.0
+        lean = -fat if fat < 0.0 else 0.0
+        fit = muscle if muscle > 0.0 else 0.0
+        bony = -muscle if muscle < 0.0 else 0.0
+        return "{:.3f},{:.3f},{:.3f},{:.3f},0.0,0.0".format(heavy, fit, lean, bony)
+    if len(parts) in (4, 6):
+        nums = []
+        for p in parts:
+            try:
+                v = float(p)
+            except (TypeError, ValueError):
+                return text
+            if v > 1.0:
+                v = 1.0
+            elif v < 0.0:
+                v = 0.0
+            nums.append(v)
+        while len(nums) < 6:
+            nums.append(0.0)
+        return "{:.3f},{:.3f},{:.3f},{:.3f},{:.1f},{:.1f}".format(
+            nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]
+        )
+    return text
+
+
 def _apply_sim_appearance(sim_info, appearance):
     """Apply saved appearance dict (physique, face, skin, voice, genetics, outfits)."""
     applied = []
@@ -906,8 +953,10 @@ def _apply_sim_appearance(sim_info, appearance):
 
     if appearance.get("physique"):
         try:
-            sim_info.physique = str(appearance["physique"])
-            applied.append("physique")
+            norm_phys = _normalize_physique_string(appearance["physique"])
+            if norm_phys:
+                sim_info.physique = norm_phys
+                applied.append("physique")
         except Exception as exc:
             warnings.append("physique: {}".format(exc))
 
@@ -992,20 +1041,14 @@ def _apply_sim_appearance(sim_info, appearance):
                 sim_info.resend_physical_attributes()
             except Exception as exc:
                 warnings.append("resend_physical_attributes: {}".format(exc))
-        else:
-            for method_name in (
-                "resend_skin_tone",
-                "resend_skin_tone_val_shift",
-                "resend_facial_attributes",
-                "resend_physique",
-            ):
-                fn = getattr(sim_info, method_name, None)
-                if callable(fn):
-                    try:
-                        fn()
-                    except Exception:
-                        pass
-        for method_name in ("resend_outfits", "resend_current_outfit"):
+        for method_name in (
+            "resend_skin_tone",
+            "resend_skin_tone_val_shift",
+            "resend_facial_attributes",
+            "resend_physique",
+            "resend_outfits",
+            "resend_current_outfit",
+        ):
             fn = getattr(sim_info, method_name, None)
             if callable(fn):
                 try:
@@ -1041,6 +1084,7 @@ def apply_sim_appearance_rpc(params):
     cas_parts = params.get("cas_parts_by_slot") or {}
     outfits_by_cat = params.get("outfits_by_category") or {}
     target_cat = params.get("outfit_category") or "EVERYDAY"
+    clear_unlisted_acc = bool(params.get("clear_unlisted_accessories", False))
 
     if cas_parts:
         try:
@@ -1048,6 +1092,7 @@ def apply_sim_appearance_rpc(params):
                 sim_info,
                 cas_parts,
                 outfit_category=target_cat,
+                clear_unlisted_accessories=clear_unlisted_acc,
                 warnings=warnings,
             )
         except Exception as exc:
@@ -1058,6 +1103,7 @@ def apply_sim_appearance_rpc(params):
             applied_outfits = _apply_outfits_by_category(
                 sim_info,
                 outfits_by_cat,
+                clear_unlisted_accessories=clear_unlisted_acc,
                 warnings=warnings,
             )
         except Exception as exc:
@@ -1175,6 +1221,48 @@ def open_sim_in_cas(params):
 _DEFAULT_COLOR_SHIFT = 4611686018427387904  # 1 << 62 (Outfits_pb2.PartData default)
 
 
+def filter_valid_casparts(params):
+    """Return {str(part_id): body_type} for CASP IDs valid in the running game client."""
+    raw_ids = params.get("part_ids") or []
+    try:
+        from cas.cas import get_caspart_bodytype
+    except Exception:
+        return {"ok": True, "available": False, "checked": 0, "valid_count": 0, "valid_body_types": {}}
+    if not callable(get_caspart_bodytype):
+        return {"ok": True, "available": False, "checked": 0, "valid_count": 0, "valid_body_types": {}}
+
+    checked = []
+    seen = set()
+    for raw_pid in raw_ids:
+        if len(checked) >= 2000:
+            break
+        try:
+            pid = int(raw_pid)
+        except Exception:
+            continue
+        if pid <= 0 or pid in seen:
+            continue
+        seen.add(pid)
+        checked.append(pid)
+
+    valid_body_types = {}
+    for pid in checked:
+        try:
+            bt = get_caspart_bodytype(pid)
+            if bt is not None and int(bt) > 0:
+                valid_body_types[str(pid)] = int(bt)
+        except Exception:
+            continue
+
+    return {
+        "ok": True,
+        "available": True,
+        "checked": len(checked),
+        "valid_count": len(valid_body_types),
+        "valid_body_types": valid_body_types,
+    }
+
+
 def _is_valid_live_caspart(part_id):
     """Verify a CASP ID exists in the live game client before equipping it."""
     try:
@@ -1279,7 +1367,7 @@ def _refresh_sim_visuals(sim_info, modified_cats=None):
                 pass
 
 
-def _apply_slots_to_outfit_msg(target_outfit, cas_parts_by_slot, slot_map, warnings=None):
+def _apply_slots_to_outfit_msg(target_outfit, cas_parts_by_slot, slot_map, clear_unlisted_accessories=False, warnings=None):
     from sims.outfits.outfit_enums import BodyType
 
     applied_slots = []
@@ -1321,10 +1409,12 @@ def _apply_slots_to_outfit_msg(target_outfit, cas_parts_by_slot, slot_map, warni
     normalized = []
     has_full_body = False
     has_top_or_bottom = False
+    specified_btypes = set()
     for raw_slot, part_info in cas_parts_by_slot.items():
         btype, norm_name = _resolve_body_type_id(raw_slot, slot_map)
         if btype is None:
             continue
+        specified_btypes.add(int(btype))
         pid = _parse_part_id(part_info)
         if pid is not None and not _is_valid_live_caspart(pid):
             if warnings is not None:
@@ -1335,6 +1425,14 @@ def _apply_slots_to_outfit_msg(target_outfit, cas_parts_by_slot, slot_map, warni
             has_full_body = True
         elif norm_name in ("top", "bottom") and pid is not None:
             has_top_or_bottom = True
+
+    if clear_unlisted_accessories:
+        for acc_name, acc_bt in (
+            ("hat", int(getattr(BodyType, "HAT", 1))),
+            ("glasses", int(getattr(BodyType, "GLASSES", 11))),
+        ):
+            if acc_bt not in specified_btypes:
+                normalized.append((acc_name, acc_bt, None))
 
     upper_bt = int(getattr(BodyType, "UPPER_BODY", 6))
     lower_bt = int(getattr(BodyType, "LOWER_BODY", 7))
@@ -1426,7 +1524,7 @@ def _find_or_create_outfit(outfits_msg, cat_enum):
     return None
 
 
-def _apply_outfits_by_category(sim_info, outfits_by_category, warnings=None):
+def _apply_outfits_by_category(sim_info, outfits_by_category, clear_unlisted_accessories=False, warnings=None):
     """Apply multi-outfit CASP overrides across EVERYDAY/FORMAL/ATHLETIC/SLEEP/PARTY/SWIMWEAR/HOTWEATHER/COLDWEATHER."""
     if not outfits_by_category:
         return {}
@@ -1460,6 +1558,7 @@ def _apply_outfits_by_category(sim_info, outfits_by_category, warnings=None):
             target_outfit,
             slot_dict,
             slot_map,
+            clear_unlisted_accessories=clear_unlisted_accessories,
             warnings=warnings,
         )
         applied_by_cat[cat_name] = slots_applied
@@ -1478,6 +1577,7 @@ def _apply_cas_parts(
     cas_parts_by_slot,
     outfits_by_category=None,
     outfit_category="EVERYDAY",
+    clear_unlisted_accessories=False,
     warnings=None,
 ):
     """Apply validated CASP IDs to ``outfit_category`` (default EVERYDAY) and optional multi-outfit dict."""
@@ -1521,6 +1621,7 @@ def _apply_cas_parts(
                 target_outfit,
                 cas_parts_by_slot,
                 slot_map,
+                clear_unlisted_accessories=clear_unlisted_accessories,
                 warnings=warnings,
             )
             if applied_slots:
@@ -1535,6 +1636,7 @@ def _apply_cas_parts(
                 target_outfit,
                 slot_dict,
                 slot_map,
+                clear_unlisted_accessories=clear_unlisted_accessories,
                 warnings=warnings,
             )
             if extra_applied:

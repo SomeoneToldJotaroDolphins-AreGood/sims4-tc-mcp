@@ -436,6 +436,18 @@ class RoleplayDaemon:
                 card = find_character_card(cid, self.home)
             except FileNotFoundError as exc:
                 return {"ok": False, "error": str(exc)}
+
+            async def _live_validate(part_ids: list[int]) -> dict[int, int] | None:
+                if not self.hub.is_connected or not part_ids:
+                    return None
+                v_res = await self.hub.rpc("filter_valid_casparts", {"part_ids": part_ids})
+                if not isinstance(v_res, dict) or not v_res.get("ok") or not v_res.get("available"):
+                    return None
+                return {
+                    int(k): int(v)
+                    for k, v in (v_res.get("valid_body_types") or {}).items()
+                }
+
             res = await cas_generator.auto_generate_card_look(
                 card,
                 config=self.config,
@@ -443,6 +455,7 @@ class RoleplayDaemon:
                 home=self.home,
                 style_prompt=str(params.get("style_prompt") or ""),
                 replace=bool(params.get("replace", False)),
+                live_validator=_live_validate if self.hub.is_connected else None,
             )
             if not res.get("ok"):
                 self._log(
@@ -459,13 +472,18 @@ class RoleplayDaemon:
                     "cas_parts_by_slot": bp.get("cas_parts_by_slot") or {},
                     "outfits_by_category": bp.get("outfits_by_category") or {},
                     "facial_sliders": bp.get("facial_sliders") or {},
+                    "clear_unlisted_accessories": True,
                 }
                 if params.get("switch_to_outfit"):
                     rpc_payload["switch_to_outfit"] = str(params["switch_to_outfit"])
                 res["applied"] = await self.hub.rpc("apply_sim_appearance", rpc_payload)
+            picked = res.get("picked_details") or {}
             self._log(
                 f"daemon.auto_generate_look ok card_id={card.card_id} "
                 f"llm={res.get('used_llm')} model={res.get('model_used')} "
+                f"live_val={picked.get('live_validated')} "
+                f"skin={(picked.get('skin_tone') or {}).get('id')} "
+                f"phys={picked.get('physique')} "
                 f"outfits={len(res.get('outfits_by_category') or {})}"
             )
             return res

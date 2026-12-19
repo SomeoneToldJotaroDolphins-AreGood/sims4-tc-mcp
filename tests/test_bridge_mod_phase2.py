@@ -1909,7 +1909,7 @@ def test_capture_apply_reuse_sim_appearance_and_open_cas(monkeypatch):
     assert fresh_res["sim_id"] == 3001
     assert fresh_res["reused_existing"] is False
     assert len(create_calls) == 1
-    assert jane_fresh.physique == "0.2,0.5"
+    assert jane_fresh.physique == "0.200,0.500,0.000,0.000,0.0,0.0"
     assert jane_fresh.skin_tone == 12345
     assert jane_fresh.facial_attributes == b"face_bytes_v1"
     assert jane_fresh._base.outfits == b"saved_outfits_blob"
@@ -1925,7 +1925,7 @@ def test_capture_apply_reuse_sim_appearance_and_open_cas(monkeypatch):
         "appearance": {"physique": "0.8,0.1"},
     })
     assert apply_res["ok"] is True
-    assert jane_fresh.physique == "0.8,0.1"
+    assert jane_fresh.physique == "0.800,0.100,0.000,0.000,0.0,0.0"
 
     # 5. open_sim_in_cas runs cas.fulleditmode + sims.modify_in_cas_with_householdId
     cas_res = mut_mod.open_sim_in_cas({"sim_id": 2001, "full_edit": True})

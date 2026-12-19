@@ -307,6 +307,52 @@ class HUDClient:
         return self._call("daemon.end_scene", params, timeout=5.0)
 
 
+def format_auto_look_report(res: dict[str, Any]) -> list[str]:
+    """Format a concise per-slot breakdown of an AI-generated look for the HUD."""
+    lines: list[str] = []
+    picked = res.get("picked_details")
+    if not isinstance(picked, dict):
+        return lines
+
+    body_parts: list[str] = []
+    skin = picked.get("skin_tone")
+    if isinstance(skin, dict) and skin.get("id"):
+        shift = float(skin.get("val_shift") or 0.0)
+        hex_str = str(skin.get("hex") or "")
+        lbl = str(skin.get("label") or f"TONE {skin['id']}")
+        hex_part = f" ({hex_str}, shift {shift:+.2f})" if hex_str else f" (id {skin['id']}, shift {shift:+.2f})"
+        body_parts.append(f"Skin: {lbl}{hex_part}")
+    phys_summary = str(picked.get("physique_summary") or picked.get("physique") or "").strip()
+    if phys_summary:
+        body_parts.append(f"Build: {phys_summary}")
+    if body_parts:
+        lines.append(" · ".join(body_parts))
+
+    rejected_slots: dict[str, str] = {}
+    applied = res.get("applied")
+    if isinstance(applied, dict):
+        for w in (applied.get("warnings") or []):
+            w_str = str(w)
+            if w_str.startswith("invalid_casp "):
+                # Format: "invalid_casp hair: 215869"
+                rest = w_str[len("invalid_casp "):]
+                slot_part, _sep, id_part = rest.partition(":")
+                rejected_slots[slot_part.strip().lower()] = id_part.strip()
+
+    slots = list(picked.get("everyday_slots") or [])
+    if slots:
+        slot_lines = ["Picked slots:"]
+        for entry in slots:
+            slot_name = str(entry.get("slot") or "")
+            pid = entry.get("id")
+            pname = str(entry.get("name") or f"CASP {pid}")
+            suffix = "  [rejected in-game]" if slot_name.lower() in rejected_slots else ""
+            slot_lines.append(f"  {slot_name}: {pname} ({pid}){suffix}")
+        lines.append("\n".join(slot_lines))
+
+    return lines
+
+
 def format_sim_label(sim: dict[str, Any], is_active: bool = False) -> str:
     """Format a concise label for the HUD target Sim dropdown."""
     sid = sim.get("sim_id")
@@ -2554,6 +2600,8 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             notes = str(res.get("notes") or "").strip()
             if notes:
                 self._append_system(f"Stylist note: {notes}")
+            for line in format_auto_look_report(res):
+                self._append_system(line)
             warnings = [str(w).strip() for w in (res.get("warnings") or []) if str(w).strip()]
             if warnings:
                 summary_warn = "; ".join(warnings[:3])

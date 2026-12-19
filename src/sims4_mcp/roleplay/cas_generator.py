@@ -14,7 +14,7 @@ import asyncio
 import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from ..tuning import catalog
 from . import cards
@@ -49,6 +49,44 @@ _NON_EVERYDAY_CATEGORIES: tuple[str, ...] = (
 _SHARED_HEAD_SLOTS: tuple[str, ...] = ("hair", "eyes", "eyebrows")
 
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
+_DLC_PACK_PREFIX_RE = re.compile(r"_(?:EP|GP|SP|FP)\d+", re.IGNORECASE)
+_CORE_SLOTS: tuple[str, ...] = ("hair", "eyes", "eyebrows", "top", "bottom", "full_body", "shoes")
+
+#: Verified base-game Sims 4 ``TONE`` (0x0354796A) IDs extracted from ``ClientFullBuild0.package``.
+BASE_SKIN_TONES: tuple[dict[str, Any], ...] = (
+    {"id": 21829, "hex": "#F9E7CF", "label": "Very Fair Neutral"},
+    {"id": 30679, "hex": "#F6DFB6", "label": "Fair Warm / Ivory"},
+    {"id": 44997, "hex": "#F2CCAD", "label": "Fair-Light Peach"},
+    {"id": 12122, "hex": "#F3BCA1", "label": "Light Warm Peach"},
+    {"id": 12137, "hex": "#F4C39B", "label": "Light Golden"},
+    {"id": 44999, "hex": "#E4B291", "label": "Light-Medium Warm"},
+    {"id": 14400, "hex": "#E4BC91", "label": "Medium Golden / Olive"},
+    {"id": 45003, "hex": "#D4A383", "label": "Medium Warm Tan"},
+    {"id": 45000, "hex": "#B38858", "label": "Tan / Caramel Olive"},
+    {"id": 12139, "hex": "#BB7456", "label": "Medium-Deep Warm Bronze"},
+    {"id": 30678, "hex": "#A46647", "label": "Warm Brown"},
+    {"id": 12136, "hex": "#865E4C", "label": "Medium-Deep Brown"},
+    {"id": 30714, "hex": "#664639", "label": "Deep Brown"},
+    {"id": 12138, "hex": "#513C38", "label": "Deep Cool Espresso"},
+    {"id": 31444, "hex": "#41251D", "label": "Very Deep Rich Dark"},
+)
+_ALLOWED_SKIN_TONES_BY_ID: dict[int, dict[str, Any]] = {int(t["id"]): t for t in BASE_SKIN_TONES}
+
+
+def _is_base_or_mod_hit(hit: dict[str, Any]) -> bool:
+    src = str(hit.get("source") or "").lower()
+    if src.startswith("mod:"):
+        return True
+    if src != "vanilla:base":
+        return False
+    name = str(hit.get("name") or "")
+    return _DLC_PACK_PREFIX_RE.search(name) is None
+
+
+def _prioritize_available_hits(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    base_or_mod = [h for h in hits if _is_base_or_mod_hit(h)]
+    other = [h for h in hits if not _is_base_or_mod_hit(h)]
+    return base_or_mod + other
 
 
 def _card_query_text(card: cards.CharacterCard, style_prompt: str = "") -> str:
@@ -75,7 +113,7 @@ def _merge_hits(dest: list[dict[str, Any]], new_hits: list[dict[str, Any]], allo
 def _gather_casp_candidates(
     card: cards.CharacterCard,
     style_prompt: str = "",
-    per_slot_limit: int = 10,
+    per_slot_limit: int = 14,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[int, dict[str, Any]]]:
     """Collect age/gender-appropriate CASP candidates per slot from the catalog."""
     if catalog.catalog_status()["items"] == 0:
@@ -93,6 +131,7 @@ def _gather_casp_candidates(
         btype: int,
         *,
         outfit_category: str | None = None,
+        source: str | None = None,
         limit: int = per_slot_limit,
         age_gender_mask: int | None = ag_mask,
         ui_only: bool = has_real,
@@ -100,6 +139,7 @@ def _gather_casp_candidates(
         res = catalog.search_catalog(
             query_text,
             kind="casp",
+            source=source,
             body_type=btype,
             outfit_category=outfit_category,
             age_gender=age_gender_mask,
@@ -108,7 +148,7 @@ def _gather_casp_candidates(
             ui_only=ui_only,
             limit=limit,
         )
-        return res.get("results") or []
+        return _prioritize_available_hits(res.get("results") or [])
 
     for slot in _BASE_SLOTS + _CLOTHING_SLOTS:
         btype = cards.BODY_TYPE_SLOTS[slot]
@@ -117,6 +157,10 @@ def _gather_casp_candidates(
 
         q = f"{slot} {base_query}".strip() if base_query else slot
         _merge_hits(bucket, _query_slot(q, btype), allowed_by_id, cap)
+
+        if has_real and len([h for h in bucket if _is_base_or_mod_hit(h)]) < 4:
+            # Ensure true base-game parts are always in the candidate pool
+            _merge_hits(bucket, _query_slot(q, btype, source="vanilla:base", limit=16), allowed_by_id, cap + 4)
 
         if not bucket:
             _merge_hits(bucket, _query_slot(slot, btype), allowed_by_id, cap)
@@ -170,9 +214,66 @@ def _gather_casp_candidates(
                 _merge_hits(bucket, cres, allowed_by_id, cap + 6)
 
         if bucket:
-            candidates_by_slot[slot] = bucket
+            candidates_by_slot[slot] = _prioritize_available_hits(bucket)
 
     return candidates_by_slot, allowed_by_id
+
+
+def _filter_candidates_live(
+    candidates_by_slot: dict[str, list[dict[str, Any]]],
+    allowed_by_id: dict[int, dict[str, Any]],
+    valid_body_types: dict[int, int],
+) -> tuple[dict[str, list[dict[str, Any]]], dict[int, dict[str, Any]]]:
+    """Keep only candidates verified present with matching BodyType in the running game."""
+    filtered_slots: dict[str, list[dict[str, Any]]] = {}
+    filtered_allowed: dict[int, dict[str, Any]] = {}
+    for slot, items in candidates_by_slot.items():
+        expected_bt = cards.BODY_TYPE_SLOTS[slot]
+        kept: list[dict[str, Any]] = []
+        for hit in items:
+            pid = int(hit["id"])
+            live_bt = valid_body_types.get(pid)
+            if live_bt is None or int(live_bt) != expected_bt:
+                continue
+            kept.append(hit)
+            filtered_allowed[pid] = hit
+        if kept:
+            filtered_slots[slot] = kept
+    return filtered_slots, filtered_allowed
+
+
+def _fetch_base_game_slot_fallback(
+    card: cards.CharacterCard,
+    slot: str,
+    style_prompt: str = "",
+    limit: int = 30,
+) -> list[dict[str, Any]]:
+    """Fetch a wider pool of base-game parts for a core slot that emptied after live filtering."""
+    ag_mask = cards._age_gender_mask(card.sidecar.age, card.sidecar.gender)
+    btype = cards.BODY_TYPE_SLOTS[slot]
+    base_query = _card_query_text(card, style_prompt)
+    out: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for q in (f"{slot} {base_query}".strip(), slot, ""):
+        res = catalog.search_catalog(
+            q,
+            kind="casp",
+            source="vanilla:base",
+            body_type=btype,
+            age_gender=ag_mask,
+            exclude_seed=True,
+            human_only=True,
+            ui_only=True,
+            limit=limit,
+        )
+        for hit in _prioritize_available_hits(res.get("results") or []):
+            hid = int(hit["id"])
+            if hid not in seen:
+                seen.add(hid)
+                out.append(hit)
+        if len([h for h in out if _is_base_or_mod_hit(h)]) >= 12:
+            break
+    return out
 
 
 def _hit_matches_category(hit: dict[str, Any], cat_low: str) -> bool:
@@ -305,11 +406,16 @@ def _heuristic_select_look(
                     cat_outfit[extra_slot] = epid
         outfits[cat] = cat_outfit
 
+    skin_tone, skin_shift = _infer_heuristic_skin_tone(hint_text)
+    physique = _infer_heuristic_physique(hint_text)
     note_bits = [f"Selected {len(outfits)} outfit(s) from catalog"]
     if style_prompt.strip():
         note_bits.append(f"matching {style_prompt.strip()!r}")
     return {
         "notes": " ".join(note_bits),
+        "skin_tone": skin_tone,
+        "skin_tone_val_shift": skin_shift,
+        "physique": physique,
         "cas_parts_by_slot": dict(everyday),
         "outfits_by_category": outfits,
     }
@@ -357,19 +463,111 @@ def _parse_int_id(val: Any) -> int | None:
     return None
 
 
+def _validate_skin_tone(raw_val: Any) -> int | None:
+    pid = _parse_int_id(raw_val)
+    if pid is None:
+        return None
+    return pid if pid in _ALLOWED_SKIN_TONES_BY_ID else None
+
+
+def _validate_skin_tone_val_shift(raw_val: Any) -> float | None:
+    if raw_val is None or isinstance(raw_val, bool):
+        return None
+    try:
+        val = float(raw_val)
+    except (TypeError, ValueError):
+        return None
+    if val > 0.5:
+        val = 0.5
+    elif val < -0.5:
+        val = -0.5
+    return round(val, 3)
+
+
+def _infer_heuristic_skin_tone(hint_text: str) -> tuple[int, float]:
+    low = (hint_text or "").lower()
+    if any(k in low for k in ("very fair", "porcelain", "alabaster", "pale ivory")):
+        return 21829, 0.0
+    if any(k in low for k in ("fair", "pale", "ivory")):
+        return 30679, 0.0
+    if any(k in low for k in ("very dark", "ebony", "obsidian", "rich dark")):
+        return 31444, 0.0
+    if any(k in low for k in ("espresso", "deep brown", "dark brown", "dark skin")):
+        return 12138, 0.0
+    if any(k in low for k in ("warm brown", "brown skin", "bronze", "mahogany")):
+        return 30678, 0.0
+    if any(k in low for k in ("olive", "golden tan", "sunkissed", "sun-kissed", "medium olive")):
+        return 14400, 0.0
+    if any(k in low for k in ("tan", "caramel", "honey", "amber", "medium tan")):
+        return 45000, 0.0
+    if any(k in low for k in ("freckle", "peach", "warm light", "light skin")):
+        return 12122, 0.0
+    if any(k in low for k in ("medium", "warm")):
+        return 44999, 0.0
+    return 12122, 0.0
+
+
 def _validate_physique(raw_val: Any) -> str | None:
+    """Validate and normalize physique to Sims 4's 6-float ``heavy,fit,lean,bony,0.0,0.0`` string."""
     if not isinstance(raw_val, str):
         return None
     parts = [p.strip() for p in raw_val.split(",")]
-    if len(parts) != 2:
-        return None
-    try:
-        a, b = float(parts[0]), float(parts[1])
-    except ValueError:
-        return None
-    if not (-1.0 <= a <= 1.0 and -1.0 <= b <= 1.0):
-        return None
-    return f"{a:.2f},{b:.2f}"
+    if len(parts) == 2:
+        try:
+            fat, muscle = float(parts[0]), float(parts[1])
+        except ValueError:
+            return None
+        if not (-1.0 <= fat <= 1.0 and -1.0 <= muscle <= 1.0):
+            return None
+        heavy = max(0.0, fat)
+        lean = max(0.0, -fat)
+        fit = max(0.0, muscle)
+        bony = max(0.0, -muscle)
+        return f"{heavy:.3f},{fit:.3f},{lean:.3f},{bony:.3f},0.0,0.0"
+    if len(parts) in (4, 6):
+        try:
+            nums = [float(p) for p in parts]
+        except ValueError:
+            return None
+        if any(not (0.0 <= v <= 1.0) for v in nums):
+            return None
+        while len(nums) < 6:
+            nums.append(0.0)
+        return f"{nums[0]:.3f},{nums[1]:.3f},{nums[2]:.3f},{nums[3]:.3f},{nums[4]:.1f},{nums[5]:.1f}"
+    return None
+
+
+def _infer_heuristic_physique(hint_text: str) -> str:
+    low = (hint_text or "").lower()
+    if any(k in low for k in ("plus-size", "plus size", "chubby", "heavy", "thick")):
+        return "0.600,0.100,0.000,0.000,0.0,0.0"
+    if any(k in low for k in ("curvy", "voluptuous", "soft build", "soft")):
+        return "0.350,0.150,0.000,0.000,0.0,0.0"
+    if any(k in low for k in ("muscular", "buff", "ripped", "broad-shouldered")):
+        return "0.000,0.750,0.100,0.000,0.0,0.0"
+    if any(k in low for k in ("athletic", "toned", "fit", "runner", "swimmer")):
+        return "0.000,0.500,0.200,0.000,0.0,0.0"
+    if any(k in low for k in ("slender", "slim", "petite", "thin", "willowy", "lean")):
+        return "0.000,0.150,0.550,0.100,0.0,0.0"
+    return "0.000,0.150,0.200,0.000,0.0,0.0"
+
+
+def _describe_physique(phys_str: str) -> str:
+    parts = [p.strip() for p in (phys_str or "").split(",")]
+    if len(parts) >= 4:
+        try:
+            heavy, fit, lean, bony = float(parts[0]), float(parts[1]), float(parts[2]), float(parts[3])
+            return f"heavy={heavy:.2f}, fit={fit:.2f}, lean={lean:.2f}, bony={bony:.2f}"
+        except ValueError:
+            pass
+    return str(phys_str or "")
+
+
+def _format_skin_tones_prompt() -> str:
+    return "\n".join(
+        f"  {t['id']}: {t['label']} ({t['hex']})"
+        for t in BASE_SKIN_TONES
+    )
 
 
 def _validate_and_normalize_selection(
@@ -462,9 +660,22 @@ def _validate_and_normalize_selection(
         "cas_parts_by_slot": everyday,
         "outfits_by_category": outfits,
     }
+    skin_tone = _validate_skin_tone(raw.get("skin_tone"))
+    if skin_tone is None:
+        if raw.get("skin_tone") is not None:
+            warnings.append(f"ignored unknown skin_tone ID {raw.get('skin_tone')!r}; used closest palette tone")
+        skin_tone = _validate_skin_tone(fallback.get("skin_tone")) or BASE_SKIN_TONES[3]["id"]
+    result["skin_tone"] = int(skin_tone)
+
+    skin_shift = _validate_skin_tone_val_shift(raw.get("skin_tone_val_shift"))
+    if skin_shift is None:
+        skin_shift = float(fallback.get("skin_tone_val_shift") or 0.0)
+    result["skin_tone_val_shift"] = skin_shift
+
     phys = _validate_physique(raw.get("physique"))
-    if phys is not None:
-        result["physique"] = phys
+    if phys is None:
+        phys = _validate_physique(fallback.get("physique")) or "0.000,0.150,0.200,0.000,0.0,0.0"
+    result["physique"] = phys
     return result, warnings
 
 
@@ -495,6 +706,58 @@ def _resolve_stylist_tier(config: RoleplayConfig) -> tuple[ProviderConfig, Any]:
     return prov, tier
 
 
+def _build_picked_details(
+    chosen: dict[str, Any],
+    allowed_by_id: dict[int, dict[str, Any]],
+    *,
+    live_validated: bool,
+) -> dict[str, Any]:
+    tone_id = int(chosen.get("skin_tone") or 0)
+    tone_info = _ALLOWED_SKIN_TONES_BY_ID.get(tone_id)
+    skin_obj: dict[str, Any] | None = None
+    if tone_info is not None:
+        skin_obj = {
+            "id": tone_id,
+            "label": tone_info["label"],
+            "hex": tone_info["hex"],
+            "val_shift": float(chosen.get("skin_tone_val_shift") or 0.0),
+        }
+
+    phys_raw = str(chosen.get("physique") or "")
+    everyday_slots: list[dict[str, Any]] = []
+    for slot, pid in (chosen.get("cas_parts_by_slot") or {}).items():
+        pid_int = int(pid)
+        hit = allowed_by_id.get(pid_int) or {}
+        everyday_slots.append({
+            "slot": slot,
+            "id": pid_int,
+            "name": str(hit.get("display_name") or hit.get("name") or f"CASP {pid_int}"),
+            "source": str(hit.get("source") or ""),
+        })
+
+    outfits_summary: dict[str, list[dict[str, Any]]] = {}
+    for cat, smap in (chosen.get("outfits_by_category") or {}).items():
+        outfits_summary[cat] = [
+            {
+                "slot": slot,
+                "id": int(pid),
+                "name": str((allowed_by_id.get(int(pid)) or {}).get("display_name")
+                            or (allowed_by_id.get(int(pid)) or {}).get("name")
+                            or f"CASP {pid}"),
+            }
+            for slot, pid in smap.items()
+        ]
+
+    return {
+        "skin_tone": skin_obj,
+        "physique": phys_raw,
+        "physique_summary": _describe_physique(phys_raw),
+        "everyday_slots": everyday_slots,
+        "outfits_summary": outfits_summary,
+        "live_validated": live_validated,
+    }
+
+
 async def auto_generate_card_look(
     card: cards.CharacterCard,
     *,
@@ -503,6 +766,7 @@ async def auto_generate_card_look(
     home: Path | str | None = None,
     style_prompt: str = "",
     replace: bool = False,
+    live_validator: Callable[[list[int]], Awaitable[dict[int, int] | None]] | None = None,
 ) -> dict[str, Any]:
     """Generate and persist a catalog-grounded multi-outfit look for ``card``."""
     candidates_by_slot, allowed_by_id = await asyncio.to_thread(
@@ -523,11 +787,69 @@ async def auto_generate_card_look(
             "warnings": [],
         }
 
+    live_validated = False
+    warnings: list[str] = []
+    if live_validator is not None:
+        all_ids = sorted(allowed_by_id.keys())
+        try:
+            valid_bt_map = await live_validator(all_ids)
+        except Exception as exc:  # noqa: BLE001
+            valid_bt_map = None
+            warnings.append(f"live CAS validation unavailable ({type(exc).__name__}: {exc})")
+        if valid_bt_map is not None:
+            live_validated = True
+            candidates_by_slot, allowed_by_id = _filter_candidates_live(
+                candidates_by_slot,
+                allowed_by_id,
+                valid_bt_map,
+            )
+            missing_core = [s for s in _CORE_SLOTS if s not in candidates_by_slot]
+            if missing_core:
+                extra_by_slot: dict[str, list[dict[str, Any]]] = {}
+                extra_ids: list[int] = []
+                for slot in missing_core:
+                    hits = await asyncio.to_thread(
+                        _fetch_base_game_slot_fallback,
+                        card,
+                        slot,
+                        style_prompt,
+                    )
+                    if hits:
+                        extra_by_slot[slot] = hits
+                        extra_ids.extend(int(h["id"]) for h in hits)
+                if extra_ids:
+                    try:
+                        extra_valid = await live_validator(sorted(set(extra_ids)))
+                    except Exception:  # noqa: BLE001
+                        extra_valid = None
+                    if extra_valid is not None:
+                        for slot, hits in extra_by_slot.items():
+                            expected_bt = cards.BODY_TYPE_SLOTS[slot]
+                            kept = [
+                                h for h in hits
+                                if int(extra_valid.get(int(h["id"]), 0)) == expected_bt
+                            ]
+                            if kept:
+                                candidates_by_slot[slot] = kept[:14]
+                                for h in kept[:14]:
+                                    allowed_by_id[int(h["id"])] = h
+
+    if not candidates_by_slot:
+        return {
+            "ok": False,
+            "error": "no_casp_catalog",
+            "message": (
+                "No valid installed CASP parts matched this character in the running game. "
+                "Reindex catalog_index.db and ensure base-game CASPs are available."
+            ),
+            "card_id": card.card_id,
+            "warnings": warnings,
+        }
+
     fallback = _heuristic_select_look(card, candidates_by_slot, style_prompt)
 
     used_llm = False
     model_used = "heuristic"
-    warnings: list[str] = []
     chosen = fallback
 
     can_use_llm = (
@@ -540,13 +862,18 @@ async def auto_generate_card_look(
         prov, tier = _resolve_stylist_tier(config)
         if tier.provider != "dry_run" and prov.base_url:
             system_prompt = (
-                "You are a Sims 4 Character Stylist. Pick ONLY exact integer CASP IDs from the provided catalog list "
-                "to match the character card. Never invent IDs. Return ONLY valid JSON with this schema:\n"
-                '{"notes": "short summary", "physique": "fat,fit (-1..1 optional)", '
-                '"cas_parts_by_slot": {"hair": 123, "eyes": 456, ...}, '
+                "You are a Sims 4 Character Stylist. Pick ONLY exact integer CASP IDs and skin_tone IDs "
+                "from the provided lists to match the character card. Never invent IDs. "
+                "Return ONLY valid JSON with this schema:\n"
+                '{"notes": "short summary", '
+                '"skin_tone": 12122, '
+                '"skin_tone_val_shift": 0.0, '
+                '"physique": "weight,muscle (each -1.0 to 1.0; negative weight=slender, positive=curvy/heavy; positive muscle=fit/athletic)", '
+                '"cas_parts_by_slot": {"hair": 123, "eyes": 456, "eyebrows": 789, "top": 111, "bottom": 222, "shoes": 333, ...}, '
                 '"outfits_by_category": {"EVERYDAY": {...}, "FORMAL": {...}, "ATHLETIC": {...}, '
                 '"SLEEP": {...}, "PARTY": {...}, "SWIMWEAR": {...}, "HOTWEATHER": {...}, "COLDWEATHER": {...}}}\n'
-                "Use either full_body OR top+bottom per outfit (never both). Copy hair/eyes/eyebrows across categories."
+                "ALWAYS pick hair, skin_tone, physique, eyes, eyebrows, shoes, and either top+bottom or full_body (never both). "
+                "Omit glasses and hat unless the character wears them. Copy hair/eyes/eyebrows across categories."
             )
             user_prompt = (
                 f"Character: {card.name}\n"
@@ -556,6 +883,8 @@ async def auto_generate_card_look(
                 f"Tags: {', '.join(card.tags)}\n"
                 f"Appearance Tags: {', '.join(card.sidecar.appearance_tags)}\n"
                 f"Extra Style Note: {style_prompt.strip() or 'none'}\n\n"
+                f"Base-Game Skin Tones (pick one exact ID; skin_tone_val_shift in -0.5..0.5):\n"
+                f"{_format_skin_tones_prompt()}\n\n"
                 f"Catalog CASP Candidates:\n{_format_candidates_prompt(candidates_by_slot)}"
             )
             try:
@@ -599,6 +928,10 @@ async def auto_generate_card_look(
     appearance_patch: dict[str, Any] = {}
     if chosen.get("physique"):
         appearance_patch["physique"] = chosen["physique"]
+    if chosen.get("skin_tone") is not None:
+        appearance_patch["skin_tone"] = int(chosen["skin_tone"])
+    if chosen.get("skin_tone_val_shift") is not None:
+        appearance_patch["skin_tone_val_shift"] = float(chosen["skin_tone_val_shift"])
 
     look_path, updated = cards.update_character_look(
         card,
@@ -609,6 +942,12 @@ async def auto_generate_card_look(
         home=home,
     )
 
+    picked_details = _build_picked_details(
+        chosen,
+        allowed_by_id,
+        live_validated=live_validated,
+    )
+
     return {
         "ok": True,
         "card_id": card.card_id,
@@ -617,6 +956,7 @@ async def auto_generate_card_look(
         "notes": str(chosen.get("notes") or ""),
         "look_path": str(look_path),
         "summary": cards.summarize_character_look(card, home),
+        "picked_details": picked_details,
         "cas_parts_by_slot": updated.get("cas_parts_by_slot") or {},
         "outfits_by_category": updated.get("outfits_by_category") or {},
         "warnings": warnings,

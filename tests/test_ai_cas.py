@@ -713,7 +713,7 @@ def test_auto_generate_card_look_heuristic_llm_daemon_and_mcp(tmp_path, monkeypa
     assert res_llm["outfits_by_category"]["FORMAL"]["hair"] == 0x10001
     saved_after_llm = cards.load_character_look(card, home)
     assert saved_after_llm is not None
-    assert saved_after_llm["physique"] == "0.10,0.35"
+    assert saved_after_llm["physique"] == "0.100,0.350,0.000,0.000,0.0,0.0"
 
     # 3. Daemon control handler + live RPC forwarding
     rpc_calls: list[tuple[str, dict]] = []
@@ -1111,4 +1111,229 @@ def test_gather_casp_candidates_never_drops_age_and_finds_unnamed_slots(tmp_path
     assert [h["id"] for h in cands["eyes"]] == [0x7002]
     assert [h["id"] for h in cands["full_body"]] == [0x7003]
     assert [h["id"] for h in cands["hair"]] == [0x7004]
+
+
+def test_filter_valid_casparts_physique_norm_and_clear_accessories(monkeypatch):
+    import sys
+    import types
+    from sims4_mcp.bridge_mod.sims4_st import state_mutator as mut_mod
+
+    # 1. Physique normalization: 2-float -> 6-float Sims 4 format
+    assert mut_mod._normalize_physique_string("-0.4,0.25") == "0.000,0.250,0.400,0.000,0.0,0.0"
+    assert mut_mod._normalize_physique_string("0.3,0.1,0.0,0.0") == "0.300,0.100,0.000,0.000,0.0,0.0"
+    assert mut_mod._normalize_physique_string("1.5,-0.5") == "1.000,0.000,0.000,0.500,0.0,0.0"
+
+    # 2. filter_valid_casparts RPC
+    cas_pkg = types.ModuleType("cas")
+    cas_mod = types.SimpleNamespace(
+        get_caspart_bodytype=lambda pid: {101: 2, 202: 6}.get(int(pid), 0)
+    )
+    monkeypatch.setitem(sys.modules, "cas", cas_pkg)
+    monkeypatch.setitem(sys.modules, "cas.cas", cas_mod)
+
+    fres = mut_mod.filter_valid_casparts({"part_ids": [101, 202, 999999, 101]})
+    assert fres["ok"] is True
+    assert fres["available"] is True
+    assert fres["checked"] == 3
+    assert fres["valid_count"] == 2
+    assert fres["valid_body_types"] == {"101": 2, "202": 6}
+
+    # 3. clear_unlisted_accessories removes hat (1) & glasses (11) when not in slots
+    class FakeBodyType:
+        HAT = 1
+        HAIR = 2
+        FULL_BODY = 5
+        UPPER_BODY = 6
+        LOWER_BODY = 7
+        GLASSES = 11
+
+    outfit = types.SimpleNamespace(
+        parts=types.SimpleNamespace(ids=[555, 666, 101]),
+        body_types_list=types.SimpleNamespace(body_types=[1, 11, 2]),
+        part_shifts=None,
+        object_ids=None,
+        layer_ids=None,
+    )
+    monkeypatch.setitem(sys.modules, "sims", types.ModuleType("sims"))
+    monkeypatch.setitem(sys.modules, "sims.outfits", types.ModuleType("sims.outfits"))
+    monkeypatch.setitem(
+        sys.modules,
+        "sims.outfits.outfit_enums",
+        types.SimpleNamespace(BodyType=FakeBodyType),
+    )
+    applied = mut_mod._apply_slots_to_outfit_msg(
+        outfit,
+        {"hair": 101},
+        {"hat": 1, "hair": 2, "glasses": 11},
+        clear_unlisted_accessories=True,
+    )
+    assert "hair" in applied
+    assert "-hat" in applied
+    assert "-glasses" in applied
+    assert 1 not in outfit.body_types_list.body_types
+    assert 11 not in outfit.body_types_list.body_types
+    assert 101 in outfit.parts.ids
+
+
+def test_auto_generate_look_live_validator_skin_tone_physique_and_hud_report(tmp_path, monkeypatch):
+    import asyncio
+    from sims4_mcp.roleplay import cas_generator, hud
+    from sims4_mcp.roleplay.config import ProviderConfig, RoleplayConfig
+    from sims4_mcp.roleplay.llm_client import LLMResponse
+
+    monkeypatch.setenv("SIMS4_CACHE_DIR", str(tmp_path / "cache"))
+    catalog.upsert_records([
+        # Unowned DLC hair (must be stripped by live_validator!)
+        {
+            "record": "casp",
+            "instance": 215869,
+            "name": "yfHair_EP07LongWavy_Brown",
+            "body_type": 2,
+            "age_gender": 0x2010,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+        # True base-game hair (valid in live game!)
+        {
+            "record": "casp",
+            "instance": 17022,
+            "name": "yfHair_LongWavy_Brown",
+            "body_type": 2,
+            "age_gender": 0x2010,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+        {
+            "record": "casp",
+            "instance": 327139,
+            "name": "yfTop_EP13SweaterCardigan_Cream",
+            "body_type": 6,
+            "age_gender": 0x2010,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+        {
+            "record": "casp",
+            "instance": 18001,
+            "name": "yfTop_Cardigan_Cream",
+            "body_type": 6,
+            "age_gender": 0x2010,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+        {
+            "record": "casp",
+            "instance": 18002,
+            "name": "yfBottom_Jeans_Blue",
+            "body_type": 7,
+            "age_gender": 0x2010,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+        {
+            "record": "casp",
+            "instance": 18003,
+            "name": "yfShoes_AnkleBoots_Brown",
+            "body_type": 8,
+            "age_gender": 0x2010,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+        {
+            "record": "casp",
+            "instance": 18004,
+            "name": "yfEyeColor_Hazel",
+            "body_type": 35,
+            "age_gender": 0x2010,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+    ])
+
+    home = tmp_path / "rp_home"
+    _write_test_card(home, "jane", "Jane Doe")
+    card = cards.find_character_card("jane", home)
+
+    seen_prompts: list[str] = []
+
+    class FakeLLM:
+        async def chat(self, *, provider, tier, messages, response_format=None):
+            seen_prompts.append(messages[-1]["content"])
+            return LLMResponse(
+                content=json.dumps({
+                    "notes": "Warm cozy look",
+                    "skin_tone": 12122,
+                    "skin_tone_val_shift": 0.05,
+                    "physique": "-0.3,0.2",
+                    "cas_parts_by_slot": {
+                        "hair": 17022,
+                        "top": 18001,
+                        "bottom": 18002,
+                        "shoes": 18003,
+                        "eyes": 18004,
+                    },
+                    "outfits_by_category": {
+                        "EVERYDAY": {
+                            "hair": 17022,
+                            "top": 18001,
+                            "bottom": 18002,
+                            "shoes": 18003,
+                            "eyes": 18004,
+                        }
+                    },
+                }),
+                model="fake-stylist",
+                prompt_tokens=10,
+                completion_tokens=10,
+            )
+
+    live_map = {17022: 2, 18001: 6, 18002: 7, 18003: 8, 18004: 35}
+
+    async def fake_live_validator(ids):
+        return {pid: live_map[pid] for pid in ids if pid in live_map}
+
+    from sims4_mcp.roleplay.config import default_config
+    cfg = default_config()
+    cfg.active_profile = "nanogpt_balanced"
+
+    res = asyncio.run(
+        cas_generator.auto_generate_card_look(
+            card,
+            config=cfg,
+            llm=FakeLLM(),
+            home=home,
+            live_validator=fake_live_validator,
+        )
+    )
+    assert res["ok"] is True
+    assert "215869" not in seen_prompts[0], "Unowned DLC hair must be removed before calling LLM"
+    assert "327139" not in seen_prompts[0], "Unowned DLC top must be removed before calling LLM"
+    assert "17022" in seen_prompts[0]
+    assert "12122" in seen_prompts[0]
+
+    picked = res["picked_details"]
+    assert picked["live_validated"] is True
+    assert picked["skin_tone"]["id"] == 12122
+    assert picked["skin_tone"]["val_shift"] == 0.05
+    assert picked["physique"] == "0.000,0.200,0.300,0.000,0.0,0.0"
+
+    saved_look = json.loads(Path(res["look_path"]).read_text(encoding="utf-8"))
+    assert saved_look["skin_tone"] == 12122
+    assert saved_look["skin_tone_val_shift"] == 0.05
+    assert saved_look["physique"] == "0.000,0.200,0.300,0.000,0.0,0.0"
+
+    res["applied"] = {"ok": True, "warnings": ["invalid_casp shoes: 18003"]}
+    report_lines = hud.format_auto_look_report(res)
+    joined = "\n".join(report_lines)
+    assert "Skin: Light Warm Peach (#F3BCA1, shift +0.05)" in joined
+    assert "Build: heavy=0.00, fit=0.20, lean=0.30, bony=0.00" in joined
+    assert "hair: yfHair_LongWavy_Brown (17022)" in joined
+    assert "shoes: yfShoes_AnkleBoots_Brown (18003)  [rejected in-game]" in joined
 
