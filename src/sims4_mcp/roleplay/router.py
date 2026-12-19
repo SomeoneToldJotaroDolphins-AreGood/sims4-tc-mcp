@@ -54,8 +54,20 @@ _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 _OBJECT_HINT_WORDS = (
     "water", "coffee", "tea", "bench", "sofa", "couch", "chair", "seat",
     "bed", "table", "desk", "sink", "fridge", "bar", "book", "tv",
-    "computer", "shower", "toilet", "plant", "garden",
+    "computer", "shower", "toilet", "plant", "garden", "flower", "snapdragon",
+    "rose", "bush", "tree", "fountain", "pond", "grill", "easel", "piano",
+    "guitar", "mirror", "door", "window", "pool", "counter", "stove",
+    "fireplace", "stereo", "radio", "telescope", "mushroom", "apple",
+    "strawberry", "chrysanthemum", "bluebell", "potato", "soil",
 )
+_WALK_TO_NOUN_RE = re.compile(
+    r"\b(?:walk|go|head|stroll|wander)\s+(?:over\s+|up\s+)?to\s+(?:the\s+)?([a-z]{3,})\b",
+    re.IGNORECASE,
+)
+_WALK_TO_PRONOUN_STOP = frozenset({
+    "her", "him", "them", "you", "me", "us", "it", "each", "other",
+    "one", "this", "that", "here", "there", "away", "back",
+})
 _MOOD_TRIGGER_WORDS = (
     "flirt", "wink", "blush", "gorgeous", "handsome", "sexy", "cute", "hot",
     "darling", "sweetheart", "babe", "hug", "embrace", "cuddle", "caress",
@@ -70,7 +82,9 @@ _MOOD_TRIGGER_RE = re.compile(
 )
 _PLAIN_ACTION_RE = re.compile(
     r"\b(?:(?:i|let'?s)\s+(?:(?:try|tries|tried|want|wants|lean|leans|go|going|gonna)\s+(?:in\s+)?to\s+|give\s+(?:her|him|them|you)\s+a\s+)?)"
-    r"(hug|kiss|embrace|cuddle|flirt|wave|sit|nap|sleep|drink|eat|slap|dance|hold\s+hands?|high\s*five|comfort|apologize|compliment|tell\s+a\s+joke|caress|offer\s+a?\s*rose"
+    r"(hug|kiss|embrace|cuddle|flirt|wave|sit|nap|sleep|drink|eat|slap|dance|hold\s+hands?|high\s*five|comfort|apologize|compliment|tell\s+a\s+joke|caress"
+    r"|(?:offer|give|hand)\s+(?:(?:her|him|them|you)\s+)?a?\s*(?:rose|flower)"
+    r"|(?:walk|go|head|stroll)\s+(?:over\s+|up\s+)?to\s+(?:the\s+)?[a-z]{3,}"
     r"|walk\s+(?:over(?:\s+to)?|up(?:\s+to)?|towards?|closer(?:\s+to)?|to|away)|approach|come\s+(?:over|closer|here)|step\s+(?:closer|back)|back\s+away|move\s+(?:closer|away)|stand\s+up|get\s+up|laugh|giggle|chuckle)\b"
     r"|\b(hug|kiss|embrace|cuddle|slap|comfort|caress|approach)\s+(?:her|him|them|you)\b",
     re.IGNORECASE,
@@ -82,6 +96,11 @@ def _infer_object_hint(text: str) -> str | None:
     for obj in _OBJECT_HINT_WORDS:
         if obj in low:
             return obj
+    m = _WALK_TO_NOUN_RE.search(low)
+    if m:
+        noun = m.group(1).lower()
+        if noun not in _WALK_TO_PRONOUN_STOP:
+            return noun
     return None
 
 

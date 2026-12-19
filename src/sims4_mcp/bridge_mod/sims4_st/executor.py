@@ -70,6 +70,19 @@ _OBJECT_SYNONYMS = {
     "coffee": ("coffee", "coffeemaker", "espresso"),
     "water": ("water", "sink", "glass", "waterglass"),
     "tea": ("tea", "teamaker", "kettle"),
+    "snapdragon": ("snapdragon", "flower", "plant", "garden"),
+    "chrysanthemum": ("chrysanthemum", "flower", "plant", "garden"),
+    "bluebell": ("bluebell", "flower", "plant", "garden"),
+    "rose": ("rose", "flower", "plant", "garden"),
+    "flower": ("flower", "snapdragon", "chrysanthemum", "rose", "bluebell", "lily", "tulip", "plant"),
+    "plant": ("plant", "flower", "bush", "tree", "gardeningplant"),
+    "bush": ("bush", "plant", "gardeningplant"),
+    "tree": ("tree", "apple", "plant", "gardeningplant"),
+    "garden": ("garden", "gardeningplant", "planter", "soil"),
+    "mushroom": ("mushroom", "tuber", "plant", "gardeningplant"),
+    "strawberry": ("strawberry", "bush", "plant", "gardeningplant"),
+    "apple": ("apple", "tree", "plant", "gardeningplant"),
+    "potato": ("potato", "tuber", "plant", "gardeningplant"),
 }
 _SOCIAL_STRUCTURAL_TOKENS = frozenset((
     "mixer", "social", "socials", "socialmixer", "socialmixerinteraction",
@@ -471,6 +484,138 @@ def _is_component_owner_locked(comp):
     return sid != 0 and _is_sim_autonomy_locked(sid)
 
 
+def _get_all_locked_sim_ids():
+    locked = set()
+    now_ts = time.monotonic()
+    for lock in list(_ACTIVE_AUTONOMY_LOCKS):
+        for sid, entry in list(lock._locks.items()):
+            if entry is not None and now_ts < entry[0]:
+                locked.add(int(sid))
+    return locked
+
+
+def _interaction_targets_locked_sim(interaction, locked_ids):
+    if interaction is None or not locked_ids:
+        return False
+    for attr in ("target", "target_sim"):
+        t = getattr(interaction, attr, None)
+        if t is not None and getattr(t, "is_sim", False):
+            tsid = int(getattr(t, "sim_id", 0) or 0)
+            if tsid and tsid in locked_ids:
+                return True
+    sg = getattr(interaction, "social_group", None)
+    if sg is not None:
+        try:
+            for member in list(sg):
+                msid = int(getattr(member, "sim_id", 0) or 0)
+                if msid and msid in locked_ids:
+                    return True
+        except Exception:
+            pass
+    return False
+
+
+def _cancel_bystander_interactions_targeting(locked_ids):
+    if not locked_ids:
+        return 0
+    try:
+        import services
+        sim_mgr = services.sim_info_manager()
+        if sim_mgr is None:
+            return 0
+        other_sims = []
+        inst_gen = getattr(sim_mgr, "instanced_sims_gen", None)
+        if callable(inst_gen):
+            other_sims = list(inst_gen() or ())
+        elif hasattr(sim_mgr, "values"):
+            for sinfo in list(sim_mgr.values() or ()):
+                if hasattr(sinfo, "get_sim_instance"):
+                    inst = sinfo.get_sim_instance()
+                    if inst is not None:
+                        other_sims.append(inst)
+    except Exception:
+        return 0
+
+    finishing_type = 0
+    try:
+        from interactions.interaction_finisher import FinishingType
+        finishing_type = getattr(FinishingType, "USER_CANCEL", getattr(FinishingType, "SITUATIONS", 0))
+    except Exception:
+        pass
+    pie_source = None
+    try:
+        from interactions.context import InteractionContext
+        pie_source = getattr(InteractionContext, "SOURCE_PIE_MENU", None)
+    except Exception:
+        pass
+
+    cancelled = 0
+    for other_sim in other_sims:
+        if other_sim is None:
+            continue
+        osid = int(getattr(other_sim, "sim_id", 0) or 0)
+        if osid in locked_ids:
+            continue
+        sinfo = getattr(other_sim, "sim_info", None)
+        is_sel = bool(getattr(sinfo, "is_selectable", False) is True) if sinfo is not None else False
+        get_q = getattr(other_sim, "get_all_running_and_queued_interactions", None)
+        if callable(get_q):
+            try:
+                interactions = list(get_q() or ())
+            except Exception:
+                interactions = []
+            for si in interactions:
+                if not _interaction_targets_locked_sim(si, locked_ids):
+                    continue
+                ctx = getattr(si, "context", None)
+                if is_sel and pie_source is not None and ctx is not None and getattr(ctx, "source", None) == pie_source:
+                    continue
+                cancel_fn = getattr(si, "cancel", None)
+                if callable(cancel_fn):
+                    try:
+                        cancel_fn(finishing_type, cancel_reason_msg="Sims4ST bystander blocked")
+                        cancelled += 1
+                    except Exception:
+                        pass
+                sg = getattr(si, "social_group", None)
+                if sg is not None and callable(getattr(sg, "remove", None)):
+                    try:
+                        sg.remove(other_sim)
+                    except Exception:
+                        pass
+        get_groups = getattr(other_sim, "get_groups_for_sim_gen", None)
+        if callable(get_groups):
+            try:
+                for grp in list(get_groups() or ()):
+                    has_locked = False
+                    try:
+                        for member in list(grp):
+                            msid = int(getattr(member, "sim_id", 0) or 0)
+                            if msid and msid in locked_ids:
+                                has_locked = True
+                                break
+                    except Exception:
+                        pass
+                    if has_locked and callable(getattr(grp, "remove", None)):
+                        try:
+                            grp.remove(other_sim)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+    return cancelled
+
+
+def _wrap_is_obj_auto_available(orig):
+    def _guarded(self, obj, *args, **kwargs):
+        if not _is_component_owner_locked(self) and obj is not None and getattr(obj, "is_sim", False):
+            osid = int(getattr(obj, "sim_id", 0) or 0)
+            if osid and _is_sim_autonomy_locked(osid):
+                return False
+        return orig(self, obj, *args, **kwargs)
+    return _guarded
+
+
 def _install_autonomy_component_hooks():
     """Guard AutonomyComponent methods for locked Sims only (idempotent per class)."""
     try:
@@ -511,12 +656,19 @@ def _install_autonomy_component_hooks():
 
     def _wrap_push_interaction(orig):
         def _guarded(self, *args, **kwargs):
-            if _is_component_owner_locked(self):
+            def _no_result():
                 try:
                     from autonomy.autonomy_component import PushInteractionResult
                     return PushInteractionResult.NO_RESULT
                 except Exception:
                     return 2
+
+            if _is_component_owner_locked(self):
+                return _no_result()
+            if args:
+                locked_ids = _get_all_locked_sim_ids()
+                if locked_ids and _interaction_targets_locked_sim(args[0], locked_ids):
+                    return _no_result()
             return orig(self, *args, **kwargs)
         return _guarded
 
@@ -526,6 +678,7 @@ def _install_autonomy_component_hooks():
         ("push_get_comfortable_interaction", _wrap_return_none),
         ("_push_interaction", _wrap_push_interaction),
         ("queue_autonomy_request", _wrap_return_none),
+        ("is_object_autonomously_available", _wrap_is_obj_auto_available),
     )
     for mname, factory in wrappers:
         orig = getattr(AutonomyComponent, mname, None)
@@ -773,6 +926,7 @@ class SceneAutonomyLock(object):
         frozen = self._apply_need_protection(sid)
         self._locks[sid] = (expire, prev_state, frozen)
         self._ensure_npc_stay(sid)
+        _cancel_bystander_interactions_targeting(set(self._locks.keys()))
         return True
 
     def unlock_sim(self, sim_id):
@@ -826,7 +980,8 @@ class SceneAutonomyLock(object):
 
         if now_ts - self._last_autonomy_sweep_ts >= self.autonomy_sweep_interval_s:
             self._last_autonomy_sweep_ts = now_ts
-            for sid in list(self._locks.keys()):
+            locked_ids = set(self._locks.keys())
+            for sid in list(locked_ids):
                 self._suppress_sim_autonomy_runtime(sid, capture_prev=False)
                 try:
                     sim = self._sim_instance(sid)
@@ -834,6 +989,7 @@ class SceneAutonomyLock(object):
                         _cancel_leave_interactions(sim)
                 except Exception:
                     pass
+            _cancel_bystander_interactions_targeting(locked_ids)
 
         if now_ts - self._last_need_fill_ts < self.need_fill_interval_s:
             return 0
@@ -892,6 +1048,10 @@ def _find_object_for_action(sim, target_object_id=None, target_object_tag=None, 
     if not target_object_tag:
         return None
 
+    raw_tag = str(target_object_tag or "").strip().lower()
+    primary_tokens = [p for p in _TOKEN_SPLIT_RE.split(raw_tag) if p and p not in _STOP_WORDS]
+    if not primary_tokens and raw_tag:
+        primary_tokens = [raw_tag]
     search_tokens = _expand_object_tokens(target_object_tag)
     if not search_tokens:
         return None
@@ -920,17 +1080,23 @@ def _find_object_for_action(sim, target_object_id=None, target_object_tag=None, 
             continue
         if any(bad in tn for tn in tag_names for bad in _IGNORED_ACTION_OBJECTS):
             continue
-        tag_hit = False
-        for tok in search_tokens:
+        exact_primary_hit = False
+        for tok in primary_tokens:
             if tok in oname or any(tok in tn for tn in tag_names):
-                tag_hit = True
+                exact_primary_hit = True
                 break
+        tag_hit = exact_primary_hit
+        if not tag_hit:
+            for tok in search_tokens:
+                if tok in oname or any(tok in tn for tn in tag_names):
+                    tag_hit = True
+                    break
         if not tag_hit:
             continue
         in_radius_bucket = 0 if dist <= float(radius) else 1
         same_level = getattr(obj, "routing_surface", None) == sim_surface
         has_free = _has_free_slot(obj)
-        rank = (in_radius_bucket, not same_level, not has_free, dist)
+        rank = (not exact_primary_hit, in_radius_bucket, not same_level, not has_free, dist)
         if best_rank is None or rank < best_rank:
             best = obj
             best_rank = rank
@@ -1297,6 +1463,49 @@ def _make_terrain_point_and_pick(
         pick = None
 
     return terrain_pt, pick
+
+
+def _compute_object_approach_position(sim, target_obj, standoff=1.2, side_offset=0.0):
+    opos = getattr(target_obj, "position", None)
+    if opos is None:
+        return None
+    spos = getattr(sim, "position", None)
+    ox = float(getattr(opos, "x", 0.0))
+    oy = float(getattr(opos, "y", 0.0))
+    oz = float(getattr(opos, "z", 0.0))
+    if spos is not None:
+        dx = float(getattr(spos, "x", ox)) - ox
+        dz = float(getattr(spos, "z", oz)) - oz
+        dist = math.sqrt(dx * dx + dz * dz)
+        if dist >= 0.05:
+            ux, uz = dx / dist, dz / dist
+        else:
+            ux, uz = 0.0, 1.0
+    else:
+        ux, uz = 0.0, 1.0
+    px, pz = -uz, ux
+    tx = ox + ux * float(standoff) + px * float(side_offset)
+    tz = oz + uz * float(standoff) + pz * float(side_offset)
+    surface = getattr(target_obj, "routing_surface", None) or getattr(sim, "routing_surface", None)
+    return _snap_position_y(_make_vector3(tx, oy, tz, template=opos), surface)
+
+
+def _dispatch_walk_to_object(sim, target_obj, inter_mgr, priority_name="high", insert_name="next", side_offset=0.0):
+    if inter_mgr is None or target_obj is None:
+        return False, "failed", "walk_unavailable", None
+    pos = _compute_object_approach_position(sim, target_obj, side_offset=side_offset)
+    if pos is None:
+        return False, "failed", "object_position_unavailable", None
+    routing_surface = getattr(target_obj, "routing_surface", None) or getattr(sim, "routing_surface", None)
+    return _dispatch_walk_to_sim(
+        sim,
+        target_obj,
+        inter_mgr,
+        priority_name=priority_name,
+        insert_name=insert_name,
+        override_pos=pos,
+        override_surface=routing_surface,
+    )
 
 
 def _dispatch_walk_to_sim(
@@ -1872,7 +2081,7 @@ class PendingMixerQueue(object):
         fallback_ids=None,
         priority="high",
         insert_strategy="next",
-        ttl_seconds=12.0,
+        ttl_seconds=25.0,
     ):
         now_ts = time.monotonic()
         sid = int(sim_id)
@@ -2027,7 +2236,7 @@ class PendingMixerQueue(object):
                 )
             else:
                 entry["attempts"] += 1
-                if entry["attempts"] >= 6:
+                if entry["attempts"] >= 12:
                     self._pending.pop(sid, None)
                     log_warn(
                         "pending_mixer_exhausted sim={} target={} aff={} intent={}".format(
@@ -2538,6 +2747,13 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
     results = []
     claimed_parts = set()
     dispatched_social_pairs = set()
+    walk_obj_counts = {}
+    walk_obj_batch_totals = {}
+    for act in actions or []:
+        if str(act.get("action_type") or "").lower() == "walk_to_object":
+            wkey = act.get("target_object_id") or str(act.get("target_object_tag") or "").lower()
+            if wkey:
+                walk_obj_batch_totals[wkey] = walk_obj_batch_totals.get(wkey, 0) + 1
 
     # Pre-compute shared meeting points when two Sims walk toward each other in the same batch
     mutual_walk_targets = {}
@@ -2706,6 +2922,47 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
         req_aff_name = getattr(orig_affordance, "__name__", "") if orig_affordance is not None else ""
         missing_obj = bool((target_obj_id or target_obj_tag) and target is None)
         last_reason = None
+
+        # Route directly to a nearby/lot object or plant when action_type == "walk_to_object".
+        if is_obj_target and not missing_obj and str(act.get("action_type") or "").lower() == "walk_to_object":
+            wkey = target_obj_id or str(target_obj_tag or "").lower()
+            widx = walk_obj_counts.get(wkey, 0)
+            walk_obj_counts[wkey] = widx + 1
+            wtot = walk_obj_batch_totals.get(wkey, 1)
+            side_offset = 0.0 if wtot <= 1 else (-0.65 if widx % 2 == 0 else 0.65)
+            ok_wo, status_wo, wo_reason, used_wo_aff = _dispatch_walk_to_object(
+                sim,
+                target,
+                inter_mgr,
+                priority_name=priority_name,
+                insert_name=insert_name,
+                side_offset=side_offset,
+            )
+            if ok_wo:
+                wo_entry = {
+                    "sim_id": sim_id,
+                    "affordance_id": int(getattr(used_wo_aff, "guid64", 0) or TERRAIN_GOHERE_AFFORDANCE_ID),
+                    "affordance": getattr(used_wo_aff, "__name__", "terrain-gohere"),
+                    "target_object": _object_name(target),
+                    "status": status_wo,
+                    "fallback_used": False,
+                }
+                if sim_name:
+                    wo_entry["sim_name"] = sim_name
+                results.append(wo_entry)
+                continue
+            err_wo = {
+                "sim_id": sim_id,
+                "requested_affordance_id": aff_id,
+                "target_object": _object_name(target),
+                "status": "failed",
+                "reason": wo_reason or "walk_unavailable",
+                "fallback_used": False,
+            }
+            if sim_name:
+                err_wo["sim_name"] = sim_name
+            results.append(err_wo)
+            continue
 
         # Route away from another Sim for walk-away / step-back actions without falling back to sim_Chat.
         is_walk_away = _is_walk_away_action(act, aff_id, affordance, has_other_target_sim)

@@ -1483,5 +1483,72 @@ def test_laugh_walk_away_and_named_target_sim_resolution(tmp_path, monkeypatch):
     assert harness._resolve_named_target_sim_id("I walk towards her", scene, 1001, 2001) == 2001
 
 
+def test_offer_rose_baseline_and_walk_to_object_snapdragon(tmp_path, monkeypatch):
+    from sims4_mcp.tuning import catalog
+
+    # 1. Rose cues
+    d_rose = heuristic_classify("I give you a rose")
+    assert d_rose.needs_action is True
+    assert any("rose" in c.intent.lower() for c in d_rose.action_cues)
+
+    # 2. Walk over to the snapdragon cue
+    d_snap = heuristic_classify("let's walk over to the snapdragon")
+    assert d_snap.needs_action is True
+    assert any(c.requires_object == "snapdragon" for c in d_snap.action_cues)
+
+    home = init_workspace(tmp_path / "st_rose_snap")
+    cfg = load_config(home)
+    harness = RoleplayHarness(cfg, BridgeRPCClient(), home=home)
+
+    monkeypatch.setattr(catalog, "catalog_status", lambda: {"indexed": True, "items": 5000})
+    monkeypatch.setattr(catalog, "search_catalog", lambda *_a, **_kw: {"count": 0, "results": []})
+
+    scene_with_snap = {
+        "sims": [
+            {"sim_id": 1001, "name": "Nova Curious", "age": "YOUNGADULT", "instanced": True},
+            {"sim_id": 2001, "name": "Jane Doe", "age": "YOUNGADULT", "instanced": True},
+            {"sim_id": 3001, "name": "Alex Solano", "age": "YOUNGADULT", "instanced": True},
+        ],
+        "nearby_objects": [
+            {"object_id": 88801, "name": "object_GardeningPlant_Flower_snapdragon_wild", "tags": ["func_gardening"], "distance": 5.0, "affordances": []},
+        ],
+    }
+
+    # Offer Rose (25864) is in baseline candidates
+    rose_inters, _ = harness._gather_jev_action_candidates(
+        player_text="I offer you a rose", scene=scene_with_snap, decision=d_rose, actor_age="YOUNGADULT", has_partner=True
+    )
+    assert any(int(h["id"]) == 25864 for h in rose_inters)
+
+    # walk_to_object synthesized when snapdragon is in nearby_objects
+    snap_inters, _ = harness._gather_jev_action_candidates(
+        player_text="let's walk over to the snapdragon", scene=scene_with_snap, decision=d_snap, actor_age="YOUNGADULT", has_partner=True
+    )
+    walk_snap = next(h for h in snap_inters if h.get("action_type") == "walk_to_object")
+    assert walk_snap["_choice_key"] == "walk_obj_88801"
+    snap_payload = harness._build_sim_action_payload(walk_snap, actor_sim_id=1001, other_sim_id=2001, scene=scene_with_snap, intent="walk over to the snapdragon")
+    assert snap_payload["action_type"] == "walk_to_object"
+    assert snap_payload["affordance_id"] == 14410
+    assert snap_payload["target_object_id"] == 88801
+
+    # When snapdragon is outside nearby_objects, synthesize tag-based walk_to_object
+    scene_no_snap = {"sims": scene_with_snap["sims"], "nearby_objects": []}
+    snap_tag_inters, _ = harness._gather_jev_action_candidates(
+        player_text="let's walk over to the snapdragon", scene=scene_no_snap, decision=d_snap, actor_age="YOUNGADULT", has_partner=True
+    )
+    walk_tag = next(h for h in snap_tag_inters if h.get("action_type") == "walk_to_object")
+    assert walk_tag["_choice_key"] == "walk_obj_tag_snapdragon"
+    tag_payload = harness._build_sim_action_payload(walk_tag, actor_sim_id=1001, other_sim_id=2001, scene=scene_no_snap, intent="walk over to the snapdragon")
+    assert tag_payload["action_type"] == "walk_to_object"
+    assert tag_payload["target_object_tag"] == "snapdragon"
+
+    # Walking to a named Sim does NOT synthesize a walk_to_object candidate
+    d_alex = heuristic_classify("I walk over to Alex")
+    alex_inters, _ = harness._gather_jev_action_candidates(
+        player_text="I walk over to Alex", scene=scene_no_snap, decision=d_alex, actor_age="YOUNGADULT", has_partner=True
+    )
+    assert not any(h.get("action_type") == "walk_to_object" for h in alex_inters)
+
+
 
 

@@ -3821,6 +3821,227 @@ def test_mutual_walk_to_sim_converges_at_midpoint_and_multipart_bench_seating(mo
     assert res_full["reason"] == "all_parts_busy"
 
 
+def test_walk_to_object_exact_plant_and_bystander_isolation(monkeypatch):
+    import sys
+    import types
+
+    from sims4_mcp.bridge_mod.sims4_st import executor as exec_mod
+
+    class FakeVec3:
+        def __init__(self, x, y, z):
+            self.x = float(x)
+            self.y = float(y)
+            self.z = float(z)
+
+    class FakeTerrainPoint:
+        @classmethod
+        def create_for_position_and_orientation(cls, pos, routing_surface):
+            return types.SimpleNamespace(position=pos, routing_surface=routing_surface, is_terrain=True)
+
+    class FakePickInfo:
+        def __init__(self, pick_type=0, target=None, location=None, routing_surface=None, lot_id=None, level=0):
+            self.pick_type = pick_type
+            self.target = target
+            self.location = location
+            self.routing_surface = routing_surface
+            self.lot_id = lot_id
+            self.level = level
+
+    class FakePickType:
+        PICK_TERRAIN = 6
+        PICK_FLOOR = 5
+
+    class FakeInteractionContext:
+        SOURCE_SCRIPT = 1
+        SOURCE_SCRIPT_WITH_USER_INTENT = 2
+        SOURCE_PIE_MENU = 3
+
+        def __init__(self, sim, source, priority, insert_strategy=None, pick=None):
+            self.sim = sim
+            self.source = source
+            self.priority = priority
+            self.insert_strategy = insert_strategy
+            self.pick = pick
+
+    class FakePushResult:
+        NO_RESULT = 99
+
+    class FakeAutonomyComponent:
+        def __init__(self, owner):
+            self.owner = owner
+
+        def _push_interaction(self, _si):
+            return "pushed"
+
+        def is_object_autonomously_available(self, _obj, *args, **kwargs):
+            return True
+
+    services_mod = types.ModuleType("services")
+    monkeypatch.setitem(sys.modules, "services", services_mod)
+
+    sims4_pkg = types.ModuleType("sims4")
+    resources_mod = types.ModuleType("sims4.resources")
+    resources_mod.Types = types.SimpleNamespace(INTERACTION=1, RELATIONSHIP_BIT=2)
+    math_mod = types.ModuleType("sims4.math")
+    math_mod.Vector3 = FakeVec3
+    sims4_pkg.resources = resources_mod
+    sims4_pkg.math = math_mod
+    monkeypatch.setitem(sys.modules, "sims4", sims4_pkg)
+    monkeypatch.setitem(sys.modules, "sims4.resources", resources_mod)
+    monkeypatch.setitem(sys.modules, "sims4.math", math_mod)
+
+    inter_pkg = types.ModuleType("interactions")
+    prio_mod = types.ModuleType("interactions.priority")
+    prio_mod.Priority = types.SimpleNamespace(Low=1, High=2, Critical=3)
+    ctx_mod = types.ModuleType("interactions.context")
+    ctx_mod.InteractionContext = FakeInteractionContext
+    ctx_mod.QueueInsertStrategy = types.SimpleNamespace(NEXT=1, FIRST=2, LAST=3)
+    inter_pkg.priority = prio_mod
+    inter_pkg.context = ctx_mod
+    monkeypatch.setitem(sys.modules, "interactions", inter_pkg)
+    monkeypatch.setitem(sys.modules, "interactions.priority", prio_mod)
+    monkeypatch.setitem(sys.modules, "interactions.context", ctx_mod)
+
+    auto_pkg = types.ModuleType("autonomy")
+    auto_comp_mod = types.ModuleType("autonomy.autonomy_component")
+    auto_comp_mod.AutonomyComponent = FakeAutonomyComponent
+    auto_comp_mod.PushInteractionResult = FakePushResult
+    auto_pkg.autonomy_component = auto_comp_mod
+    monkeypatch.setitem(sys.modules, "autonomy", auto_pkg)
+    monkeypatch.setitem(sys.modules, "autonomy.autonomy_component", auto_comp_mod)
+
+    terrain_mod = types.ModuleType("objects.terrain")
+    terrain_mod.TerrainPoint = FakeTerrainPoint
+    objects_pkg = types.ModuleType("objects")
+    objects_pkg.terrain = terrain_mod
+    monkeypatch.setitem(sys.modules, "objects", objects_pkg)
+    monkeypatch.setitem(sys.modules, "objects.terrain", terrain_mod)
+
+    pick_mod = types.ModuleType("server.pick_info")
+    pick_mod.PickInfo = FakePickInfo
+    pick_mod.PickType = FakePickType
+    server_pkg = types.ModuleType("server")
+    server_pkg.pick_info = pick_mod
+    monkeypatch.setitem(sys.modules, "server", server_pkg)
+    monkeypatch.setitem(sys.modules, "server.pick_info", pick_mod)
+
+    # 1. _find_object_for_action prefers exact "snapdragon" over closer "chrysanthemum"
+    chrys = types.SimpleNamespace(
+        id=1, is_sim=False, position=FakeVec3(1.0, 0.0, 0.0), routing_surface=("world", 0),
+        definition=types.SimpleNamespace(name="object_GardeningPlant_Flower_chrysanthemum_public_garden"),
+        get_tags=lambda: (), parts=(), in_use=False,
+    )
+    snap = types.SimpleNamespace(
+        id=2, is_sim=False, position=FakeVec3(12.0, 0.0, 0.0), routing_surface=("world", 0),
+        definition=types.SimpleNamespace(name="object_GardeningPlant_Flower_snapdragon_wild"),
+        get_tags=lambda: (), parts=(), in_use=False,
+    )
+    aff_gohere = types.SimpleNamespace(guid64=14410, __name__="terrain-gohere", is_super=True, cheat=False, debug=False)
+    aff_map = {14410: aff_gohere}
+
+    pushed_walk = {}
+
+    class _Sim:
+        def __init__(self, sim_id, pos, is_selectable=False):
+            self.sim_id = sim_id
+            self.is_sim = True
+            self.position = pos
+            self.forward = FakeVec3(1.0, 0.0, 0.0)
+            self.routing_surface = ("world", 0)
+            self.parts = ()
+            self.queue = []
+            self.autonomy_component = FakeAutonomyComponent(self)
+            self.sim_info = types.SimpleNamespace(
+                sim_id=sim_id, first_name="S", last_name=str(sim_id),
+                is_selectable=is_selectable, age=types.SimpleNamespace(name="YOUNGADULT"),
+                get_sim_instance=lambda s=self: s,
+            )
+
+        def get_all_running_and_queued_interactions(self):
+            return list(self.queue)
+
+        def push_super_affordance(self, affordance, target, _context):
+            pushed_walk[self.sim_id] = (affordance.guid64, target.position)
+            return True
+
+    sim_a = _Sim(1001, FakeVec3(0.0, 0.0, 0.0), is_selectable=True)
+    sim_b = _Sim(2002, FakeVec3(0.5, 0.0, 0.0), is_selectable=False)
+    bystander_npc = _Sim(3003, FakeVec3(3.0, 0.0, 0.0), is_selectable=False)
+    household_sel = _Sim(4004, FakeVec3(3.0, 0.0, 0.0), is_selectable=True)
+
+    services_mod.object_manager = lambda: {1: chrys, 2: snap}
+    services_mod.get_instance_manager = lambda _t: types.SimpleNamespace(get=lambda aid: aff_map.get(int(aid)), types=aff_map)
+    sim_info_map = {s.sim_id: s.sim_info for s in (sim_a, sim_b, bystander_npc, household_sel)}
+    services_mod.sim_info_manager = lambda: types.SimpleNamespace(
+        get=lambda sid: sim_info_map.get(sid),
+        instanced_sims_gen=lambda: (sim_a, sim_b, bystander_npc, household_sel),
+    )
+
+    assert exec_mod._find_object_for_action(sim_a, target_object_tag="snapdragon") is snap
+
+    # 2. walk_to_object routes two Sims side-by-side to the snapdragon via terrain-gohere (14410)
+    res_wo = exec_mod.execute_sim_actions([
+        {"sim_id": 1001, "affordance_id": 14410, "action_type": "walk_to_object", "target_object_tag": "snapdragon", "intent": "walk to snapdragon"},
+        {"sim_id": 2002, "affordance_id": 14410, "action_type": "walk_to_object", "target_object_tag": "snapdragon", "intent": "walk to snapdragon"},
+    ])["results"]
+    assert all(r["status"] == "queued" and r["affordance_id"] == 14410 for r in res_wo)
+    pa = pushed_walk[1001][1]
+    pb = pushed_walk[2002][1]
+    assert ((pa.x - pb.x) ** 2 + (pa.z - pb.z) ** 2) ** 0.5 > 1.0
+    assert abs(pa.x - 12.0) < 2.5
+
+    # 3. Bystander isolation: AutonomyComponent hooks + cancellation + social group removal
+    removed_from_group = []
+
+    class FakeGroup:
+        def __init__(self, members):
+            self._members = list(members)
+
+        def __iter__(self):
+            return iter(self._members)
+
+        def remove(self, sim):
+            removed_from_group.append(sim.sim_id)
+            if sim in self._members:
+                self._members.remove(sim)
+
+    grp = FakeGroup([sim_a, sim_b, bystander_npc])
+    cancelled_log = []
+    bystander_si = types.SimpleNamespace(
+        target=sim_a, target_sim=sim_a, social_group=grp,
+        context=types.SimpleNamespace(source=FakeInteractionContext.SOURCE_SCRIPT),
+        cancel=lambda _ft, cancel_reason_msg="": cancelled_log.append(("npc", cancel_reason_msg)),
+    )
+    bystander_npc.queue.append(bystander_si)
+
+    # Selectable household Sim explicit pie-menu click must be preserved
+    sel_pie_si = types.SimpleNamespace(
+        target=sim_a, target_sim=sim_a, social_group=None,
+        context=types.SimpleNamespace(source=FakeInteractionContext.SOURCE_PIE_MENU),
+        cancel=lambda _ft, cancel_reason_msg="": cancelled_log.append(("pie", cancel_reason_msg)),
+    )
+    household_sel.queue.append(sel_pie_si)
+
+    lock = exec_mod.SceneAutonomyLock(default_seconds=600, freeze_needs=False)
+    try:
+        lock.lock_sim(1001)
+        lock.lock_sim(2002)
+
+        assert ("npc", "Sims4ST bystander blocked") in cancelled_log
+        assert ("pie", "Sims4ST bystander blocked") not in cancelled_log
+        assert 3003 in removed_from_group
+
+        # Hooks block bystander autonomy targeting locked Sims while allowing unlocked targets
+        assert bystander_npc.autonomy_component.is_object_autonomously_available(sim_a) is False
+        assert bystander_npc.autonomy_component.is_object_autonomously_available(household_sel) is True
+        assert bystander_npc.autonomy_component._push_interaction(bystander_si) == FakePushResult.NO_RESULT
+        other_si = types.SimpleNamespace(target=household_sel, target_sim=household_sel, social_group=None)
+        assert bystander_npc.autonomy_component._push_interaction(other_si) == "pushed"
+    finally:
+        lock.unlock_all()
+        exec_mod._uninstall_autonomy_component_hooks(FakeAutonomyComponent)
+
+
 
 
 

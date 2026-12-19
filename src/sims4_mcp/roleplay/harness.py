@@ -191,6 +191,9 @@ _GENERIC_OBJ_MATCH_STOP_WORDS = frozenset({
     "object", "all", "the", "sim", "func", "interaction", "super",
     "mixer", "generic", "with", "from",
 })
+_WALK_TO_OBJ_CUES = frozenset({
+    "walk", "go", "head", "stroll", "move", "approach", "wander", "step",
+})
 _NON_OBJECT_TAG_STOP_WORDS = _GENERIC_OBJ_MATCH_STOP_WORDS | frozenset({
     "actor", "target", "targetsim", "pickedsim", "normal", "invalid",
     "exit_naturally", "social_group", "ensemble", "teen", "youngadult",
@@ -221,6 +224,7 @@ _REAL_SOCIAL_BASELINE: list[dict[str, Any]] = [
     {"id": 26164, "kind": "interaction", "name": "mixer_social_PickupLine_targeted_romance_alwaysOn", "display_name": "Flirty Pickup Line", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Flirt"], "source": "vanilla:curated"},
     {"id": 26163, "kind": "interaction", "name": "mixer_social_ComplimentAppearance_targeted_romance_alwaysOn", "display_name": "Compliment Appearance", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Compliment"], "source": "vanilla:curated"},
     {"id": 26918, "kind": "interaction", "name": "mixer_social_ExpressFondness_targeted_Romance_alwaysOn", "display_name": "Express Fondness", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Affection"], "source": "vanilla:curated"},
+    {"id": 25864, "kind": "interaction", "name": "mixer_social_OfferRose_targeted_romance_emotionSpeficic", "display_name": "Offer Rose", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Rose", "Flower", "Gift", "Offer"], "source": "vanilla:curated"},
     {"id": 97070, "kind": "interaction", "name": "mixer_social_KissCheek_targeted_romance_alwaysOn", "display_name": "Kiss Cheek", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Kiss"], "source": "vanilla:curated"},
     {"id": 28612, "kind": "interaction", "name": "mixer_social_Kiss_targeted_romance_middleScore", "display_name": "Kiss", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Kiss"], "source": "vanilla:curated"},
     {"id": 26131, "kind": "interaction", "name": "mixer_social_FirstKiss_targeted_romance_STC", "display_name": "First Kiss", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Kiss"], "source": "vanilla:curated"},
@@ -1176,6 +1180,85 @@ class RoleplayHarness:
         is_full_catalog = catalog.catalog_status().get("items", 0) > 100
         objs_with_live_affs: set[int] = set()
 
+        # Synthesize walk_to_object candidates when the turn mentions walking/going to a scene object/plant
+        if q_words & _WALK_TO_OBJ_CUES:
+            sim_name_tokens: set[str] = set()
+            for s in scene.get("sims") or []:
+                sname = str(s.get("name") or "").strip().lower()
+                if sname:
+                    sim_name_tokens.add(sname)
+                    for part in sname.split():
+                        if len(part) >= 3:
+                            sim_name_tokens.add(part)
+            obj_q_words = {
+                tok
+                for tok in q_words
+                if tok not in _NON_OBJECT_TAG_STOP_WORDS
+                and tok not in _WALK_TO_OBJ_CUES
+                and tok not in sim_name_tokens
+                and tok not in ("over", "towards", "toward", "closer", "away", "back", "here", "there")
+            }
+            walk_obj_added = 0
+            for obj in nearby_sorted:
+                if walk_obj_added >= 2:
+                    break
+                obj_id = obj.get("object_id")
+                if obj_id is None:
+                    continue
+                raw_oname = str(obj.get("name") or "").lower()
+                otags = [str(t).lower() for t in (obj.get("tags") or [])]
+                if any(skip in raw_oname for skip in _IGNORED_SCENE_OBJECTS):
+                    continue
+                if any(skip in otags for skip in _IGNORED_SCENE_OBJECTS):
+                    continue
+                obj_blob = " ".join([raw_oname] + otags)
+                if not any(tok in obj_blob for tok in obj_q_words):
+                    continue
+                human_obj = _humanize_object_name(str(obj.get("name") or ""), obj.get("tags") or [])
+                if not human_obj:
+                    continue
+                ckey = f"walk_obj_{int(obj_id)}"
+                if any(h.get("_choice_key") == ckey for h in interactions):
+                    continue
+                interactions.append({
+                    "id": 14410,
+                    "_choice_key": ckey,
+                    "kind": "interaction",
+                    "name": "terrain-gohere",
+                    "display_name": f"Walk Over to {human_obj}",
+                    "target_type": "object",
+                    "class": "GoHereSuperInteraction",
+                    "tags": list(obj.get("tags") or []),
+                    "_target_object_id": int(obj_id),
+                    "action_type": "walk_to_object",
+                    "source": "live_scene",
+                })
+                walk_obj_added += 1
+            if walk_obj_added == 0:
+                for cue in decision.action_cues:
+                    req_obj = str(cue.requires_object or "").strip().lower()
+                    if not req_obj or req_obj in sim_name_tokens or req_obj in _NON_OBJECT_TAG_STOP_WORDS:
+                        continue
+                    ckey = f"walk_obj_tag_{req_obj}"
+                    if any(h.get("_choice_key") == ckey for h in interactions):
+                        continue
+                    interactions.append({
+                        "id": 14410,
+                        "_choice_key": ckey,
+                        "kind": "interaction",
+                        "name": "terrain-gohere",
+                        "display_name": f"Walk Over to {req_obj.title()}",
+                        "target_type": "object",
+                        "class": "GoHereSuperInteraction",
+                        "tags": [req_obj],
+                        "_target_object_tag": req_obj,
+                        "action_type": "walk_to_object",
+                        "source": "vanilla:curated",
+                    })
+                    walk_obj_added += 1
+                    if walk_obj_added >= 2:
+                        break
+
         def _append_live_objects(max_live: int) -> None:
             live_added = 0
             for obj in nearby_sorted:
@@ -1397,6 +1480,31 @@ class RoleplayHarness:
         target_type = str(hit.get("target_type") or "")
         if target_type == "self":
             return payload
+        if hit.get("action_type") == "walk_to_object":
+            payload["affordance_id"] = 14410
+            payload["action_type"] = "walk_to_object"
+            if hit.get("_target_object_id") is not None:
+                payload["target_object_id"] = int(hit["_target_object_id"])
+            elif hit.get("_target_object_tag"):
+                payload["target_object_tag"] = str(hit["_target_object_tag"]).lower()
+            else:
+                matched_obj_id = RoleplayHarness._match_scene_object_id(
+                    hit, list(scene.get("nearby_objects") or [])
+                )
+                if matched_obj_id is not None:
+                    payload["target_object_id"] = int(matched_obj_id)
+                else:
+                    clean_tags = [
+                        str(t).lower()
+                        for t in (hit.get("tags") or [])
+                        if str(t).strip()
+                        and not str(t).strip().isdigit()
+                        and str(t).strip().lower() not in _NON_OBJECT_TAG_STOP_WORDS
+                    ]
+                    payload["target_object_tag"] = (
+                        clean_tags[0] if clean_tags else str(hit.get("display_name") or "").lower()
+                    )
+            return payload
         if target_type == "object":
             if hit.get("_target_object_id") is not None:
                 payload["target_object_id"] = int(hit["_target_object_id"])
@@ -1474,7 +1582,14 @@ class RoleplayHarness:
                 has_partner=has_partner,
             )
             interactions = (await self._filter_live_valid_interactions(interactions))[:25]
-            inter_by_key = {f"id_{int(h['id'])}": h for h in interactions}
+            inter_by_key: dict[str, dict[str, Any]] = {}
+            inter_options: dict[str, str] = {}
+            for h in interactions:
+                ckey = str(h.get("_choice_key") or f"id_{int(h['id'])}")
+                if ckey in inter_by_key:
+                    continue
+                inter_by_key[ckey] = h
+                inter_options[ckey] = f"{h['display_name']} ({h['name']}, target={h['target_type']})"
             buff_by_key = {f"id_{int(b['id'])}": b for b in buffs}
 
             state = {
@@ -1501,10 +1616,6 @@ class RoleplayHarness:
                 },
             }
 
-            inter_options = {
-                f"id_{int(h['id'])}": f"{h['display_name']} ({h['name']}, target={h['target_type']})"
-                for h in interactions
-            }
             buff_options = {
                 f"id_{int(b['id'])}": f"{b['display_name']} ({b['name']})"
                 for b in buffs

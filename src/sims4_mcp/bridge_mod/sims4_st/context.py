@@ -390,11 +390,16 @@ def _nearby_objects(actor_sim, radius=16.0, limit=25):
         import services
         origin = actor_sim.position
         surface = actor_sim.routing_surface
+        _ignored_objs = ("attractorpoint", "default_jig", "func_jig", "func_spawner", "social_jig")
         for obj in list(services.object_manager().values()):
             if getattr(obj, "is_sim", False):
                 continue
             pos = getattr(obj, "position", None)
             if pos is None:
+                continue
+            oname = _object_name(obj)
+            oname_low = oname.lower()
+            if any(bad in oname_low for bad in _ignored_objs):
                 continue
             dx = pos.x - origin.x
             dz = pos.z - origin.z
@@ -406,6 +411,8 @@ def _nearby_objects(actor_sim, radius=16.0, limit=25):
                 tags = _prioritize_tags(obj.get_tags() or (), limit=10)
             except Exception:
                 pass
+            if any(bad in t for t in tags for bad in _ignored_objs):
+                continue
             affs = _sample_object_affordances(obj, limit=6)
             is_interactive = (
                 bool(affs)
@@ -416,7 +423,7 @@ def _nearby_objects(actor_sim, radius=16.0, limit=25):
             objs.append({
                 "object_id": int(getattr(obj, "id", 0) or 0),
                 "definition_id": int(getattr(getattr(obj, "definition", None), "id", 0) or 0),
-                "name": _object_name(obj),
+                "name": oname,
                 "tags": tags,
                 "affordances": affs,
                 "distance": round(dist, 2),
