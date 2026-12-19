@@ -2793,5 +2793,273 @@ def test_complete_autonomy_suppression_hooks_and_sweeps(monkeypatch):
         exec_mod._uninstall_autonomy_component_hooks(AutonomyComponent)
 
 
+def test_forced_mixer_bypasses_execute_time_tests_clears_lockout_and_validates_host_si(monkeypatch):
+    import enum
+    import functools
+    import sys
+    import types
+
+    from sims4_mcp.bridge_mod.sims4_st import context as ctx_mod
+    from sims4_mcp.bridge_mod.sims4_st import executor as exec_mod
+
+    exec_mod._SOCIAL_INDEX_CACHE.update({"mgr_id": None, "size": -1, "items": []})
+
+    logged_info = []
+    logged_warn = []
+    monkeypatch.setattr(exec_mod, "log_info", lambda msg: logged_info.append(msg))
+    monkeypatch.setattr(exec_mod, "log_warn", lambda msg: logged_warn.append(msg))
+
+    class FinishingType(enum.Enum):
+        NATURAL = 1
+        FAILED_TESTS = 2
+
+    class TestResult:
+        TRUE = None
+
+        def __init__(self, result, reason=""):
+            self.result = bool(result)
+            self.reason = reason
+
+        def __bool__(self):
+            return self.result
+
+    TestResult.TRUE = TestResult(True)
+
+    class ExecuteResult:
+        def __init__(self, result, interaction=None, test_result=None):
+            self.result = bool(result)
+            self.interaction = interaction
+            self.test_result = test_result
+
+        def __bool__(self):
+            return self.result
+
+    class FlexMethod:
+        def __init__(self, func):
+            self._func = func
+
+        def __get__(self, inst, owner):
+            return functools.partial(self._func, owner, inst)
+
+    class FakeSocialGroup(set):
+        def __init__(self, members):
+            super().__init__(members)
+            self._mixer_lock_out_registry = {}
+
+    class FakeMixerInteraction:
+        def __init__(self, affordance, sim, target, super_interaction=None):
+            self.affordance = affordance
+            self.sim = sim
+            self.target = target
+            self.super_interaction = super_interaction
+            self.is_finishing = False
+            self.is_super = False
+            self.finishing_type = None
+            self.cancel_reason_msg = None
+            self._finish_callbacks = []
+
+        @FlexMethod
+        def test(cls, inst, skip_safe_tests=False, **kwargs):
+            return TestResult(False, "middlescore_gate_failed")
+
+        def register_on_finishing_callback(self, cb):
+            self._finish_callbacks.append(cb)
+
+        def trigger_finish(self, finishing_type, cancel_reason_msg=""):
+            self.finishing_type = finishing_type
+            self.cancel_reason_msg = cancel_reason_msg
+            for cb in list(self._finish_callbacks):
+                cb(self)
+
+    class FakeHostSI:
+        def __init__(self, affordance, target, social_group=None, is_super=True, is_finishing=False, is_running=True):
+            self.affordance = affordance
+            self.target = target
+            self.target_sim = target
+            self.social_group = social_group
+            self.is_super = is_super
+            self.is_finishing = is_finishing
+            self.is_running = is_running
+
+    class FakeSim:
+        def __init__(self, sim_id):
+            self.sim_id = sim_id
+            self.is_sim = True
+            self.running_sis = []
+            self.pushed_supers = []
+
+        def get_all_running_and_queued_interactions(self):
+            return list(self.running_sis)
+
+        def push_super_affordance(self, aff, target, _ctx):
+            self.pushed_supers.append((aff, target))
+            si = FakeHostSI(aff, target, social_group=None, is_super=True, is_running=False)
+            self.running_sis.append(si)
+            return ExecuteResult(True, interaction=si)
+
+    class FakeRelTracker:
+        def __init__(self):
+            self.bits = set()
+
+        def has_bit(self, tid, bit):
+            return (tid, bit) in self.bits
+
+        def add_relationship_bit(self, tid, bit):
+            self.bits.add((tid, bit))
+
+    class FakeSimInfo:
+        def __init__(self, sim_id, sim_obj):
+            self.sim_id = sim_id
+            self.age = types.SimpleNamespace(name="YOUNGADULT")
+            self._sim_obj = sim_obj
+            self.relationship_tracker = FakeRelTracker()
+
+        def get_sim_instance(self):
+            return self._sim_obj
+
+    aff_chat = type("sim_Chat", (), {"guid64": 13998, "is_super": True, "cheat": False, "debug": False})
+    aff_hug = type(
+        "mixer_social_Hug_Friendly_Middlescore_NoMoodTest",
+        (),
+        {"guid64": 316225, "is_super": False, "cheat": False, "debug": False},
+    )
+
+    sim_a = FakeSim(1001)
+    sim_b = FakeSim(2001)
+    info_a = FakeSimInfo(1001, sim_a)
+    info_b = FakeSimInfo(2001, sim_b)
+
+    sg = FakeSocialGroup({sim_a, sim_b})
+    sg._mixer_lock_out_registry[aff_hug] = object()
+
+    bad_mixer_si = FakeHostSI(aff_hug, sim_b, social_group=sg, is_super=False, is_finishing=False, is_running=True)
+    bad_finishing_si = FakeHostSI(aff_chat, sim_b, social_group=sg, is_super=True, is_finishing=True, is_running=True)
+    bad_transition_si = FakeHostSI(aff_chat, sim_b, social_group=None, is_super=True, is_finishing=False, is_running=True)
+    good_host_si = FakeHostSI(aff_chat, sim_b, social_group=sg, is_super=True, is_finishing=False, is_running=True)
+
+    # 4. _find_host_social_si skips mixer, finishing SI, and social_group=None SI
+    sim_a.running_sis = [bad_mixer_si, bad_finishing_si, bad_transition_si]
+    assert exec_mod._find_host_social_si(sim_a, sim_b, require_running=True) is None
+
+    sim_a.running_sis = [bad_mixer_si, bad_finishing_si, bad_transition_si, good_host_si]
+    assert exec_mod._find_host_social_si(sim_a, sim_b, require_running=True) is good_host_si
+
+    aop_records = []
+    created_interactions = []
+
+    class FakeAOP:
+        def __init__(self, affordance, target, sa, si, **kwargs):
+            self.affordance = affordance
+            self.target = target
+            self.sa = sa
+            self.si = si
+            self.kwargs = dict(kwargs)
+            aop_records.append(self)
+
+        def test_and_execute(self, _ctx):
+            return ExecuteResult(False, test_result=TestResult(False, "middlescore_gate_failed"))
+
+        def execute(self, ctx):
+            inst = FakeMixerInteraction(self.affordance, ctx.sim, self.target, super_interaction=self.si)
+            created_interactions.append(inst)
+            return ExecuteResult(True, interaction=inst)
+
+    class FakeMgr:
+        def __init__(self, mapping):
+            self.types = dict(mapping)
+
+        def get(self, k):
+            return self.types.get(k)
+
+    sim_mgr = FakeMgr({1001: info_a, 2001: info_b})
+    inter_mgr = FakeMgr({13998: aff_chat, 316225: aff_hug})
+    bit_mgr = FakeMgr({ctx_mod.BIT_HAS_MET: object()})
+
+    services_mod = types.ModuleType("services")
+    services_mod.sim_info_manager = lambda: sim_mgr
+    services_mod.get_instance_manager = lambda t: inter_mgr if t == 1 else bit_mgr
+
+    class FakeInteractionContext:
+        SOURCE_SCRIPT = 4
+        SOURCE_SCRIPT_WITH_USER_INTENT = 10
+
+        def __init__(self, s, src, pri, insert_strategy=None):
+            self.sim = s
+            self.source = src
+            self.priority = pri
+            self.insert_strategy = insert_strategy
+
+    mods = {
+        "services": services_mod,
+        "sims4": types.ModuleType("sims4"),
+        "sims4.resources": types.SimpleNamespace(Types=types.SimpleNamespace(INTERACTION=1, RELATIONSHIP_BIT=2)),
+        "event_testing": types.ModuleType("event_testing"),
+        "event_testing.results": types.SimpleNamespace(TestResult=TestResult),
+        "interactions": types.ModuleType("interactions"),
+        "interactions.aop": types.SimpleNamespace(AffordanceObjectPair=FakeAOP),
+        "interactions.context": types.SimpleNamespace(
+            InteractionContext=FakeInteractionContext,
+            QueueInsertStrategy=types.SimpleNamespace(NEXT=1, FIRST=2, LAST=0),
+        ),
+        "interactions.priority": types.SimpleNamespace(Priority=types.SimpleNamespace(Low=1, High=2, Critical=3)),
+    }
+    for k, v in mods.items():
+        monkeypatch.setitem(sys.modules, k, v)
+
+    # 1 & 2. Execute-time bypass, lockout cleared, and force_reason surfaced
+    res = exec_mod.execute_sim_actions([
+        {"sim_id": 1001, "affordance_id": 316225, "target_sim_id": 2001, "intent": "hug"},
+    ])
+    item = res["results"][0]
+    assert item["status"] == "mixer_forced"
+    assert item["affordance_id"] == 316225
+    assert item["force_reason"] == "middlescore_gate_failed"
+    assert aff_hug not in sg._mixer_lock_out_registry
+
+    forced_aop = aop_records[-1]
+    assert forced_aop.kwargs.get("skip_safe_tests") is True
+    assert forced_aop.kwargs.get("skip_test_on_execute") is True
+
+    inst = created_interactions[-1]
+    # Execute-time queue test passes for this forced instance
+    assert bool(inst.test(skip_safe_tests=True)) is True
+
+    # Class / other instances are NOT mutated
+    fresh_inst = FakeMixerInteraction(aff_hug, sim_a, sim_b, super_interaction=good_host_si)
+    assert bool(fresh_inst.test(skip_safe_tests=True)) is False
+    assert bool(FakeMixerInteraction.test(skip_safe_tests=True)) is False
+
+    # Finishing states still fail the per-instance test
+    inst.is_finishing = True
+    assert bool(inst.test(skip_safe_tests=True)) is False
+    inst.is_finishing = False
+    good_host_si.is_finishing = True
+    assert bool(inst.test(skip_safe_tests=True)) is False
+    good_host_si.is_finishing = False
+    assert bool(inst.test(skip_safe_tests=True)) is True
+
+    # 5. Cancel diagnostics warn on FAILED_TESTS and stay quiet on NATURAL
+    logged_warn.clear()
+    inst.trigger_finish(FinishingType.NATURAL)
+    assert logged_warn == []
+    inst.trigger_finish(FinishingType.FAILED_TESTS, cancel_reason_msg="Failed tests")
+    assert len(logged_warn) == 1
+    assert "FAILED_TESTS" in logged_warn[0]
+    assert "mixer_social_Hug_Friendly_Middlescore_NoMoodTest" in logged_warn[0]
+
+    # 3. Native AOP without host SI passes push_super_on_prepare=True
+    aop_records.clear()
+    ctx = sys.modules["interactions.context"].InteractionContext(sim_a, 10, 2)
+    ok_nat, nat_status, _nat_err = exec_mod._try_native_social_mixer_aop(
+        aff_hug, sim_b, aff_chat, ctx, allow_force_execute=True
+    )
+    assert ok_nat is True
+    assert nat_status == "mixer_forced"
+    assert aop_records[0].kwargs.get("push_super_on_prepare") is True
+    assert aop_records[0].kwargs.get("skip_safe_tests") is True
+    assert aop_records[0].kwargs.get("skip_test_on_execute") is True
+
+
+
 
 

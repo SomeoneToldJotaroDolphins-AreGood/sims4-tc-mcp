@@ -6,6 +6,7 @@ import re
 import time
 import weakref
 
+from .config import log_info, log_warn
 from .context import BIT_HAS_MET, _object_name, _resolve_tag_name, _safe_name, _sample_object_affordances
 
 SIM_CHAT_AFFORDANCE_ID = 13998
@@ -907,12 +908,36 @@ def _find_object_for_action(sim, target_object_id=None, target_object_tag=None, 
     return best
 
 
+def _is_valid_host_super_si(si):
+    if si is None or getattr(si, "is_finishing", False):
+        return False
+    is_si_super = getattr(si, "is_super", None)
+    if is_si_super is False:
+        return False
+    aff = getattr(si, "affordance", None)
+    if is_si_super is None and aff is not None and not getattr(aff, "is_super", True):
+        return False
+    return True
+
+
+def _is_host_social_si_ready(si, target_sim):
+    if not _is_valid_host_super_si(si):
+        return False
+    sg = getattr(si, "social_group", None)
+    if sg is not None:
+        return bool(target_sim in sg)
+    if hasattr(si, "social_group"):
+        return False
+    return bool(getattr(si, "is_running", getattr(si, "running", False)))
+
+
 def _find_host_social_si(sim, target_sim, require_running=False):
     best_ready = None
     best_queued = None
     for si in list(sim.get_all_running_and_queued_interactions() or ()):
-        sg = getattr(si, "social_group", None)
-        if sg is not None and target_sim in sg:
+        if not _is_valid_host_super_si(si):
+            continue
+        if _is_host_social_si_ready(si, target_sim):
             best_ready = si
             break
         si_target = getattr(si, "target", None)
@@ -921,10 +946,7 @@ def _find_host_social_si(sim, target_sim, require_running=False):
             aff = getattr(si, "affordance", None)
             gid = int(getattr(aff, "guid64", 0) or 0)
             if gid == SIM_CHAT_AFFORDANCE_ID or "social" in type(si).__name__.lower():
-                is_run = bool(getattr(si, "is_running", getattr(si, "running", False)))
-                if is_run and best_ready is None:
-                    best_ready = si
-                elif best_queued is None:
+                if best_queued is None:
                     best_queued = si
     if require_running:
         return best_ready
@@ -966,12 +988,129 @@ def _reject_reason(res, default_reason="push_rejected"):
     return str(reason) if reason else default_reason
 
 
-def _push_mixer_on_host(host_si, affordance, target, context, allow_force_execute=False):
+def _make_aop(affordance, target, sa, si, **kwargs):
     from interactions.aop import AffordanceObjectPair
+    if kwargs:
+        try:
+            return AffordanceObjectPair(affordance, target, sa, si, **kwargs)
+        except TypeError:
+            pass
+    return AffordanceObjectPair(affordance, target, sa, si)
+
+
+def _clear_social_group_lockout(host_si, affordance):
+    sg = getattr(host_si, "social_group", None)
+    reg = getattr(sg, "_mixer_lock_out_registry", None)
+    if isinstance(reg, dict) and affordance in reg:
+        reg.pop(affordance, None)
+        return True
+    return False
+
+
+def _bypass_execute_time_tests(exec_res, affordance=None):
+    inst = getattr(exec_res, "interaction", None)
+    if inst is None:
+        return False
+    test_result_cls = None
+    true_res = True
+    try:
+        from event_testing.results import TestResult
+        test_result_cls = TestResult
+        true_res = getattr(TestResult, "TRUE", None)
+        if true_res is None:
+            true_res = TestResult(True)
+    except Exception:
+        test_result_cls = None
+        true_res = True
+
+    def _fail_result(reason):
+        if test_result_cls is not None:
+            try:
+                return test_result_cls(False, reason)
+            except Exception:
+                return False
+        return False
+
+    def _forced_test(*args, **kwargs):
+        if getattr(inst, "is_finishing", False):
+            return _fail_result("interaction_finishing")
+        if getattr(inst, "sim", None) is None:
+            return _fail_result("no_sim")
+        host_si = getattr(inst, "super_interaction", None)
+        if host_si is not None and getattr(host_si, "is_finishing", False):
+            return _fail_result("host_si_finishing")
+        return true_res
+
+    try:
+        setattr(inst, "test", _forced_test)
+        return True
+    except Exception:
+        return False
+
+
+def _attach_cancel_diagnostics(res, affordance, sim=None, target=None, forced=False, initial_reason=None):
+    inst = getattr(res, "interaction", None)
+    if inst is None:
+        return False
+    reg_cb = getattr(inst, "register_on_finishing_callback", None)
+    if not callable(reg_cb):
+        return False
+
+    sim_id = int(getattr(sim, "sim_id", 0) or 0) if sim is not None else 0
+    target_id = int(getattr(target, "sim_id", 0) or 0) if target is not None else 0
+    aff_name = str(getattr(affordance, "__name__", "") or "")
+    aff_gid = int(getattr(affordance, "guid64", 0) or 0)
+
+    def _on_finish(finished_inst):
+        finisher = getattr(finished_inst, "_finisher", None)
+        ftype = getattr(finished_inst, "finishing_type", None)
+        if ftype is None and finisher is not None:
+            ftype = getattr(finisher, "finishing_type", None)
+        if ftype is None:
+            return
+        fname = str(getattr(ftype, "name", ftype))
+        if "NATURAL" in fname.upper():
+            return
+        reason_msg = getattr(finished_inst, "cancel_reason_msg", None)
+        if not reason_msg and finisher is not None:
+            reason_msg = getattr(finisher, "cancel_reason_msg", None)
+        log_warn(
+            "mixer_finished_abnormally sim={} target={} aff={}({}) forced={} finishing_type={} cancel_reason={} initial_reject={}".format(
+                sim_id,
+                target_id,
+                aff_name,
+                aff_gid,
+                bool(forced),
+                fname,
+                reason_msg or "",
+                initial_reason or "",
+            )
+        )
+
+    try:
+        reg_cb(_on_finish)
+        return True
+    except Exception:
+        return False
+
+
+def _push_mixer_on_host(host_si, affordance, target, context, allow_force_execute=False):
     sa = getattr(host_si, "affordance", None)
-    aop = AffordanceObjectPair(affordance, target, sa, host_si)
+    aop_kwargs = {}
+    if allow_force_execute:
+        _clear_social_group_lockout(host_si, affordance)
+        aop_kwargs["skip_safe_tests"] = True
+        aop_kwargs["skip_test_on_execute"] = True
+    aop = _make_aop(affordance, target, sa, host_si, **aop_kwargs)
     res = aop.test_and_execute(context)
     if res:
+        _attach_cancel_diagnostics(
+            res,
+            affordance,
+            sim=getattr(context, "sim", None),
+            target=target,
+            forced=False,
+        )
         return True, None
     err = _reject_reason(res, "mixer_rejected")
     if allow_force_execute:
@@ -980,6 +1119,23 @@ def _push_mixer_on_host(host_si, affordance, target, context, allow_force_execut
             try:
                 exec_res = exec_fn(context)
                 if exec_res:
+                    _bypass_execute_time_tests(exec_res, affordance=affordance)
+                    _attach_cancel_diagnostics(
+                        exec_res,
+                        affordance,
+                        sim=getattr(context, "sim", None),
+                        target=target,
+                        forced=True,
+                        initial_reason=err,
+                    )
+                    log_info(
+                        "mixer_forced aff={}({}) target={} initial_reject={}".format(
+                            getattr(affordance, "__name__", ""),
+                            int(getattr(affordance, "guid64", 0) or 0),
+                            int(getattr(target, "sim_id", 0) or 0),
+                            err,
+                        )
+                    )
                     return True, None
             except Exception:
                 pass
@@ -988,6 +1144,23 @@ def _push_mixer_on_host(host_si, affordance, target, context, allow_force_execut
             try:
                 push_res = push_fn(affordance, target=target)
                 if push_res:
+                    _bypass_execute_time_tests(push_res, affordance=affordance)
+                    _attach_cancel_diagnostics(
+                        push_res,
+                        affordance,
+                        sim=getattr(context, "sim", None),
+                        target=target,
+                        forced=True,
+                        initial_reason=err,
+                    )
+                    log_info(
+                        "mixer_forced aff={}({}) target={} initial_reject={}".format(
+                            getattr(affordance, "__name__", ""),
+                            int(getattr(affordance, "guid64", 0) or 0),
+                            int(getattr(target, "sim_id", 0) or 0),
+                            err,
+                        )
+                    )
                     return True, None
             except Exception:
                 pass
@@ -997,10 +1170,20 @@ def _push_mixer_on_host(host_si, affordance, target, context, allow_force_execut
 def _try_native_social_mixer_aop(affordance, target, chat_aff, context, allow_force_execute=False):
     if chat_aff is None:
         return False, "mixer_failed", "no_social_host"
-    from interactions.aop import AffordanceObjectPair
-    aop = AffordanceObjectPair(affordance, target, chat_aff, None)
+    aop_kwargs = {"push_super_on_prepare": True}
+    if allow_force_execute:
+        aop_kwargs["skip_safe_tests"] = True
+        aop_kwargs["skip_test_on_execute"] = True
+    aop = _make_aop(affordance, target, chat_aff, None, **aop_kwargs)
     res = aop.test_and_execute(context)
     if res:
+        _attach_cancel_diagnostics(
+            res,
+            affordance,
+            sim=getattr(context, "sim", None),
+            target=target,
+            forced=False,
+        )
         return True, "mixer_queued", None
     err = _reject_reason(res, "mixer_rejected")
     if allow_force_execute:
@@ -1009,6 +1192,23 @@ def _try_native_social_mixer_aop(affordance, target, chat_aff, context, allow_fo
             try:
                 exec_res = exec_fn(context)
                 if exec_res:
+                    _bypass_execute_time_tests(exec_res, affordance=affordance)
+                    _attach_cancel_diagnostics(
+                        exec_res,
+                        affordance,
+                        sim=getattr(context, "sim", None),
+                        target=target,
+                        forced=True,
+                        initial_reason=err,
+                    )
+                    log_info(
+                        "mixer_forced aff={}({}) target={} initial_reject={}".format(
+                            getattr(affordance, "__name__", ""),
+                            int(getattr(affordance, "guid64", 0) or 0),
+                            int(getattr(target, "sim_id", 0) or 0),
+                            err,
+                        )
+                    )
                     return True, "mixer_forced", None
             except Exception:
                 pass
@@ -1291,6 +1491,14 @@ class PendingMixerQueue(object):
         for sid, entry in list(self._pending.items()):
             if now_ts >= entry["expire_ts"]:
                 self._pending.pop(sid, None)
+                log_warn(
+                    "pending_mixer_expired sim={} target={} aff={} intent={}".format(
+                        entry["sim_id"],
+                        entry["target_sim_id"],
+                        entry["affordance_id"],
+                        entry.get("intent") or "",
+                    )
+                )
                 continue
             if now_ts < entry["next_try_ts"]:
                 continue
@@ -1387,10 +1595,26 @@ class PendingMixerQueue(object):
             if pushed:
                 self._pending.pop(sid, None)
                 dispatched += 1
+                log_info(
+                    "pending_mixer_dispatched sim={} target={} aff={} attempts={}".format(
+                        entry["sim_id"],
+                        entry["target_sim_id"],
+                        entry["affordance_id"],
+                        entry["attempts"],
+                    )
+                )
             else:
                 entry["attempts"] += 1
                 if entry["attempts"] >= 6:
                     self._pending.pop(sid, None)
+                    log_warn(
+                        "pending_mixer_exhausted sim={} target={} aff={} intent={}".format(
+                            entry["sim_id"],
+                            entry["target_sim_id"],
+                            entry["affordance_id"],
+                            entry.get("intent") or "",
+                        )
+                    )
         return dispatched
 
 
@@ -1601,6 +1825,8 @@ def _dispatch_single(
     pending_mixers=None,
     intent=None,
     fallback_ids=None,
+    priority="high",
+    insert_strategy="next",
 ):
     is_super = getattr(affordance, "is_super", True)
     if kind == "mixer" or (kind == "auto" and not is_super):
@@ -1653,10 +1879,7 @@ def _dispatch_single(
             else:
                 new_host = queued_host
 
-            if new_host is not None and (
-                getattr(new_host, "social_group", None) is not None
-                or bool(getattr(new_host, "is_running", getattr(new_host, "running", False)))
-            ):
+            if new_host is not None and _is_host_social_si_ready(new_host, target):
                 try:
                     ok_mix, _ = _push_mixer_on_host(
                         new_host,
@@ -1689,6 +1912,17 @@ def _dispatch_single(
                         aff_gid,
                         intent=intent,
                         fallback_ids=fallback_ids,
+                        priority=priority,
+                        insert_strategy=insert_strategy,
+                    )
+                    log_info(
+                        "mixer_deferred sim={} target={} aff={}({}) intent={}".format(
+                            sim_id,
+                            target_id,
+                            getattr(affordance, "__name__", ""),
+                            aff_gid,
+                            intent or "",
+                        )
                     )
                     return True, "mixer_deferred", None
 
@@ -1837,10 +2071,12 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
             else:
                 target = sim
 
+        priority_name = act.get("priority", "high")
+        insert_name = act.get("insert_strategy", "next")
         context = _make_context(
             sim,
-            priority_name=act.get("priority", "high"),
-            insert_name=act.get("insert_strategy", "next"),
+            priority_name=priority_name,
+            insert_name=insert_name,
         )
 
         is_obj_target = bool(target is not None and not getattr(target, "is_sim", False))
@@ -1912,6 +2148,8 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
                 allow_force_execute=False,
                 pending_mixers=pending_mixers,
                 intent=act.get("intent"),
+                priority=priority_name,
+                insert_strategy=insert_name,
             )
             last_reason = reason
             if ok:
@@ -1956,6 +2194,8 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
                     allow_force_execute=True,
                     pending_mixers=pending_mixers,
                     intent=act.get("intent"),
+                    priority=priority_name,
+                    insert_strategy=insert_name,
                 )
                 if ok_pf:
                     dispatched_social_pairs.add(social_pair_key)
@@ -1967,6 +2207,8 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
                         "status": status_pf,
                         "fallback_used": False,
                     }
+                    if status_pf == "mixer_forced" and orig_reason:
+                        pf_entry["force_reason"] = orig_reason
                     if sim_name:
                         pf_entry["sim_name"] = sim_name
                     if target_sim_name:
@@ -2001,6 +2243,8 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
                     allow_force_execute=False,
                     pending_mixers=pending_mixers,
                     intent=act.get("intent"),
+                    priority=priority_name,
+                    insert_strategy=insert_name,
                 )
                 if ok_s:
                     dispatched_social_pairs.add(social_pair_key)
@@ -2050,6 +2294,8 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
                     allow_force_execute=True,
                     pending_mixers=pending_mixers,
                     intent=act.get("intent"),
+                    priority=priority_name,
+                    insert_strategy=insert_name,
                 )
                 if ok_f:
                     dispatched_social_pairs.add(social_pair_key)
@@ -2062,6 +2308,8 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
                         "status": status_f,
                         "fallback_used": False,
                     }
+                    if status_f == "mixer_forced" and orig_reason:
+                        res_entry["force_reason"] = orig_reason
                     if sim_name:
                         res_entry["sim_name"] = sim_name
                     if target_sim_name:
@@ -2203,5 +2451,14 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
         if is_obj_target:
             err_entry["target_object"] = _object_name(target)
             err_entry["available_affordances"] = _sample_object_affordances(target, limit=6)
+        log_warn(
+            "action_failed sim={} target_sim={} aff={}({}) reason={}".format(
+                sim_id,
+                int(target_sim_id) if has_other_target_sim else 0,
+                req_aff_name,
+                aff_id,
+                fb_reason,
+            )
+        )
         results.append(err_entry)
     return {"results": results}
