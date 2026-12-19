@@ -1642,4 +1642,132 @@ def test_stylist_isolates_eye_color_from_hair_and_matches_cream_cardigan_and_exa
     assert "2 unavailable pack part(s) skipped in other outfit categories." in joined
 
 
+def test_live_validated_installed_dlc_beats_worse_base_game_part(tmp_path, monkeypatch):
+    import asyncio
+    from sims4_mcp.roleplay import cas_generator
+
+    monkeypatch.setenv("SIMS4_CACHE_DIR", str(tmp_path / "cache"))
+    catalog.upsert_records([
+        {
+            "record": "casp",
+            "instance": 229732,
+            "name": "yfTop_EP08CardiganOversize_SolidCream",
+            "body_type": 6,
+            "age_gender": 0x2078,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:EP08",
+        },
+        {
+            "record": "casp",
+            "instance": 435084,
+            "name": "yfTop_EP18Cardigan_DiamondBeige",
+            "body_type": 6,
+            "age_gender": 0x2078,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:EP18",
+        },
+        {
+            "record": "casp",
+            "instance": 14570,
+            "name": "yfTop_Cardigan_Black",
+            "body_type": 6,
+            "age_gender": 0x2078,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+        {
+            "record": "casp",
+            "instance": 17017,
+            "name": "yfHair_LongWavy_DarkBrown",
+            "body_type": 2,
+            "age_gender": 0x2078,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+        {
+            "record": "casp",
+            "instance": 10968,
+            "name": "yfMakeupEyeColor_HazelGreen",
+            "body_type": 35,
+            "age_gender": 0x2078,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+        {
+            "record": "casp",
+            "instance": 16814,
+            "name": "yfBottom_PantsSkinny_JeansBlue",
+            "body_type": 7,
+            "age_gender": 0x2078,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+        {
+            "record": "casp",
+            "instance": 17422,
+            "name": "yfShoes_AnkleBoots_Brown",
+            "body_type": 8,
+            "age_gender": 0x2078,
+            "species": 1,
+            "show_in_ui": True,
+            "source": "vanilla:base",
+        },
+    ])
+
+    home = tmp_path / "rp_home"
+    (home / "characters").mkdir(parents=True, exist_ok=True)
+    (home / "characters" / "jane_doe.json").write_text(
+        json.dumps({
+            "spec": "chara_card_v2",
+            "spec_version": "2.0",
+            "data": {
+                "name": "Jane Doe",
+                "description": "Long wavy dark brown hair, hazel-green eyes, cozy cream cardigan over denim jeans.",
+                "tags": ["female", "young_adult"],
+                "extensions": {"sims4_st": {"age": "young_adult", "gender": "female"}},
+            },
+        }),
+        encoding="utf-8",
+    )
+    card = cards.find_character_card("jane_doe", home)
+
+    installed_bt = {
+        229732: 6,  # Owned EP08 cream cardigan
+        14570: 6,   # Base-game black cardigan (worse color match)
+        17017: 2,
+        10968: 35,
+        16814: 7,
+        17422: 8,
+    }
+
+    async def _validator(ids):
+        return {pid: installed_bt[pid] for pid in ids if pid in installed_bt}
+
+    res = asyncio.run(
+        cas_generator.auto_generate_card_look(
+            card,
+            home=home,
+            live_validator=_validator,
+            replace=True,
+        )
+    )
+    assert res["ok"] is True
+    assert res["picked_details"]["live_validated"] is True
+    assert res["cas_parts_by_slot"]["top"] == 229732
+    assert res["outfits_by_category"]["EVERYDAY"]["top"] == 229732
+    all_out_ids = {
+        int(pid)
+        for smap in res["outfits_by_category"].values()
+        for pid in smap.values()
+    }
+    assert 435084 not in all_out_ids
+
+
+
 

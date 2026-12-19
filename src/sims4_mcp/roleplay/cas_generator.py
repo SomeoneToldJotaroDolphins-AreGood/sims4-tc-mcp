@@ -259,6 +259,8 @@ def _prioritize_slot_matches(
     hits: list[dict[str, Any]],
     slot: str,
     full_text: str,
+    *,
+    prefer_base_game: bool = True,
 ) -> list[dict[str, Any]]:
     """Rank slot candidates by garment subtype, base-game preference, and keyword overlap.
 
@@ -359,7 +361,7 @@ def _prioritize_slot_matches(
             color_rank = 0
 
         overlap = len(slot_terms & blob_tokens)
-        is_non_base = 0 if _is_base_or_mod_hit(hit) else 1
+        is_non_base = (0 if _is_base_or_mod_hit(hit) else 1) if prefer_base_game else 0
         rank = (conflict, preferred, is_non_base, color_rank, -overlap, idx)
         scored.append((rank, hit))
 
@@ -423,13 +425,13 @@ def _gather_casp_candidates(
 
     for slot in _BASE_SLOTS + _CLOTHING_SLOTS:
         btype = cards.BODY_TYPE_SLOTS[slot]
-        cap = per_slot_limit * 2 if slot in _CLOTHING_SLOTS else per_slot_limit
+        cap = max(per_slot_limit * 2, 32) if slot in _CLOTHING_SLOTS else (max(per_slot_limit, 24) if slot == "hair" else per_slot_limit)
         bucket: list[dict[str, Any]] = []
         slot_terms = _extract_slot_query_terms(full_text, slot)
         slot_query = " ".join(slot_terms)
 
         if slot_query:
-            _merge_hits(bucket, _query_slot(slot_query, btype, limit=max(per_slot_limit, 16)), allowed_by_id, cap)
+            _merge_hits(bucket, _query_slot(slot_query, btype, limit=max(per_slot_limit, 24)), allowed_by_id, cap)
             if slot in ("bottom", "shoes", "top", "full_body", "hair") and has_real:
                 # Always pull matching base-game items (e.g. jeans/pants, ankle boots) before generic fallbacks
                 _merge_hits(
@@ -983,7 +985,7 @@ def _format_candidates_prompt(candidates_by_slot: dict[str, list[dict[str, Any]]
     lines: list[str] = []
     for slot, items in candidates_by_slot.items():
         lines.append(f"[{slot}]")
-        for hit in items:
+        for hit in items[:20]:
             meta = hit.get("meta") or {}
             details: list[str] = []
             if meta.get("colors"):
@@ -1133,6 +1135,14 @@ async def auto_generate_card_look(
                                 candidates_by_slot[slot] = kept[:14]
                                 for h in kept[:14]:
                                     allowed_by_id[int(h["id"])] = h
+            full_text = _full_card_text(card, style_prompt)
+            for slot, items in list(candidates_by_slot.items()):
+                candidates_by_slot[slot] = _prioritize_slot_matches(
+                    items,
+                    slot,
+                    full_text,
+                    prefer_base_game=False,
+                )
 
     if not candidates_by_slot:
         return {
