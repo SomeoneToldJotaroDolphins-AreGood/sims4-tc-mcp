@@ -111,6 +111,20 @@ RP_TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "remove_buffs": {"type": "array", "items": {"type": "integer"}},
                     "add_traits": {"type": "array", "items": {"type": "integer"}},
                     "remove_traits": {"type": "array", "items": {"type": "integer"}},
+                    "outfit_category": {
+                        "type": "string",
+                        "enum": [
+                            "EVERYDAY",
+                            "FORMAL",
+                            "ATHLETIC",
+                            "SLEEP",
+                            "PARTY",
+                            "SWIMWEAR",
+                            "HOTWEATHER",
+                            "COLDWEATHER",
+                        ],
+                        "description": "Optional Sims 4 outfit category to switch the Sim into.",
+                    },
                     "mood": {
                         "type": "string",
                         "description": (
@@ -207,6 +221,87 @@ def _has_multi_action_cue(player_text: str, decision: RouterDecision) -> bool:
     if len(decision.action_cues) >= 2:
         return True
     return bool(_MULTI_ACTION_RE.search(player_text or ""))
+
+
+_OUTFIT_CHANGE_VERB_RE = re.compile(
+    r"\b(?:"
+    r"change(?:d|s|ing)?\s+(?:into|to|(?:her|him|their|your|my)\s+(?:outfit|clothes)|out\s+of)"
+    r"|put(?:s|ting)?\s+on"
+    r"|wear(?:s|ing)?"
+    r"|switch(?:es|ed|ing)?\s+(?:into|to)"
+    r"|dress(?:ed|es|ing)?\s+(?:in|up)"
+    r"|try(?:s|ied|ing)?\s+on"
+    r"|restyle(?:d|s|ing)?"
+    r"|makeover"
+    r"|give\s+(?:her|him|them|me|you)\s+(?:a|an|some)"
+    r")\b",
+    re.IGNORECASE,
+)
+_OUTFIT_PERSONA_ACTOR_RE = re.compile(
+    r"\b(?:i|i'm|i\s+will|i'll)\s+(?:change|put|wear|switch|dress|try)\b|\bmy\s+outfit\b|\bfor\s+me\b",
+    re.IGNORECASE,
+)
+_OUTFIT_CATEGORY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("SWIMWEAR", re.compile(r"\b(?:swimwear|swimsuit|bikini|bathing\s+suit)\b", re.IGNORECASE)),
+    ("SLEEP", re.compile(r"\b(?:sleepwear|sleep\s+outfit|pajamas?|pjs|nightwear|nightgown)\b", re.IGNORECASE)),
+    ("FORMAL", re.compile(r"\b(?:formal(?:\s+wear|\s+outfit|\s+clothes)?|evening\s+(?:wear|gown)|tux(?:edo)?|gown)\b", re.IGNORECASE)),
+    ("PARTY", re.compile(r"\b(?:party\s+(?:outfit|wear|clothes|dress)|club\s+(?:outfit|wear))\b", re.IGNORECASE)),
+    ("ATHLETIC", re.compile(r"\b(?:athletic(?:\s+wear|\s+outfit|\s+clothes)?|workout(?:\s+clothes|\s+outfit)?|gym(?:\s+clothes|\s+outfit)?|sporty(?:\s+outfit)?)\b", re.IGNORECASE)),
+    ("HOTWEATHER", re.compile(r"\b(?:hot\s*weather|summer\s+(?:outfit|clothes|wear))\b", re.IGNORECASE)),
+    ("COLDWEATHER", re.compile(r"\b(?:cold\s*weather|winter\s+(?:outfit|clothes|wear))\b", re.IGNORECASE)),
+    ("EVERYDAY", re.compile(r"\b(?:everyday(?:\s+outfit|\s+clothes)?|casual(?:\s+outfit|\s+clothes)?)\b", re.IGNORECASE)),
+)
+_OUTFIT_RESTYLE_RE = re.compile(
+    r"\b(?:"
+    r"(?:more\s+)?revealing(?:\s+(?:outfit|clothes|dress|top|skirt|look))?"
+    r"|sexy(?:\s+(?:outfit|clothes|dress|top|skirt|look))?"
+    r"|skimpy(?:\s+(?:outfit|clothes|dress|top|skirt|look))?"
+    r"|sultry(?:\s+(?:outfit|clothes|dress|top|skirt|look))?"
+    r"|seductive(?:\s+(?:outfit|clothes|dress|top|skirt|look))?"
+    r"|daring(?:\s+(?:outfit|clothes|dress|top|skirt|look))?"
+    r"|provocative(?:\s+(?:outfit|clothes|dress|top|skirt|look))?"
+    r"|lingerie"
+    r"|clubwear"
+    r"|(?:goth|punk|grunge|edgy|glam)(?:\s+(?:outfit|clothes|dress|look|style))?"
+    r"|(?:black|white|red|blue|green|pink|purple|gold|silver|cream|denim|leather)\s+(?:dress|gown|skirt|top|jacket|cardigan|shorts|jeans|pants)"
+    r"|mini\s*skirt|minidress|bodycon|crop\s*top|halter\s*top|corset|camisole"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _detect_outfit_request(player_text: str) -> dict[str, Any] | None:
+    """Detect explicit in-chat outfit switch or restyle requests.
+
+    Requires an explicit change/wear/restyle verb so passive compliments
+    (e.g. 'I love your cardigan', 'nice dress') never trigger outfit edits.
+    """
+    text = (player_text or "").strip()
+    if not text:
+        return None
+    if not _OUTFIT_CHANGE_VERB_RE.search(text):
+        return None
+    # Distinguish persona vs character target; default to character card Sim
+    actor = "character"
+    if _OUTFIT_PERSONA_ACTOR_RE.search(text) and not re.search(
+        r"\b(?:you|your|her|him|them|she|he)\b",
+        text,
+        re.IGNORECASE,
+    ):
+        actor = "persona"
+
+    restyle_match = _OUTFIT_RESTYLE_RE.search(text)
+    if restyle_match:
+        snippet = restyle_match.group(0).strip()
+        if not re.search(r"\b(?:outfit|dress|gown|skirt|top|jacket|cardigan|shorts|jeans|pants|lingerie|clubwear|look)\b", snippet, re.IGNORECASE):
+            snippet = f"{snippet} outfit"
+        return {"mode": "restyle", "style_prompt": snippet, "actor": actor}
+
+    for cat_name, pat in _OUTFIT_CATEGORY_PATTERNS:
+        if pat.search(text):
+            return {"mode": "category", "outfit_category": cat_name, "actor": actor}
+
+    return None
 _NON_OBJECT_TAG_STOP_WORDS = _GENERIC_OBJ_MATCH_STOP_WORDS | frozenset({
     "actor", "target", "targetsim", "pickedsim", "normal", "invalid",
     "exit_naturally", "social_group", "ensemble", "teen", "youngadult",
@@ -2142,6 +2237,99 @@ class RoleplayHarness:
             ),
             action_coro,
         )
+
+        # Explicit in-chat outfit switch or AI look restyle
+        outfit_req = _detect_outfit_request(player_text)
+        if outfit_req is not None:
+            outfit_target_sid = p_sim_id if outfit_req.get("actor") == "persona" else c_sim_id
+            outfit_target_name = persona.name if outfit_target_sid == p_sim_id else card.name
+            if outfit_req["mode"] == "category":
+                mut_args = {
+                    "sim_id": outfit_target_sid,
+                    "outfit_category": outfit_req["outfit_category"],
+                }
+                try:
+                    mut_out = await self._run_tool("mutate_game_state", mut_args)
+                    mutations_applied.append(
+                        self._enrich_mutation_result(mut_out, mut_args, sim_names=sim_names)
+                    )
+                except Exception:  # noqa: BLE001 - outfit switch must not abort reply
+                    pass
+            elif outfit_req["mode"] == "restyle" and outfit_target_sid == c_sim_id:
+                from . import cas_generator
+
+                async def _live_validate_casp(part_ids: list[int]) -> dict[int, int] | None:
+                    if not part_ids:
+                        return None
+                    try:
+                        v_res = await self.bridge.call_async("filter_valid_casparts", {"part_ids": part_ids})
+                    except Exception:  # noqa: BLE001
+                        return None
+                    if not isinstance(v_res, dict) or not v_res.get("ok") or not v_res.get("available"):
+                        return None
+                    return {
+                        int(k): int(v)
+                        for k, v in (v_res.get("valid_body_types") or {}).items()
+                    }
+
+                try:
+                    gen_res = await cas_generator.auto_generate_card_look(
+                        card,
+                        config=self.config,
+                        llm=self.llm,
+                        home=self.home,
+                        style_prompt=str(outfit_req["style_prompt"]),
+                        replace=True,
+                        live_validator=_live_validate_casp,
+                    )
+                    if gen_res.get("ok"):
+                        bp = build_cas_blueprint(
+                            card,
+                            mode="edit_existing",
+                            target_sim_id=c_sim_id,
+                            home=self.home,
+                        )
+                        app_res = await self.bridge.call_async(
+                            "apply_sim_appearance",
+                            {
+                                "sim_id": c_sim_id,
+                                "appearance": bp.get("appearance") or {},
+                                "cas_parts_by_slot": bp.get("cas_parts_by_slot") or {},
+                                "outfits_by_category": bp.get("outfits_by_category") or {},
+                                "facial_sliders": bp.get("facial_sliders") or {},
+                                "clear_unlisted_accessories": True,
+                                "switch_to_outfit": "EVERYDAY",
+                            },
+                        )
+                        app_ok = bool(isinstance(app_res, dict) and app_res.get("ok"))
+                        mutations_applied.append({
+                            "ok": app_ok,
+                            "sim_id": c_sim_id,
+                            "sim_name": outfit_target_name,
+                            "applied": app_ok,
+                            "outfit_restyle": str(outfit_req["style_prompt"]),
+                            "outfit_category": "EVERYDAY",
+                            "applied_slots": list((app_res or {}).get("applied_cas_slots") or []) if isinstance(app_res, dict) else [],
+                            "outfits_count": len(gen_res.get("outfits_by_category") or {}),
+                        })
+                    else:
+                        mutations_applied.append({
+                            "ok": False,
+                            "sim_id": c_sim_id,
+                            "sim_name": outfit_target_name,
+                            "applied": False,
+                            "outfit_restyle": str(outfit_req["style_prompt"]),
+                            "error": str(gen_res.get("error") or "restyle_failed"),
+                        })
+                except Exception as exc:  # noqa: BLE001 - restyle must not abort reply
+                    mutations_applied.append({
+                        "ok": False,
+                        "sim_id": c_sim_id,
+                        "sim_name": outfit_target_name,
+                        "applied": False,
+                        "outfit_restyle": str(outfit_req["style_prompt"]),
+                        "error": f"{type(exc).__name__}: {exc}",
+                    })
 
         # Ambient nearby chat: when chatting without actions and Sims are within 6m
         # (only triggers when live bridge provided distance_to_actor)

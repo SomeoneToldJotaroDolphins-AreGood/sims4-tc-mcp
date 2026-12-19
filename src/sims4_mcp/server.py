@@ -1260,6 +1260,66 @@ def diagnose_bridge() -> dict:
     }
 
 
+@mcp.tool()
+def get_roleplay_history(
+    card_id: str | None = None,
+    persona_id: str | None = None,
+    limit: int = 20,
+) -> dict:
+    """Return recent roleplay chat turns and rolling memory summary (live daemon or disk fallback)."""
+    from .live_bridge.session_client import (
+        DEFAULT_BRIDGE_HOST,
+        DEFAULT_CONTROL_PORT,
+        send_control_request,
+    )
+    from .roleplay.config import load_config, resolve_home
+    from .roleplay.memory import SessionStore
+
+    home = resolve_home()
+    req_params: dict = {"limit": int(limit)}
+    if card_id:
+        req_params["card_id"] = card_id
+    if persona_id:
+        req_params["persona_id"] = persona_id
+
+    daemon_res = send_control_request(
+        "daemon.history",
+        req_params,
+        host=DEFAULT_BRIDGE_HOST,
+        port=DEFAULT_CONTROL_PORT,
+        timeout=2.0,
+    )
+    if isinstance(daemon_res, dict) and daemon_res.get("ok"):
+        cid = str(daemon_res.get("character") or card_id or "")
+        pid = str(daemon_res.get("persona") or persona_id or "")
+        mem_summary = ""
+        if cid and pid:
+            try:
+                mem_summary = SessionStore(f"{pid}__{cid}", home).load_memory().rolling_summary
+            except Exception:  # noqa: BLE001
+                mem_summary = ""
+        return {
+            **daemon_res,
+            "source": "daemon",
+            "rolling_summary": mem_summary,
+        }
+
+    cfg = load_config(home)
+    cid = str(card_id or cfg.active_character or "")
+    pid = str(persona_id or cfg.active_persona or "default")
+    store = SessionStore(f"{pid}__{cid}", home)
+    turns = store.recent_turns(int(limit))
+    mem = store.load_memory()
+    return {
+        "ok": True,
+        "source": "disk",
+        "character": cid,
+        "persona": pid,
+        "rolling_summary": mem.rolling_summary,
+        "turns": [t.model_dump() for t in turns],
+    }
+
+
 # ---------------------------------------------------------------------------
 # Resources & prompt
 # ---------------------------------------------------------------------------

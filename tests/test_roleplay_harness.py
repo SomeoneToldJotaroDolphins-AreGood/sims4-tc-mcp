@@ -1678,5 +1678,123 @@ def test_action_chaining_and_ambient_nearby_chat(tmp_path, monkeypatch):
             assert chat_calls == []
 
 
+def test_detect_outfit_request_and_in_chat_outfit_flow(tmp_path, monkeypatch):
+    from sims4_mcp import server
+    from sims4_mcp.roleplay import cas_generator
+    from sims4_mcp.roleplay.config import load_config
+    from sims4_mcp.roleplay.harness import RoleplayHarness, _detect_outfit_request
+    from sims4_mcp.roleplay.llm_client import LLMResponse
+    from sims4_mcp.roleplay.memory import SessionStore
+
+    # Positive cases
+    r1 = _detect_outfit_request("Can you change into a more revealing outfit?")
+    assert r1 == {"mode": "restyle", "style_prompt": "more revealing outfit", "actor": "character"}
+    r2 = _detect_outfit_request("Put on your swimwear")
+    assert r2 == {"mode": "category", "outfit_category": "SWIMWEAR", "actor": "character"}
+    r3 = _detect_outfit_request("Wear something more revealing")
+    assert r3 == {"mode": "restyle", "style_prompt": "more revealing outfit", "actor": "character"}
+    r4 = _detect_outfit_request("I change into formal clothes")
+    assert r4 == {"mode": "category", "outfit_category": "FORMAL", "actor": "persona"}
+
+    # Negative cases (passive compliments / unrelated actions)
+    assert _detect_outfit_request("I love your cream cardigan") is None
+    assert _detect_outfit_request("You look nice today") is None
+    assert _detect_outfit_request("I hug you") is None
+    assert _detect_outfit_request("Nice dress!") is None
+
+    # Set up harness home
+    home = tmp_path / "rp_home"
+    (home / "characters").mkdir(parents=True, exist_ok=True)
+    (home / "personas").mkdir(parents=True, exist_ok=True)
+    (home / "characters" / "jane_doe.json").write_text(
+        json.dumps({
+            "spec": "chara_card_v2",
+            "spec_version": "2.0",
+            "data": {
+                "name": "Jane Doe",
+                "description": "Warm barista with cream cardigan and jeans.",
+                "tags": ["female", "young_adult"],
+                "extensions": {"sims4_st": {"age": "young_adult", "gender": "female"}},
+            },
+        }),
+        encoding="utf-8",
+    )
+    (home / "personas" / "default.toml").write_text('name = "Nova Curious"\ndescription = "Player"\n', encoding="utf-8")
+    cfg = load_config(home)
+    cfg.active_profile = "dry_run"
+    cfg.active_character = "jane_doe"
+    cfg.active_persona = "default"
+
+    class _NoToolLLM:
+        async def chat(self, provider, tier, messages, tools=None, response_format=None):
+            return LLMResponse(content="Sure thing!", model=tier.model, provider=tier.provider)
+
+    calls: list[tuple[str, dict]] = []
+
+    class _OutfitBridge:
+        async def call_async(self, method, params=None, timeout=15.0):
+            calls.append((method, dict(params or {})))
+            if method == "get_scene_context":
+                return {
+                    "ok": True, "lot": {"name": "Home"},
+                    "sims": [
+                        {"sim_id": 1001, "name": "Nova Curious", "mood": "Fine", "instanced": True},
+                        {"sim_id": 2001, "name": "Jane Doe", "mood": "Fine", "instanced": True},
+                    ],
+                    "nearby_objects": [], "adapters": [],
+                }
+            if method == "mutate_game_state":
+                return {"ok": True, "applied": True, "sim_id": params["sim_id"], "outfit_category": params.get("outfit_category")}
+            if method == "apply_sim_appearance":
+                return {"ok": True, "applied_cas_slots": ["top", "bottom", "shoes"]}
+            if method == "filter_valid_casparts":
+                return {"ok": True, "available": False}
+            return {"ok": True}
+
+    h = RoleplayHarness(cfg, _OutfitBridge(), home=home, llm=_NoToolLLM())
+
+    # 1. Category switch via chat
+    res_cat = asyncio.run(h.process_turn("Put on your swimwear", actor_sim_id=1001, target_sim_id=2001, suppress_game_reply=True))
+    mut_calls = [p for m, p in calls if m == "mutate_game_state"]
+    assert any(p.get("outfit_category") == "SWIMWEAR" and p.get("sim_id") == 2001 for p in mut_calls)
+    assert any(m.get("outfit_category") == "SWIMWEAR" for m in res_cat.mutations_applied)
+
+    # 2. Restyle via chat triggers auto_generate_card_look + apply_sim_appearance
+    gen_args: list[dict] = []
+
+    async def _fake_gen(card, **kw):
+        gen_args.append({"card_id": card.card_id, **kw})
+        return {
+            "ok": True,
+            "card_id": card.card_id,
+            "outfits_by_category": {"EVERYDAY": {"top": 46574}},
+        }
+
+    monkeypatch.setattr(cas_generator, "auto_generate_card_look", _fake_gen)
+    calls.clear()
+    res_restyle = asyncio.run(h.process_turn("Change into a more revealing outfit", actor_sim_id=1001, target_sim_id=2001, suppress_game_reply=True))
+    assert len(gen_args) == 1
+    assert gen_args[0]["style_prompt"] == "more revealing outfit"
+    app_calls = [p for m, p in calls if m == "apply_sim_appearance"]
+    assert len(app_calls) == 1
+    assert app_calls[0]["switch_to_outfit"] == "EVERYDAY"
+    assert any(m.get("outfit_restyle") == "more revealing outfit" for m in res_restyle.mutations_applied)
+
+    # 3. server.get_roleplay_history disk fallback
+    monkeypatch.setattr("sims4_mcp.roleplay.config.resolve_home", lambda _h=None: home)
+    monkeypatch.setattr("sims4_mcp.roleplay.config.load_config", lambda _h=None: cfg)
+    monkeypatch.setattr(
+        "sims4_mcp.live_bridge.session_client.send_control_request",
+        lambda *_a, **_kw: {"ok": False, "error": "unreachable"},
+    )
+    mem = SessionStore("default__jane_doe", home).load_memory()
+    assert mem is not None
+    hist = server.get_roleplay_history(limit=10)
+    assert hist["ok"] is True
+    assert hist["source"] == "disk"
+    assert hist["character"] == "jane_doe"
+    assert len(hist["turns"]) >= 2
+
+
 
 

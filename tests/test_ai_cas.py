@@ -1769,5 +1769,160 @@ def test_live_validated_installed_dlc_beats_worse_base_game_part(tmp_path, monke
     assert 435084 not in all_out_ids
 
 
+def test_style_prompt_more_revealing_overrides_card_default_clothing(tmp_path, monkeypatch):
+    from sims4_mcp.roleplay import cas_generator
+    from sims4_mcp.roleplay.config import load_config
+    from sims4_mcp.roleplay.llm_client import LLMResponse
+
+    monkeypatch.setenv("SIMS4_CACHE_DIR", str(tmp_path / "cache"))
+    catalog.upsert_records([
+        # Shared head slots matching Jane Doe
+        {"record": "casp", "instance": 17017, "name": "yfHair_LongWavy_DarkBrown", "body_type": 2, "age_gender": 0x2078, "species": 1, "show_in_ui": True, "source": "vanilla:base"},
+        {"record": "casp", "instance": 10968, "name": "yfMakeupEyeColor_HazelGreen", "body_type": 35, "age_gender": 0x2078, "species": 1, "show_in_ui": True, "source": "vanilla:base"},
+        {"record": "casp", "instance": 11541, "name": "yfEyebrows_Natural_DarkBrown", "body_type": 34, "age_gender": 0x2078, "species": 1, "show_in_ui": True, "source": "vanilla:base"},
+        # Conservative defaults matching Jane Doe card
+        {"record": "casp", "instance": 49592, "name": "yfTop_CardiganRolled_Cream", "body_type": 6, "age_gender": 0x2078, "species": 1, "show_in_ui": True, "source": "vanilla:base"},
+        {"record": "casp", "instance": 16814, "name": "yfBottom_PantsSkinny_JeansBlue", "body_type": 7, "age_gender": 0x2078, "species": 1, "show_in_ui": True, "source": "vanilla:base"},
+        {"record": "casp", "instance": 17422, "name": "yfShoes_AnkleBoots_Brown", "body_type": 8, "age_gender": 0x2078, "species": 1, "show_in_ui": True, "source": "vanilla:base"},
+        # Revealing parts (with empty outfit_categories like retail CASPs)
+        {"record": "casp", "instance": 46574, "name": "yfTop_TankHalterV_SolidBlack", "body_type": 6, "age_gender": 0x2078, "species": 1, "show_in_ui": True, "source": "vanilla:base"},
+        {"record": "casp", "instance": 177814, "name": "yfTop_SP13CamisoleCrop_SolidBlack", "body_type": 6, "age_gender": 0x2078, "species": 1, "show_in_ui": True, "source": "vanilla:SP13"},
+        {"record": "casp", "instance": 31829, "name": "yfBottom_SkirtPleatedMini_Black", "body_type": 7, "age_gender": 0x2078, "species": 1, "show_in_ui": True, "source": "vanilla:base"},
+        {"record": "casp", "instance": 22001, "name": "yfShoes_HighHeels_Black", "body_type": 8, "age_gender": 0x2078, "species": 1, "show_in_ui": True, "source": "vanilla:base"},
+        {"record": "casp", "instance": 421634, "name": "yfBody_EP16Lingerie_SolidPlum", "body_type": 5, "age_gender": 0x2078, "species": 1, "show_in_ui": True, "source": "vanilla:EP16"},
+        # Category fallback items (all with empty outfit_categories)
+        {"record": "casp", "instance": 46412, "name": "yfBody_DressGown_FormalBlack", "body_type": 5, "age_gender": 0x2078, "species": 1, "show_in_ui": True, "source": "vanilla:base"},
+        {"record": "casp", "instance": 502157, "name": "yfTop_EP20SportBraHalter_SolidBlack", "body_type": 6, "age_gender": 0x2078, "species": 1, "show_in_ui": True, "source": "vanilla:EP20"},
+        {"record": "casp", "instance": 33001, "name": "yfBottom_Leggings_Black", "body_type": 7, "age_gender": 0x2078, "species": 1, "show_in_ui": True, "source": "vanilla:base"},
+        {"record": "casp", "instance": 33002, "name": "yfShoes_Sneakers_White", "body_type": 8, "age_gender": 0x2078, "species": 1, "show_in_ui": True, "source": "vanilla:base"},
+        {"record": "casp", "instance": 420298, "name": "yfTop_SwimBikiniBandeau_SolidBrown", "body_type": 6, "age_gender": 0x2078, "species": 1, "show_in_ui": True, "source": "vanilla:base"},
+        {"record": "casp", "instance": 420119, "name": "yfBottom_SwimBikiniBandeau_SolidBrown", "body_type": 7, "age_gender": 0x2078, "species": 1, "show_in_ui": True, "source": "vanilla:base"},
+        {"record": "casp", "instance": 34001, "name": "yfShoes_Sandals_Black", "body_type": 8, "age_gender": 0x2078, "species": 1, "show_in_ui": True, "source": "vanilla:base"},
+    ])
+
+    home = tmp_path / "rp_home"
+    (home / "characters").mkdir(parents=True, exist_ok=True)
+    (home / "characters" / "jane_doe.json").write_text(
+        json.dumps({
+            "spec": "chara_card_v2",
+            "spec_version": "2.0",
+            "data": {
+                "name": "Jane Doe",
+                "description": (
+                    "Jane is a warm, perceptive coffee-shop regular with long wavy dark brown hair, "
+                    "hazel-green eyes, and a cozy cream cardigan over denim jeans."
+                ),
+                "personality": "Cheerful, witty, slightly romantic",
+                "tags": ["female", "young_adult", "cozy_casual"],
+            },
+        }),
+        encoding="utf-8",
+    )
+    (home / "characters" / "jane_doe.sims4.json").write_text(
+        json.dumps({
+            "age": "young_adult",
+            "gender": "female",
+            "appearance_tags": [
+                "long wavy brown hair",
+                "hazel green eyes",
+                "cream cardigan",
+                "denim jeans",
+                "ankle boots",
+            ],
+        }),
+        encoding="utf-8",
+    )
+    card = cards.find_character_card("jane_doe", home)
+
+    # 1. Empty style_prompt keeps Jane Doe's default cardigan + jeans + ankle boots
+    res_default = asyncio.run(cas_generator.auto_generate_card_look(card, home=home, replace=True))
+    assert res_default["ok"] is True
+    assert res_default["cas_parts_by_slot"]["top"] == 49592
+    assert res_default["cas_parts_by_slot"]["bottom"] == 16814
+    assert res_default["cas_parts_by_slot"]["shoes"] == 17422
+
+    # 2. "more revealing outfit" overrides clothing while keeping hair & eyes, and populates all 8 outfits
+    seen_system_prompts: list[str] = []
+
+    class _PartialStylistLLM:
+        async def chat(self, provider, tier, messages, tools=None, response_format=None):
+            seen_system_prompts.append(messages[0]["content"])
+            # Deliberately return only 4 outfits to verify backfill to all 8 categories
+            payload = {
+                "notes": "More revealing look",
+                "skin_tone": 12122,
+                "skin_tone_val_shift": 0.0,
+                "physique": "0.0,0.2",
+                "cas_parts_by_slot": {
+                    "hair": 17017,
+                    "eyes": 10968,
+                    "eyebrows": 11541,
+                    "top": 46574,
+                    "bottom": 31829,
+                    "shoes": 22001,
+                },
+                "outfits_by_category": {
+                    "EVERYDAY": {"hair": 17017, "eyes": 10968, "eyebrows": 11541, "top": 46574, "bottom": 31829, "shoes": 22001},
+                    "FORMAL": {"hair": 17017, "eyes": 10968, "eyebrows": 11541, "full_body": 46412, "shoes": 22001},
+                    "PARTY": {"hair": 17017, "eyes": 10968, "eyebrows": 11541, "top": 177814, "bottom": 31829, "shoes": 22001},
+                    "HOTWEATHER": {"hair": 17017, "eyes": 10968, "eyebrows": 11541, "top": 46574, "bottom": 31829, "shoes": 34001},
+                },
+            }
+            return LLMResponse(content=json.dumps(payload), model="mock-stylist", provider="mock")
+
+    cfg = load_config(home)
+    cfg.active_profile = "openrouter_balanced"
+    live_valid_ids = {
+        17017: 2, 10968: 35, 11541: 34,
+        49592: 6, 16814: 7, 17422: 8,
+        46574: 6, 177814: 6, 31829: 7, 22001: 8, 421634: 5,
+        46412: 5, 502157: 6, 33001: 7, 33002: 8, 420298: 6, 420119: 7, 34001: 8,
+    }
+
+    async def _validator(ids):
+        return {pid: live_valid_ids[pid] for pid in ids if pid in live_valid_ids}
+
+    res_rev = asyncio.run(
+        cas_generator.auto_generate_card_look(
+            card,
+            config=cfg,
+            llm=_PartialStylistLLM(),
+            home=home,
+            style_prompt="more revealing outfit",
+            replace=True,
+            live_validator=_validator,
+        )
+    )
+    assert res_rev["ok"] is True
+    assert res_rev["cas_parts_by_slot"]["hair"] == 17017
+    assert res_rev["cas_parts_by_slot"]["eyes"] == 10968
+    assert res_rev["cas_parts_by_slot"]["top"] in (46574, 177814, 502157)
+    assert res_rev["cas_parts_by_slot"]["bottom"] == 31829
+    assert res_rev["cas_parts_by_slot"]["shoes"] in (22001, 34001)
+    assert seen_system_prompts
+    assert "PRIORITY OVERRIDE" in seen_system_prompts[0]
+    assert "NEVER a Skirt or SkirtMiniDenim" not in seen_system_prompts[0]
+    expected_cats = {"EVERYDAY", "FORMAL", "ATHLETIC", "SLEEP", "PARTY", "SWIMWEAR", "HOTWEATHER", "COLDWEATHER"}
+    assert set(res_rev["outfits_by_category"].keys()) == expected_cats
+
+    # 3. Heuristic (dry_run) revealing selection also picks revealing parts and all 8 categories
+    res_heur = asyncio.run(
+        cas_generator.auto_generate_card_look(
+            card,
+            home=home,
+            style_prompt="more revealing outfit",
+            replace=True,
+            live_validator=_validator,
+        )
+    )
+    assert res_heur["ok"] is True
+    assert res_heur["cas_parts_by_slot"]["hair"] == 17017
+    assert res_heur["cas_parts_by_slot"]["eyes"] == 10968
+    assert res_heur["cas_parts_by_slot"]["top"] != 49592
+    assert res_heur["cas_parts_by_slot"]["bottom"] != 16814
+    assert res_heur["cas_parts_by_slot"]["shoes"] != 17422
+    assert set(res_heur["outfits_by_category"].keys()) == expected_cats
+
+
 
 

@@ -177,12 +177,22 @@ def heuristic_classify(player_text: str, scene_context: dict | None = None) -> R
             emotional_intensity=3.0,
             reasoning="heuristic emotional milestone",
         )
-    if any(w in lower for w in ("spawn sim", "create sim", "generate sim", "makeover")):
+    if any(
+        w in lower
+        for w in (
+            "spawn sim", "create sim", "generate sim", "makeover",
+            "change outfit", "change into", "more revealing outfit",
+            "new outfit", "put on a", "wear something", "wear a",
+            "switch outfit", "swimwear", "bikini", "pajamas",
+            "sleepwear", "formal outfit", "party outfit", "athletic outfit",
+        )
+    ):
         return RouterDecision(
             interaction_type="cas_request",
             recommended_tier="standard",
             needs_catalog_lookup=True,
             needs_action=True,
+            needs_state_mutation=True,
             action_cues=cues,
             reasoning="heuristic CAS request",
         )

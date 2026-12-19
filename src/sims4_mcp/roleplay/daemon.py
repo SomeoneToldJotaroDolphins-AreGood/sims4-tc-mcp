@@ -448,22 +448,28 @@ class RoleplayDaemon:
                     for k, v in (v_res.get("valid_body_types") or {}).items()
                 }
 
+            style_prompt = str(params.get("style_prompt") or "")
             res = await cas_generator.auto_generate_card_look(
                 card,
                 config=self.config,
                 llm=self.harness.llm,
                 home=self.home,
-                style_prompt=str(params.get("style_prompt") or ""),
+                style_prompt=style_prompt,
                 replace=bool(params.get("replace", False)),
                 live_validator=_live_validate if self.hub.is_connected else None,
             )
             if not res.get("ok"):
                 self._log(
                     f"daemon.auto_generate_look failed card_id={card.card_id} "
+                    f"style_prompt={style_prompt[:80]!r} "
                     f"error={res.get('error')} msg={res.get('message', '')}"
                 )
                 return res
-            apply_sid = int(params.get("apply_to_sim_id") or 0)
+            raw_apply_sid = params.get("apply_to_sim_id")
+            if raw_apply_sid is None and self.hub.is_connected:
+                apply_sid = int(self.harness.get_bound_sim_id(card.card_id) or 0)
+            else:
+                apply_sid = int(raw_apply_sid or 0)
             if apply_sid and self.hub.is_connected:
                 bp = build_cas_blueprint(card, mode="edit_existing", target_sim_id=apply_sid, home=self.home)
                 rpc_payload: dict[str, Any] = {
@@ -480,6 +486,7 @@ class RoleplayDaemon:
             picked = res.get("picked_details") or {}
             self._log(
                 f"daemon.auto_generate_look ok card_id={card.card_id} "
+                f"style_prompt={style_prompt[:80]!r} apply_sid={apply_sid} "
                 f"llm={res.get('used_llm')} model={res.get('model_used')} "
                 f"live_val={picked.get('live_validated')} "
                 f"skin={(picked.get('skin_tone') or {}).get('id')} "
