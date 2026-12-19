@@ -3,7 +3,7 @@
 
 import base64
 
-from .config import log_warn
+from .config import log_info, log_warn
 from .context import BIT_HAS_MET, TRACK_FRIENDSHIP, TRACK_ROMANCE
 from .executor import _ensure_has_met, _ensure_visit_situation
 
@@ -1074,6 +1074,15 @@ def apply_sim_appearance_rpc(params):
         except Exception as exc:
             warnings.append("switch_to_outfit: {}".format(exc))
 
+    log_info(
+        "apply_sim_appearance sim={} fields={} slots={} outfits={} warnings={}".format(
+            int(sim_info.sim_id),
+            applied_fields,
+            applied_slots,
+            list(applied_outfits.keys()) if isinstance(applied_outfits, dict) else [],
+            warnings[:5],
+        )
+    )
     return {
         "ok": True,
         "sim_id": int(sim_info.sim_id),
@@ -1106,7 +1115,16 @@ def open_sim_in_cas(params):
 
     full_edit = bool(params.get("full_edit", True))
 
-    def _run_cmd(cmd_str):
+    def _run_server_cmd(cmd_str):
+        exec_fn = getattr(sims4.commands, "execute", None)
+        if callable(exec_fn):
+            exec_fn(cmd_str, client_id)
+            return
+        client_cheat = getattr(sims4.commands, "client_cheat", None)
+        if callable(client_cheat):
+            client_cheat(cmd_str, client_id)
+
+    def _run_client_cmd(cmd_str):
         client_cheat = getattr(sims4.commands, "client_cheat", None)
         if callable(client_cheat):
             client_cheat(cmd_str, client_id)
@@ -1115,18 +1133,42 @@ def open_sim_in_cas(params):
         if callable(exec_fn):
             exec_fn(cmd_str, client_id)
 
+    get_inst = getattr(sim_info, "get_sim_instance", None)
+    sim_inst = get_inst() if callable(get_inst) else None
+    hh_id = int(getattr(sim_info, "household_id", 0) or 0)
+    if sim_inst is None and callable(get_inst) and hh_id > 0:
+        dispatched_cmd = "sims.exit2caswithhouseholdid {} {}".format(int(sim_info.sim_id), hh_id)
+        use_client = True
+    else:
+        dispatched_cmd = "sims.modify_in_cas_with_householdId {}".format(int(sim_info.sim_id))
+        use_client = False
+
     try:
         if full_edit:
-            _run_cmd("testingcheats on")
-            _run_cmd("cas.fulleditmode")
-        _run_cmd("sims.modify_in_cas_with_householdId {}".format(int(sim_info.sim_id)))
+            _run_server_cmd("testingcheats on")
+            _run_client_cmd("cas.fulleditmode")
+        if use_client:
+            _run_client_cmd(dispatched_cmd)
+        else:
+            _run_server_cmd(dispatched_cmd)
     except Exception as exc:
+        log_warn("open_sim_in_cas failed sim={} cmd={} err={}".format(int(sim_info.sim_id), dispatched_cmd, exc))
         return {"ok": False, "error": str(exc)}
 
+    log_info(
+        "open_sim_in_cas sim={} hh={} instanced={} client_id={} cmd={}".format(
+            int(sim_info.sim_id),
+            hh_id,
+            sim_inst is not None,
+            client_id,
+            dispatched_cmd,
+        )
+    )
     return {
         "ok": True,
         "sim_id": int(sim_info.sim_id),
         "full_edit": full_edit,
+        "command": dispatched_cmd,
     }
 
 
@@ -1205,6 +1247,13 @@ def _refresh_sim_visuals(sim_info, modified_cats=None):
                     dirty_fn(cat_enum)
                 except Exception:
                     pass
+    tracker = getattr(sim_info, "appearance_tracker", None)
+    eval_fn = getattr(tracker, "evaluate_appearance_modifiers", None) if tracker is not None else None
+    if callable(eval_fn):
+        try:
+            eval_fn()
+        except Exception:
+            pass
     resend_outfits = getattr(sim_info, "resend_outfits", None)
     if callable(resend_outfits):
         try:
@@ -1407,12 +1456,15 @@ def _apply_outfits_by_category(sim_info, outfits_by_category, warnings=None):
         target_outfit = _find_or_create_outfit(outfits_msg, cat_enum)
         if target_outfit is None:
             continue
-        applied_by_cat[cat_name] = _apply_slots_to_outfit_msg(
+        slots_applied = _apply_slots_to_outfit_msg(
             target_outfit,
             slot_dict,
             slot_map,
             warnings=warnings,
         )
+        applied_by_cat[cat_name] = slots_applied
+        if slots_applied:
+            target_outfit.outfit_id = _next_outfit_id(outfits_msg)
         modified_cats.append(cat_enum)
 
     if applied_by_cat:
@@ -1471,18 +1523,22 @@ def _apply_cas_parts(
                 slot_map,
                 warnings=warnings,
             )
+            if applied_slots:
+                target_outfit.outfit_id = _next_outfit_id(outfits_msg)
             if primary_cat_enum is not None:
                 modified_cats.append(primary_cat_enum)
 
     for cat_enum, slot_dict in extra_items:
         target_outfit = _find_or_create_outfit(outfits_msg, cat_enum)
         if target_outfit is not None:
-            _apply_slots_to_outfit_msg(
+            extra_applied = _apply_slots_to_outfit_msg(
                 target_outfit,
                 slot_dict,
                 slot_map,
                 warnings=warnings,
             )
+            if extra_applied:
+                target_outfit.outfit_id = _next_outfit_id(outfits_msg)
             modified_cats.append(cat_enum)
 
     sim_info._base.outfits = outfits_msg.SerializeToString()

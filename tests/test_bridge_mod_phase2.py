@@ -1929,7 +1929,12 @@ def test_capture_apply_reuse_sim_appearance_and_open_cas(monkeypatch):
 
     # 5. open_sim_in_cas runs cas.fulleditmode + sims.modify_in_cas_with_householdId
     cas_res = mut_mod.open_sim_in_cas({"sim_id": 2001, "full_edit": True})
-    assert cas_res == {"ok": True, "sim_id": 2001, "full_edit": True}
+    assert cas_res == {
+        "ok": True,
+        "sim_id": 2001,
+        "full_edit": True,
+        "command": "sims.modify_in_cas_with_householdId 2001",
+    }
     assert cheat_calls == [
         ("testingcheats on", 7),
         ("cas.fulleditmode", 7),

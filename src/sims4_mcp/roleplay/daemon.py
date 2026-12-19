@@ -498,16 +498,30 @@ class RoleplayDaemon:
                 rpc_payload["outfit_category"] = str(params["outfit_category"])
             if params.get("switch_to_outfit"):
                 rpc_payload["switch_to_outfit"] = str(params["switch_to_outfit"])
-            return await self.hub.rpc("apply_sim_appearance", rpc_payload)
+            res = await self.hub.rpc("apply_sim_appearance", rpc_payload)
+            if isinstance(res, dict):
+                self._log(
+                    f"daemon.apply_look sim_id={sim_id} card_id={card.card_id} ok={res.get('ok')} "
+                    f"slots={res.get('applied_cas_slots') or []} "
+                    f"outfits={list((res.get('applied_outfits') or {}).keys())} "
+                    f"warnings={(res.get('warnings') or [])[:5]}"
+                )
+            return res
 
         if method == "daemon.open_cas":
             sim_id = int(params.get("sim_id") or 0)
             if not sim_id:
                 return {"ok": False, "error": "missing sim_id"}
-            return await self.hub.rpc(
+            res = await self.hub.rpc(
                 "open_sim_in_cas",
                 {"sim_id": sim_id, "full_edit": bool(params.get("full_edit", True))},
             )
+            if isinstance(res, dict):
+                self._log(
+                    f"daemon.open_cas sim_id={sim_id} ok={res.get('ok')} "
+                    f"cmd={res.get('command', '')} error={res.get('error', '')}"
+                )
+            return res
 
         if method == "daemon.assign_card":
             cid = str(params.get("card_id") or "")

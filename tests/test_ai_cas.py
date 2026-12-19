@@ -927,9 +927,32 @@ def test_bridge_parallel_arrays_outfit_id_real_bodytypes_and_cas_guard(monkeypat
 
     class FakeSimInfo:
         sim_id = 3001
+        household_id = 9001
         _base = types.SimpleNamespace(outfits=b"init")
         dirty_cats: list[int] = []
         resent: list[str] = []
+        cur_outfit = (0, 0)
+        set_cur_calls: list[tuple[int, int]] = []
+        eval_calls: int = 0
+        instanced: bool = True
+
+        def __init__(self):
+            self.appearance_tracker = types.SimpleNamespace(
+                evaluate_appearance_modifiers=self._eval_mods
+            )
+
+        def _eval_mods(self):
+            self.eval_calls += 1
+
+        def get_sim_instance(self):
+            return object() if self.instanced else None
+
+        def get_current_outfit(self):
+            return self.cur_outfit
+
+        def set_current_outfit(self, outfit_tuple):
+            self.cur_outfit = outfit_tuple
+            self.set_cur_calls.append(outfit_tuple)
 
         def set_outfit_dirty(self, cat):
             self.dirty_cats.append(int(cat))
@@ -948,10 +971,12 @@ def test_bridge_parallel_arrays_outfit_id_real_bodytypes_and_cas_guard(monkeypat
     services_mod.sim_info_manager = lambda: types.SimpleNamespace(get=lambda k: sinfo if k == 3001 else None)
     services_mod.client_manager = lambda: types.SimpleNamespace(get_first_client=lambda: types.SimpleNamespace(id=7))
 
-    executed_cmds: list[str] = []
+    server_cmds: list[str] = []
+    client_cmds: list[str] = []
     sims4_mod = types.ModuleType("sims4")
     sims4_cmds_mod = types.SimpleNamespace(
-        client_cheat=lambda cmd, cid: executed_cmds.append(f"{cid}:{cmd}")
+        execute=lambda cmd, cid: server_cmds.append(f"{cid}:{cmd}"),
+        client_cheat=lambda cmd, cid: client_cmds.append(f"{cid}:{cmd}"),
     )
     sims4_mod.commands = sims4_cmds_mod
 
@@ -976,31 +1001,53 @@ def test_bridge_parallel_arrays_outfit_id_real_bodytypes_and_cas_guard(monkeypat
 
     res = mut_mod.apply_sim_appearance_rpc({
         "sim_id": 3001,
+        "cas_parts_by_slot": {"hair": 202},
         "outfits_by_category": {
             "FORMAL": {
                 "full_body": 5001,
                 "eyeshadow": 3001,
                 "eyeliner": 3101,
-                "hair": 999999,  # invalid CASP -> must be rejected, preserving cloned hair 101!
+                "hair": 999999,  # invalid CASP -> must be rejected, preserving cloned hair 202!
             }
         },
     })
     assert res["ok"] is True
     assert any("invalid_casp hair: 999999" in w for w in res["warnings"])
+    everyday = [o for o in stored_outfits[sinfo._base.outfits] if o["category"] == 0][0]
+    assert everyday["outfit_id"] != 500, "Modifying EVERYDAY must bump outfit_id to bust C++ render cache"
+    assert sinfo.eval_calls >= 1
+    assert (0, 0) in sinfo.set_cur_calls
     formal = [o for o in stored_outfits[sinfo._base.outfits] if o["category"] == 1][0]
     assert formal["outfit_id"] > 0
-    assert 101 in formal["ids"] and 999999 not in formal["ids"]
+    assert 202 in formal["ids"] and 999999 not in formal["ids"]
     assert 30 in formal["btypes"] and 31 in formal["btypes"]
     assert len(formal["ids"]) == len(formal["btypes"]) == len(formal["shifts"]) == len(formal["objs"]) == len(formal["layers"])
     assert int(FakeOutfitCategory.FORMAL) in sinfo.dirty_cats
     assert "physical" in sinfo.resent
 
+    # Instanced Sim -> testingcheats & sims.modify_in_cas_with_householdId via execute(), cas.fulleditmode via client_cheat()
     cas_res = mut_mod.open_sim_in_cas({"sim_id": 3001, "full_edit": True})
     assert cas_res["ok"] is True
-    assert executed_cmds == [
+    assert cas_res["command"] == "sims.modify_in_cas_with_householdId 3001"
+    assert server_cmds == [
         "7:testingcheats on",
-        "7:cas.fulleditmode",
         "7:sims.modify_in_cas_with_householdId 3001",
+    ]
+    assert client_cmds == [
+        "7:cas.fulleditmode",
+    ]
+
+    # Uninstanced Sim with household_id -> falls back to client_cheat("sims.exit2caswithhouseholdid ...")
+    server_cmds.clear()
+    client_cmds.clear()
+    sinfo.instanced = False
+    cas_uninst = mut_mod.open_sim_in_cas({"sim_id": 3001, "full_edit": True})
+    assert cas_uninst["ok"] is True
+    assert cas_uninst["command"] == "sims.exit2caswithhouseholdid 3001 9001"
+    assert server_cmds == ["7:testingcheats on"]
+    assert client_cmds == [
+        "7:cas.fulleditmode",
+        "7:sims.exit2caswithhouseholdid 3001 9001",
     ]
 
 
