@@ -15,7 +15,7 @@ import re
 import sqlite3
 import subprocess
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 from lxml import etree
 
@@ -25,6 +25,8 @@ from ..crypto.fnv import fnv32
 _CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _TOKEN_SPLIT_RE = re.compile(r"[^A-Za-z0-9]+")
 _HEX_KEY_RE = re.compile(r"^0x([0-9a-fA-F]{1,16})$")
+_FTS_ROWID_SYNC_META_KEY = "fts_rowid_sync"
+_FTS_ROWID_SYNC_VERSION = "1"
 
 VALID_KINDS = frozenset({
     "interaction", "buff", "trait", "rel_track", "animation", "posture", "casp",
@@ -264,35 +266,107 @@ def extract_catalog_record_from_xml(path: Path, source: str = "vanilla") -> dict
     }
 
 
-def _upsert_item(conn: sqlite3.Connection, *, kind: str, item_id: int,
-                 name: str, display_name: str, class_name: str,
-                 target_type: str, tags: list[str], meta: dict,
-                 source: str) -> None:
-    i64 = _to_i64(item_id)
-    tags_str = " ".join(tokenize_identifier(t) for t in tags)
-    tokens = " ".join(filter(None, [
+def _build_fts_tokens(name: str, display_name: str, class_name: str,
+                      tags: list[str], meta: dict) -> str:
+    tags_str = " ".join(tokenize_identifier(str(t)) for t in tags)
+    return " ".join(filter(None, [
         tokenize_identifier(name),
         tokenize_identifier(display_name),
         tokenize_identifier(class_name),
         tags_str,
         tokenize_identifier(meta.get("mood") or ""),
     ]))
-    conn.execute(
-        "INSERT OR REPLACE INTO catalog_items"
-        "(kind, item_id, name, display_name, class_name, target_type, tags_json, meta_json, source)"
-        " VALUES (?,?,?,?,?,?,?,?,?)",
-        (kind, i64, name, display_name, class_name, target_type,
-         json.dumps(tags, ensure_ascii=False),
-         json.dumps(meta, ensure_ascii=False), source),
+
+
+def _rebuild_fts(conn: sqlite3.Connection) -> None:
+    """Rebuild ``catalog_fts`` so every ``rowid`` matches ``catalog_items.rowid``."""
+    conn.execute("DELETE FROM catalog_fts")
+    cur = conn.execute(
+        "SELECT rowid, kind, item_id, name, display_name, class_name, tags_json, meta_json, source "
+        "FROM catalog_items"
     )
+    batch: list[tuple] = []
+    for rid, kind, item_id, name, display_name, class_name, tags_json, meta_json, source in cur:
+        try:
+            tags = json.loads(tags_json) if tags_json else []
+        except ValueError:
+            tags = []
+        try:
+            meta = json.loads(meta_json) if meta_json else {}
+        except ValueError:
+            meta = {}
+        tokens = _build_fts_tokens(name, display_name, class_name, tags, meta)
+        batch.append((rid, kind, str(item_id), name, display_name, tokens, " ".join(str(t) for t in tags), source))
+        if len(batch) >= 2000:
+            conn.executemany(
+                "INSERT INTO catalog_fts(rowid, kind, item_id, name, display_name, tokens, tags, source)"
+                " VALUES (?,?,?,?,?,?,?,?)",
+                batch,
+            )
+            batch.clear()
+    if batch:
+        conn.executemany(
+            "INSERT INTO catalog_fts(rowid, kind, item_id, name, display_name, tokens, tags, source)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            batch,
+        )
     conn.execute(
-        "DELETE FROM catalog_fts WHERE kind = ? AND item_id = ?",
-        (kind, str(i64)),
+        "INSERT OR REPLACE INTO catalog_meta(key, value) VALUES (?, ?)",
+        (_FTS_ROWID_SYNC_META_KEY, _FTS_ROWID_SYNC_VERSION),
     )
+
+
+def _ensure_fts_rowid_sync(conn: sqlite3.Connection) -> None:
+    """Ensure legacy DBs have ``catalog_fts.rowid`` aligned with ``catalog_items.rowid``."""
+    row = conn.execute(
+        "SELECT value FROM catalog_meta WHERE key = ?",
+        (_FTS_ROWID_SYNC_META_KEY,),
+    ).fetchone()
+    if row is not None and row[0] == _FTS_ROWID_SYNC_VERSION:
+        return
+    has_items = conn.execute("SELECT 1 FROM catalog_items LIMIT 1").fetchone()
+    if has_items is None:
+        conn.execute("DELETE FROM catalog_fts")
+        conn.execute(
+            "INSERT OR REPLACE INTO catalog_meta(key, value) VALUES (?, ?)",
+            (_FTS_ROWID_SYNC_META_KEY, _FTS_ROWID_SYNC_VERSION),
+        )
+        return
+    _rebuild_fts(conn)
+
+
+def _upsert_item(conn: sqlite3.Connection, *, kind: str, item_id: int,
+                 name: str, display_name: str, class_name: str,
+                 target_type: str, tags: list[str], meta: dict,
+                 source: str) -> None:
+    i64 = _to_i64(item_id)
+    tokens = _build_fts_tokens(name, display_name, class_name, tags, meta)
+    tags_json = json.dumps(tags, ensure_ascii=False)
+    meta_json = json.dumps(meta, ensure_ascii=False)
+    existing = conn.execute(
+        "SELECT rowid FROM catalog_items WHERE kind = ? AND item_id = ?",
+        (kind, i64),
+    ).fetchone()
+    if existing is not None:
+        rid = existing[0]
+        conn.execute(
+            "UPDATE catalog_items SET name=?, display_name=?, class_name=?, target_type=?,"
+            " tags_json=?, meta_json=?, source=? WHERE rowid=?",
+            (name, display_name, class_name, target_type, tags_json, meta_json, source, rid),
+        )
+        conn.execute("DELETE FROM catalog_fts WHERE rowid = ?", (rid,))
+    else:
+        cur = conn.execute(
+            "INSERT INTO catalog_items"
+            "(kind, item_id, name, display_name, class_name, target_type, tags_json, meta_json, source)"
+            " VALUES (?,?,?,?,?,?,?,?,?)",
+            (kind, i64, name, display_name, class_name, target_type, tags_json, meta_json, source),
+        )
+        rid = cur.lastrowid
     conn.execute(
-        "INSERT INTO catalog_fts(kind, item_id, name, display_name, tokens, tags, source)"
-        " VALUES (?,?,?,?,?,?,?)",
-        (kind, str(i64), name, display_name, tokens, " ".join(str(t) for t in tags), source),
+        "INSERT INTO catalog_fts(rowid, kind, item_id, name, display_name, tokens, tags, source)"
+        " VALUES (?,?,?,?,?,?,?,?)",
+        (rid, kind, str(i64), name, display_name, tokens, " ".join(str(t) for t in tags), source),
     )
 
 
@@ -346,11 +420,107 @@ def _resolve_stbl_text(conn: sqlite3.Connection, key: int | None, fallback: str 
     return row[0] if row else fallback
 
 
+def _upsert_record_on_conn(conn: sqlite3.Connection, rec: dict) -> int:
+    """Insert or update a single catalog record on an open connection."""
+    rtype = rec.get("record")
+    if rtype == "stbl":
+        conn.execute(
+            "INSERT OR REPLACE INTO stbl_strings(key, text, source) VALUES (?,?,?)",
+            (_to_i64(int(rec["key"]) & 0xFFFFFFFF), str(rec["text"]), str(rec.get("source", "unknown"))),
+        )
+        return 0
+    if rtype == "casp":
+        btype = int(rec.get("body_type", 0))
+        btype_name = str(rec.get("body_type_name") or _body_type_id_to_name(btype))
+        raw_tags = rec.get("tags") or []
+        tag_labels = [f"cat_{t[0]}_val_{t[1]}" if isinstance(t, (list, tuple)) else str(t) for t in raw_tags]
+        for extra_key in ("tag_labels", "colors", "styles", "outfit_categories"):
+            vals = rec.get(extra_key)
+            if vals:
+                tag_labels.extend(str(v) for v in vals)
+        if btype_name:
+            tag_labels.append(btype_name)
+        tag_labels = list(dict.fromkeys(t for t in tag_labels if t))
+        disp = rec.get("display_name") or _resolve_stbl_text(conn, rec.get("part_title_key"), rec["name"])
+        part_flags_val = int(rec.get("part_flags", 0))
+        show_in_ui_val = rec.get("show_in_ui")
+        if show_in_ui_val is None:
+            show_in_ui_val = bool(part_flags_val & 0x08) if part_flags_val else True
+        meta = {
+            "body_type": btype,
+            "body_type_name": btype_name,
+            "age_gender": int(rec.get("age_gender", 0)),
+            "species": int(rec.get("species", 1)),
+            "part_flags": part_flags_val,
+            "show_in_ui": bool(show_in_ui_val),
+            "allow_for_random": bool(
+                rec.get("allow_for_random")
+                if rec.get("allow_for_random") is not None
+                else (bool(part_flags_val & 0x04) if part_flags_val else True)
+            ),
+            "simoleon_price": int(rec.get("simoleon_price", 0)),
+            "colors": [str(c) for c in (rec.get("colors") or [])],
+            "styles": [str(s) for s in (rec.get("styles") or [])],
+            "outfit_categories": [str(o) for o in (rec.get("outfit_categories") or [])],
+            "swatch_colors": [str(s) for s in (rec.get("swatch_colors") or [])],
+            "raw_tags": raw_tags,
+        }
+        _upsert_item(
+            conn,
+            kind="casp",
+            item_id=int(rec["instance"]),
+            name=str(rec["name"]),
+            display_name=disp,
+            class_name="CASPart",
+            target_type="cas",
+            tags=tag_labels,
+            meta=meta,
+            source=str(rec.get("source", "unknown")),
+        )
+        return 1
+
+    # Tuning record
+    kind = rec.get("kind") or _classify_kind(
+        str(rec.get("class_name", "")),
+        str(rec.get("tuning_type", "")),
+        str(rec.get("name", "")),
+    )
+    if not kind:
+        return 0
+    disp = rec.get("display_name") or _resolve_stbl_text(
+        conn, rec.get("display_name_key"),
+        tokenize_identifier(str(rec["name"])).title(),
+    )
+    meta = {}
+    if rec.get("mood"):
+        meta["mood"] = rec["mood"]
+    if rec.get("tuning_type"):
+        meta["tuning_type"] = rec["tuning_type"]
+    if rec.get("tooltip_key"):
+        tt = _resolve_stbl_text(conn, rec.get("tooltip_key"))
+        if tt:
+            meta["tooltip"] = tt
+    _upsert_item(
+        conn,
+        kind=kind,
+        item_id=int(rec["instance"]),
+        name=str(rec["name"]),
+        display_name=disp,
+        class_name=str(rec.get("class_name", kind.title())),
+        target_type=str(rec.get("target_type", "self")),
+        tags=[str(t) for t in (rec.get("tags") or [])],
+        meta=meta,
+        source=str(rec.get("source", "vanilla")),
+    )
+    return 1
+
+
 def upsert_records(records: Iterable[dict], stbl: dict[int, str] | None = None) -> int:
     """Insert or update catalog records and optional STBL strings."""
     conn = _connect()
     added = 0
     try:
+        _ensure_fts_rowid_sync(conn)
         if stbl:
             for k, txt in stbl.items():
                 conn.execute(
@@ -358,121 +528,96 @@ def upsert_records(records: Iterable[dict], stbl: dict[int, str] | None = None) 
                     (_to_i64(k & 0xFFFFFFFF), txt, "manual"),
                 )
         for rec in records:
-            rtype = rec.get("record")
-            if rtype == "stbl":
-                conn.execute(
-                    "INSERT OR REPLACE INTO stbl_strings(key, text, source) VALUES (?,?,?)",
-                    (_to_i64(int(rec["key"]) & 0xFFFFFFFF), str(rec["text"]), str(rec.get("source", "unknown"))),
-                )
-                continue
-            if rtype == "casp":
-                btype = int(rec.get("body_type", 0))
-                btype_name = str(rec.get("body_type_name") or _body_type_id_to_name(btype))
-                raw_tags = rec.get("tags") or []
-                tag_labels = [f"cat_{t[0]}_val_{t[1]}" if isinstance(t, (list, tuple)) else str(t) for t in raw_tags]
-                for extra_key in ("tag_labels", "colors", "styles", "outfit_categories"):
-                    vals = rec.get(extra_key)
-                    if vals:
-                        tag_labels.extend(str(v) for v in vals)
-                if btype_name:
-                    tag_labels.append(btype_name)
-                tag_labels = list(dict.fromkeys(t for t in tag_labels if t))
-                disp = rec.get("display_name") or _resolve_stbl_text(conn, rec.get("part_title_key"), rec["name"])
-                part_flags_val = int(rec.get("part_flags", 0))
-                show_in_ui_val = rec.get("show_in_ui")
-                if show_in_ui_val is None:
-                    show_in_ui_val = bool(part_flags_val & 0x08) if part_flags_val else True
-                meta = {
-                    "body_type": btype,
-                    "body_type_name": btype_name,
-                    "age_gender": int(rec.get("age_gender", 0)),
-                    "species": int(rec.get("species", 1)),
-                    "part_flags": part_flags_val,
-                    "show_in_ui": bool(show_in_ui_val),
-                    "allow_for_random": bool(
-                        rec.get("allow_for_random")
-                        if rec.get("allow_for_random") is not None
-                        else (bool(part_flags_val & 0x04) if part_flags_val else True)
-                    ),
-                    "simoleon_price": int(rec.get("simoleon_price", 0)),
-                    "colors": [str(c) for c in (rec.get("colors") or [])],
-                    "styles": [str(s) for s in (rec.get("styles") or [])],
-                    "outfit_categories": [str(o) for o in (rec.get("outfit_categories") or [])],
-                    "swatch_colors": [str(s) for s in (rec.get("swatch_colors") or [])],
-                    "raw_tags": raw_tags,
-                }
-                _upsert_item(
-                    conn,
-                    kind="casp",
-                    item_id=int(rec["instance"]),
-                    name=str(rec["name"]),
-                    display_name=disp,
-                    class_name="CASPart",
-                    target_type="cas",
-                    tags=tag_labels,
-                    meta=meta,
-                    source=str(rec.get("source", "unknown")),
-                )
-                added += 1
-                continue
-
-            # Tuning record
-            kind = rec.get("kind") or _classify_kind(
-                str(rec.get("class_name", "")),
-                str(rec.get("tuning_type", "")),
-                str(rec.get("name", "")),
-            )
-            if not kind:
-                continue
-            disp = rec.get("display_name") or _resolve_stbl_text(
-                conn, rec.get("display_name_key"),
-                tokenize_identifier(str(rec["name"])).title(),
-            )
-            meta = {}
-            if rec.get("mood"):
-                meta["mood"] = rec["mood"]
-            if rec.get("tuning_type"):
-                meta["tuning_type"] = rec["tuning_type"]
-            if rec.get("tooltip_key"):
-                tt = _resolve_stbl_text(conn, rec.get("tooltip_key"))
-                if tt:
-                    meta["tooltip"] = tt
-            _upsert_item(
-                conn,
-                kind=kind,
-                item_id=int(rec["instance"]),
-                name=str(rec["name"]),
-                display_name=disp,
-                class_name=str(rec.get("class_name", kind.title())),
-                target_type=str(rec.get("target_type", "self")),
-                tags=[str(t) for t in (rec.get("tags") or [])],
-                meta=meta,
-                source=str(rec.get("source", "vanilla")),
-            )
-            added += 1
+            added += _upsert_record_on_conn(conn, rec)
         conn.commit()
         return added
     finally:
         conn.close()
 
 
-def _ingest_jsonl(jsonl_path: Path) -> dict[str, int]:
-    stbl_batch: list[dict] = []
-    other_batch: list[dict] = []
-    with jsonl_path.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            rec = json.loads(line)
-            if rec.get("record") == "stbl":
-                stbl_batch.append(rec)
-            else:
-                other_batch.append(rec)
-    # Insert STBL strings before items so display names resolve in one pass.
-    upsert_records(stbl_batch)
-    items_added = upsert_records(other_batch)
-    return {"stbl_loaded": len(stbl_batch), "items_loaded": items_added}
+def _ingest_jsonl(
+    jsonl_path: Path,
+    *,
+    progress_cb: Callable[[dict], None] | None = None,
+    stbl_chunk_size: int = 5000,
+    item_chunk_size: int = 2000,
+) -> dict[str, int]:
+    """Stream a JSONL catalog into SQLite in two low-memory passes with chunked commits."""
+    stbl_loaded = 0
+    items_loaded = 0
+    conn = _connect()
+    try:
+        _ensure_fts_rowid_sync(conn)
+
+        # Pass 1: STBL strings first so display names resolve in one pass.
+        stbl_chunk: list[tuple[int, str, str]] = []
+        with jsonl_path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                if rec.get("record") != "stbl":
+                    continue
+                stbl_chunk.append((
+                    _to_i64(int(rec["key"]) & 0xFFFFFFFF),
+                    str(rec["text"]),
+                    str(rec.get("source", "unknown")),
+                ))
+                if len(stbl_chunk) >= stbl_chunk_size:
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO stbl_strings(key, text, source) VALUES (?,?,?)",
+                        stbl_chunk,
+                    )
+                    conn.commit()
+                    stbl_loaded += len(stbl_chunk)
+                    stbl_chunk.clear()
+                    if progress_cb is not None:
+                        progress_cb({"phase": "ingesting_stbl", "stbl_loaded": stbl_loaded})
+        if stbl_chunk:
+            conn.executemany(
+                "INSERT OR REPLACE INTO stbl_strings(key, text, source) VALUES (?,?,?)",
+                stbl_chunk,
+            )
+            conn.commit()
+            stbl_loaded += len(stbl_chunk)
+            stbl_chunk.clear()
+        if progress_cb is not None:
+            progress_cb({"phase": "ingesting_stbl", "stbl_loaded": stbl_loaded})
+
+        # Pass 2: CASP and tuning records with chunked commits.
+        since_commit = 0
+        with jsonl_path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                if rec.get("record") == "stbl":
+                    continue
+                added = _upsert_record_on_conn(conn, rec)
+                items_loaded += added
+                since_commit += added
+                if since_commit >= item_chunk_size:
+                    conn.commit()
+                    since_commit = 0
+                    if progress_cb is not None:
+                        progress_cb({
+                            "phase": "ingesting_items",
+                            "stbl_loaded": stbl_loaded,
+                            "jsonl_items_loaded": items_loaded,
+                        })
+        if since_commit > 0:
+            conn.commit()
+        if progress_cb is not None:
+            progress_cb({
+                "phase": "ingesting_items",
+                "stbl_loaded": stbl_loaded,
+                "jsonl_items_loaded": items_loaded,
+            })
+    finally:
+        conn.close()
+    return {"stbl_loaded": stbl_loaded, "items_loaded": items_loaded}
 
 
 def build_catalog_index(
@@ -483,13 +628,23 @@ def build_catalog_index(
     force: bool = False,
     include_vanilla: bool = True,
     game_dir: Path | str | None = None,
+    progress_cb: Callable[[dict], None] | None = None,
 ) -> dict:
     """Build or refresh ``catalog_index.db`` from vanilla XML, vanilla CASP/STBL, JSONL, and Mods/."""
+    def _emit(payload: dict) -> None:
+        if progress_cb is not None:
+            progress_cb(payload)
+
     conn = _connect()
     try:
         if force:
+            _emit({"phase": "clearing"})
             for tbl in ("stbl_strings", "catalog_items", "catalog_fts", "catalog_meta"):
                 conn.execute(f"DELETE FROM {tbl}")
+            conn.execute(
+                "INSERT OR REPLACE INTO catalog_meta(key, value) VALUES (?, ?)",
+                (_FTS_ROWID_SYNC_META_KEY, _FTS_ROWID_SYNC_VERSION),
+            )
             conn.commit()
     finally:
         conn.close()
@@ -525,6 +680,7 @@ def build_catalog_index(
             else:
                 full_cmd.append("--include-vanilla")
         full_cmd += ["--export-catalog", str(out_jsonl), "--json"]
+        _emit({"phase": "running_extractor"})
         proc = subprocess.run(full_cmd, capture_output=True, text=True, check=False)
         if proc.returncode not in (0, 1):
             return {
@@ -545,12 +701,16 @@ def build_catalog_index(
                 }
         except ValueError:
             pass
+        _emit({
+            "phase": "extractor_done",
+            **({"extractor_summary": stats["extractor_summary"]} if "extractor_summary" in stats else {}),
+        })
         catalog_jsonl = out_jsonl
 
     if catalog_jsonl is not None:
         jp = Path(catalog_jsonl)
         if jp.is_file():
-            res = _ingest_jsonl(jp)
+            res = _ingest_jsonl(jp, progress_cb=progress_cb)
             stats["stbl_loaded"] += res["stbl_loaded"]
             stats["jsonl_items_loaded"] += res["items_loaded"]
 
@@ -563,10 +723,29 @@ def build_catalog_index(
                 if len(batch) >= 500:
                     stats["xml_items_loaded"] += upsert_records(batch)
                     batch.clear()
+                    _emit({
+                        "phase": "scanning_xml",
+                        "stbl_loaded": stats["stbl_loaded"],
+                        "jsonl_items_loaded": stats["jsonl_items_loaded"],
+                        "xml_items_loaded": stats["xml_items_loaded"],
+                    })
         if batch:
             stats["xml_items_loaded"] += upsert_records(batch)
+            _emit({
+                "phase": "scanning_xml",
+                "stbl_loaded": stats["stbl_loaded"],
+                "jsonl_items_loaded": stats["jsonl_items_loaded"],
+                "xml_items_loaded": stats["xml_items_loaded"],
+            })
 
     stats["total_items"] = catalog_status()["items"]
+    _emit({
+        "phase": "done",
+        "stbl_loaded": stats["stbl_loaded"],
+        "jsonl_items_loaded": stats["jsonl_items_loaded"],
+        "xml_items_loaded": stats["xml_items_loaded"],
+        "total_items": stats["total_items"],
+    })
     return stats
 
 
@@ -1197,8 +1376,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--tuning-dir", type=Path, default=None)
     parser.add_argument("--mods-dir", type=Path, default=None)
+    parser.add_argument("--game-dir", type=Path, default=None)
     parser.add_argument("--catalog-jsonl", type=Path, default=None)
     parser.add_argument("--run-extractor", action="store_true")
+    parser.add_argument("--no-vanilla", action="store_true")
     parser.add_argument("--seed-fallback", action="store_true")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--search", type=str, default=None)
@@ -1212,8 +1393,10 @@ def main(argv: list[str] | None = None) -> int:
     res = build_catalog_index(
         tuning_dir=args.tuning_dir,
         mods_dir=args.mods_dir,
+        game_dir=args.game_dir,
         catalog_jsonl=args.catalog_jsonl,
         run_extractor=args.run_extractor,
+        include_vanilla=not args.no_vanilla,
         force=args.force,
     )
     if args.seed_fallback:

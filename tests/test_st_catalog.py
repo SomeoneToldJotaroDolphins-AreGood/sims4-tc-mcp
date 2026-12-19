@@ -237,3 +237,103 @@ def test_is_playable_interaction_hit_filters_context_locked_kisses():
     ]
     for hit in allowed:
         assert catalog.is_playable_interaction_hit(hit, query_text="I try to kiss her") is True
+
+
+def test_legacy_fts_rowid_migration_and_update_dedup(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIMS4_CACHE_DIR", str(tmp_path / "cache"))
+    conn = catalog._connect()
+    try:
+        # Simulate a legacy DB without fts_rowid_sync metadata and misaligned FTS rowid (999)
+        conn.execute(
+            "INSERT INTO catalog_items"
+            "(kind, item_id, name, display_name, class_name, target_type, tags_json, meta_json, source)"
+            " VALUES (?,?,?,?,?,?,?,?,?)",
+            ("casp", 42, "yfHair_Old", "Old Hair", "CASPart", "cas", '["hair"]', '{"body_type": 2}', "mod:a.package"),
+        )
+        conn.execute(
+            "INSERT INTO catalog_fts(rowid, kind, item_id, name, display_name, tokens, tags, source)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            (999, "casp", "42", "yfHair_Old", "Old Hair", "yf hair old", "hair", "mod:a.package"),
+        )
+        conn.execute("DELETE FROM catalog_meta WHERE key = 'fts_rowid_sync'")
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Upsert updated record with same (kind, item_id) -> must migrate & replace without duplicate FTS row
+    catalog.upsert_records([{
+        "record": "casp",
+        "instance": 42,
+        "name": "yfHair_New",
+        "body_type": 2,
+        "source": "mod:a.package",
+    }])
+
+    conn = catalog._connect(readonly=True)
+    try:
+        fts_count = conn.execute("SELECT COUNT(*) FROM catalog_fts").fetchone()[0]
+        assert fts_count == 1
+        meta_val = conn.execute(
+            "SELECT value FROM catalog_meta WHERE key = ?",
+            (catalog._FTS_ROWID_SYNC_META_KEY,),
+        ).fetchone()
+        assert meta_val is not None and meta_val[0] == catalog._FTS_ROWID_SYNC_VERSION
+    finally:
+        conn.close()
+
+    assert catalog.search_catalog("old", kind="casp")["count"] == 0
+    hits = catalog.search_catalog("new", kind="casp")
+    assert hits["count"] == 1
+    assert hits["results"][0]["name"] == "yfHair_New"
+
+
+def test_bulk_jsonl_streaming_fast_and_reports_progress(tmp_path, monkeypatch):
+    import time
+
+    monkeypatch.setenv("SIMS4_CACHE_DIR", str(tmp_path / "cache"))
+    jsonl = tmp_path / "bulk.jsonl"
+    with jsonl.open("w", encoding="utf-8") as fh:
+        for i in range(500):
+            fh.write(json.dumps({
+                "record": "stbl",
+                "key": 0x90000000 + i,
+                "text": f"String {i}",
+                "source": "vanilla:base",
+            }) + "\n")
+        for i in range(2500):
+            fh.write(json.dumps({
+                "record": "casp",
+                "instance": 0x8000000000000000 + i,
+                "name": f"yfHair_Bulk_{i}",
+                "body_type": 2,
+                "age_gender": 0x2078,
+                "part_title_key": 0x90000000 + (i % 500),
+                "source": "vanilla:base",
+            }) + "\n")
+
+    phases: list[str] = []
+    t0 = time.monotonic()
+    res = catalog.build_catalog_index(
+        catalog_jsonl=jsonl,
+        force=True,
+        progress_cb=lambda p: phases.append(str(p.get("phase"))),
+    )
+    elapsed = time.monotonic() - t0
+    assert res["status"] == "ok"
+    assert res["stbl_loaded"] == 500
+    assert res["jsonl_items_loaded"] == 2500
+    assert res["total_items"] == 2500
+    assert elapsed < 5.0
+    assert "clearing" in phases
+    assert "ingesting_stbl" in phases
+    assert "ingesting_items" in phases
+    assert phases[-1] == "done"
+
+    # Re-ingest same JSONL -> no duplicates in catalog_fts
+    res2 = catalog.build_catalog_index(catalog_jsonl=jsonl, force=False)
+    assert res2["total_items"] == 2500
+    conn = catalog._connect(readonly=True)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM catalog_fts").fetchone()[0] == 2500
+    finally:
+        conn.close()

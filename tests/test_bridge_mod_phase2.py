@@ -229,6 +229,35 @@ def test_phase2_mcp_tools(tmp_path, monkeypatch):
     assert st["status"] == "done", st
     assert "tdesc" in st["result"]
 
+    # Background catalog job exposes live progress
+    jsonl_path = tmp_path / "bg_catalog.jsonl"
+    jsonl_path.write_text(
+        json.dumps({"record": "stbl", "key": 0x11223344, "text": "Bg Hair", "source": "vanilla:base"}) + "\n"
+        + json.dumps({
+            "record": "casp",
+            "instance": 0x8000000000001234,
+            "name": "yfHair_Bg",
+            "body_type": 2,
+            "part_title_key": 0x11223344,
+            "source": "vanilla:base",
+        }) + "\n",
+        encoding="utf-8",
+    )
+    cat_job = server.rebuild_catalog_index(
+        catalog_jsonl=str(jsonl_path),
+        force=True,
+        background=True,
+    )
+    assert cat_job["status"] == "started"
+    for _ in range(50):
+        cat_st = server.get_index_job_status(cat_job["job_id"])
+        if cat_st.get("status") in ("done", "error"):
+            break
+        time.sleep(0.05)
+    assert cat_st["status"] == "done", cat_st
+    assert cat_st["progress"]["phase"] == "done"
+    assert cat_st["result"]["total_items"] == 1
+
     # Filtered inspect_retail_package (type_filter + limit) & group filter
     pkg_all = tmp_path / "inspect_sample.package"
     write_retail_package(

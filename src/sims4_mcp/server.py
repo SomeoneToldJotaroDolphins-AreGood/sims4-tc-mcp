@@ -538,12 +538,23 @@ _INDEX_JOBS: dict[str, dict] = {}
 _INDEX_LOCK = threading.Lock()
 
 
-def _run_index_job(job_id: str, fn) -> None:
+def _update_index_job_progress(job_id: str, progress: dict) -> None:
+    with _INDEX_LOCK:
+        job = _INDEX_JOBS.get(job_id)
+        if job is not None:
+            job["progress"] = dict(progress)
+            job["updated_at"] = time.time()
+
+
+def _run_index_job(job_id: str, fn, *, pass_progress: bool = False) -> None:
     with _INDEX_LOCK:
         _INDEX_JOBS[job_id]["status"] = "running"
         _INDEX_JOBS[job_id]["started_at"] = time.time()
     try:
-        res = fn()
+        if pass_progress:
+            res = fn(lambda p: _update_index_job_progress(job_id, p))
+        else:
+            res = fn()
         with _INDEX_LOCK:
             _INDEX_JOBS[job_id]["status"] = "done"
             _INDEX_JOBS[job_id]["finished_at"] = time.time()
@@ -555,7 +566,7 @@ def _run_index_job(job_id: str, fn) -> None:
             _INDEX_JOBS[job_id]["error"] = f"{type(exc).__name__}: {exc}"
 
 
-def _start_index_job(kind: str, fn) -> dict:
+def _start_index_job(kind: str, fn, *, pass_progress: bool = False) -> dict:
     job_id = uuid.uuid4().hex[:10]
     with _INDEX_LOCK:
         _INDEX_JOBS[job_id] = {
@@ -564,7 +575,12 @@ def _start_index_job(kind: str, fn) -> dict:
             "status": "queued",
             "created_at": time.time(),
         }
-    t = threading.Thread(target=_run_index_job, args=(job_id, fn), daemon=True)
+    t = threading.Thread(
+        target=_run_index_job,
+        args=(job_id, fn),
+        kwargs={"pass_progress": pass_progress},
+        daemon=True,
+    )
     t.start()
     return {"status": "started", "job_id": job_id, "kind": kind}
 
@@ -575,20 +591,28 @@ def rebuild_indexes(tuning: bool = True, python_api: bool = True,
                     catalog_index: bool = False,
                     background: bool = False) -> dict:
     """(Re)build the vanilla tuning, game Python, TDESC, and semantic catalog indexes."""
-    def _work() -> dict:
+    def _work(progress_cb=None) -> dict:
         result: dict = {}
         if tuning:
+            if progress_cb is not None:
+                progress_cb({"phase": "tuning"})
             result["tuning"] = _build_tuning_index(force=force)
         if python_api:
+            if progress_cb is not None:
+                progress_cb({"phase": "python_api"})
             result["python_api"] = astindex.build_index(force=force)
         if tdesc:
+            if progress_cb is not None:
+                progress_cb({"phase": "tdesc"})
             result["tdesc"] = {"classes": _tdesc_mod.build_index(force=force)}
         if catalog_index:
-            result["catalog"] = catalog.build_catalog_index(force=force)
+            if progress_cb is not None:
+                progress_cb({"phase": "catalog"})
+            result["catalog"] = catalog.build_catalog_index(force=force, progress_cb=progress_cb)
         return result
 
     if background:
-        return _start_index_job("rebuild_indexes", _work)
+        return _start_index_job("rebuild_indexes", _work, pass_progress=True)
     return _work()
 
 
@@ -650,7 +674,7 @@ def rebuild_catalog_index(
     background: bool = False,
 ) -> dict:
     """Build or refresh the Sims 4-ST semantic Action/Buff/Trait/CAS catalog index."""
-    def _work() -> dict:
+    def _work(progress_cb=None) -> dict:
         res = catalog.build_catalog_index(
             tuning_dir=tuning_dir,
             mods_dir=mods_dir,
@@ -659,6 +683,7 @@ def rebuild_catalog_index(
             run_extractor=run_extractor,
             include_vanilla=include_vanilla,
             force=force,
+            progress_cb=progress_cb,
         )
         if seed_fallback:
             res["seed_added"] = catalog.seed_builtin_fallback_catalog()
@@ -666,7 +691,7 @@ def rebuild_catalog_index(
         return res
 
     if background:
-        return _start_index_job("rebuild_catalog_index", _work)
+        return _start_index_job("rebuild_catalog_index", _work, pass_progress=True)
     return _work()
 
 

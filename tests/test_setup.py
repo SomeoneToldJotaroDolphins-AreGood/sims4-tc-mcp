@@ -270,6 +270,7 @@ def test_update_cli_flag_and_tui_menu(sandbox, monkeypatch, capsys):
     assert "Start Roleplay Daemon" in menu_text
     assert "Build & deploy mod" in menu_text
     assert "Select NanoGPT / Jev models" in menu_text
+    assert "Reindex catalog / DBs" in menu_text
 
 
 def test_roleplay_env_file_roundtrip_and_daemon_profile(tmp_path, monkeypatch):
@@ -400,3 +401,68 @@ def test_uv_binary_falls_back_to_local_bin(sandbox, monkeypatch):
     uv_exe.chmod(0o755)
     monkeypatch.setattr(setup.shutil, "which", lambda _name: None)
     assert setup.uv_binary() == str(uv_exe)
+
+
+def test_run_reindex_tui_and_cli_flag(sandbox, monkeypatch, capsys):
+    from rich.console import Console
+    from sims4_mcp.tuning import catalog
+
+    calls: list[dict] = []
+
+    def fake_build_catalog_index(**kwargs):
+        calls.append(kwargs)
+        cb = kwargs.get("progress_cb")
+        if cb is not None:
+            cb({"phase": "running_extractor"})
+            cb({"phase": "ingesting_stbl", "stbl_loaded": 120})
+            cb({"phase": "ingesting_items", "stbl_loaded": 120, "jsonl_items_loaded": 45})
+            cb({"phase": "done", "total_items": 45})
+        return {
+            "status": "ok",
+            "stbl_loaded": 120,
+            "jsonl_items_loaded": 45,
+            "xml_items_loaded": 0,
+            "total_items": 45,
+        }
+
+    monkeypatch.setattr(catalog, "build_catalog_index", fake_build_catalog_index)
+    monkeypatch.setattr(catalog, "real_casp_count", lambda: 30)
+    monkeypatch.setattr(catalog, "catalog_status", lambda: {"indexed": True, "items": 45, "stbl_strings": 120})
+
+    # Cancel path
+    cancel_answers = iter(["cancel"])
+    monkeypatch.setattr("rich.prompt.Prompt.ask", lambda *a, **kw: next(cancel_answers))
+    assert setup.run_reindex_tui(Console(record=True), {"paths": {}}) == 0
+    assert calls == []
+
+    # Catalog mode with force=yes
+    cat_answers = iter(["catalog", "yes"])
+    monkeypatch.setattr("rich.prompt.Prompt.ask", lambda *a, **kw: next(cat_answers))
+    con = Console(record=True)
+    cfg = {"paths": {"SIMS4_MODS_DIR": "/fake/mods", "SIMS4_GAME_DIR": "/fake/game"}}
+    assert setup.run_reindex_tui(con, cfg) == 0
+    out_text = con.export_text()
+    assert "Reindex complete" in out_text
+    assert "CASP parts: 30" in out_text
+    assert calls[-1]["run_extractor"] is True
+    assert calls[-1]["include_vanilla"] is True
+    assert calls[-1]["force"] is True
+    assert calls[-1]["mods_dir"] == "/fake/mods"
+    assert calls[-1]["game_dir"] == "/fake/game"
+
+    # CLI --reindex success
+    capsys.readouterr()
+    assert setup.main(["--reindex"]) == 0
+    cli_json = json.loads(capsys.readouterr().out)
+    assert cli_json["ok"] is True
+    assert cli_json["casp_count"] == 30
+
+    # CLI --reindex failure
+    monkeypatch.setattr(
+        catalog,
+        "build_catalog_index",
+        lambda **kwargs: {"status": "extractor_not_found", "hint": "Install ts4-extract"},
+    )
+    assert setup.main(["--reindex"]) == 1
+    fail_json = json.loads(capsys.readouterr().out)
+    assert fail_json["ok"] is False

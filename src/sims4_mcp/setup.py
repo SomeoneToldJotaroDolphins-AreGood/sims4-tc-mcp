@@ -25,7 +25,9 @@ import socket
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
+from typing import Callable
 
 APP_NAME = "sims4-tc-mcp"
 APP_DIR = Path.home() / ".config" / APP_NAME
@@ -633,7 +635,8 @@ def _menu(console) -> None:
         ("4", "Change port", "8", "Extract tuning + TDESC  (ts4-extract)"),
         ("9", "Update server & TUI", "d", "Decompile game scripts  (ts4-extract)"),
         ("r", "Start Roleplay Daemon", "b", "Build & deploy mod  (Mods/Sims4ST)"),
-        ("m", "Select NanoGPT / Jev models", "q", "Quit"),
+        ("m", "Select NanoGPT / Jev models", "i", "Reindex catalog / DBs"),
+        ("", "", "q", "Quit"),
     ]
     table = Table.grid(padding=(0, 1))
     table.add_column(justify="right", style="bold cyan", width=1)
@@ -796,6 +799,157 @@ def run_roleplay_daemon_tui(console, home: Path | str | None = None) -> int:
         return 0
 
 
+def _format_reindex_status(progress: dict) -> str:
+    phase = str(progress.get("phase") or "working")
+    if phase == "clearing":
+        return "[cyan]Clearing existing catalog…[/cyan]"
+    if phase == "running_extractor":
+        return "[cyan]Running ts4-extract to export STBL/CASP/tuning…[/cyan]"
+    if phase == "extractor_done":
+        ext = progress.get("extractor_summary") or {}
+        if ext:
+            return (
+                f"[cyan]Export done (CASP {ext.get('casp_count', 0)}, "
+                f"STBL {ext.get('stbl_count', 0)}, tuning {ext.get('tuning_count', 0)})…[/cyan]"
+            )
+        return "[cyan]Extractor finished; starting ingestion…[/cyan]"
+    if phase == "ingesting_stbl":
+        return f"[cyan]Ingesting STBL strings… {progress.get('stbl_loaded', 0):,}[/cyan]"
+    if phase == "ingesting_items":
+        return (
+            f"[cyan]Ingesting catalog items… {progress.get('jsonl_items_loaded', 0):,} "
+            f"(STBL {progress.get('stbl_loaded', 0):,})[/cyan]"
+        )
+    if phase == "scanning_xml":
+        return f"[cyan]Scanning tuning XML… {progress.get('xml_items_loaded', 0):,}[/cyan]"
+    if phase in ("tuning", "python_api", "tdesc"):
+        return f"[cyan]Rebuilding {phase} index…[/cyan]"
+    if phase == "done":
+        return f"[cyan]Finalizing… {progress.get('total_items', 0):,} total items[/cyan]"
+    return f"[cyan]Reindexing ({phase})…[/cyan]"
+
+
+def reindex_catalog_and_indexes(
+    config: dict,
+    *,
+    mode: str = "catalog",
+    force: bool = False,
+    progress_cb: Callable[[dict], None] | None = None,
+) -> dict:
+    """Run catalog and/or static DB reindexing using paths from ``config``."""
+    from .tuning import catalog
+
+    valid_modes = ("catalog", "mods-only", "indexes", "all")
+    if mode not in valid_modes:
+        return {"ok": False, "mode": mode, "error": f"Unknown mode: {mode}"}
+
+    paths = config.get("paths") or {}
+    t0 = time.monotonic()
+    result: dict = {"ok": True, "mode": mode}
+
+    if mode in ("catalog", "mods-only", "all"):
+        cat_res = catalog.build_catalog_index(
+            tuning_dir=paths.get("SIMS4_EXTRACTED_TUNING_DIR"),
+            mods_dir=paths.get("SIMS4_MODS_DIR"),
+            game_dir=paths.get("SIMS4_GAME_DIR"),
+            run_extractor=True,
+            include_vanilla=(mode != "mods-only"),
+            force=force,
+            progress_cb=progress_cb,
+        )
+        result["catalog"] = cat_res
+        if cat_res.get("status") != "ok":
+            result["ok"] = False
+
+    if mode in ("indexes", "all"):
+        from .pyengine import astindex
+        from .tdesc import tdesc as tdesc_mod
+        from .tuning import indexer as tuning_indexer
+
+        indexes_res: dict = {}
+        if progress_cb is not None:
+            progress_cb({"phase": "tuning"})
+        indexes_res["tuning"] = tuning_indexer.build_index(force=force)
+        if progress_cb is not None:
+            progress_cb({"phase": "python_api"})
+        indexes_res["python_api"] = astindex.build_index(force=force)
+        if progress_cb is not None:
+            progress_cb({"phase": "tdesc"})
+        indexes_res["tdesc"] = {"classes": tdesc_mod.build_index(force=force)}
+        result["indexes"] = indexes_res
+
+    result["casp_count"] = catalog.real_casp_count()
+    result["elapsed_sec"] = round(time.monotonic() - t0, 2)
+    return result
+
+
+def run_reindex_tui(console, config: dict) -> int:
+    """Interactive TUI prompt for reindexing ``catalog_index.db`` and static DBs."""
+    from rich.prompt import Prompt
+
+    from .tuning import catalog
+
+    cur = catalog.catalog_status()
+    cur_casp = catalog.real_casp_count()
+    console.print(
+        f"[dim]Current catalog:[/dim] {cur.get('items', 0):,} items · "
+        f"{cur_casp:,} CASP parts · {cur.get('stbl_strings', 0):,} STBL strings"
+    )
+    mode = Prompt.ask(
+        "Mode",
+        choices=["catalog", "all", "mods-only", "indexes", "cancel"],
+        default="catalog",
+    )
+    if mode == "cancel":
+        return 0
+    force_ans = Prompt.ask("Force clean rebuild?", choices=["no", "yes"], default="no")
+    force = force_ans == "yes"
+
+    with console.status("[cyan]Reindexing…[/cyan]") as spin:
+        res = reindex_catalog_and_indexes(
+            config,
+            mode=mode,
+            force=force,
+            progress_cb=lambda p: spin.update(_format_reindex_status(p)),
+        )
+
+    elapsed = res.get("elapsed_sec", 0.0)
+    if res.get("ok"):
+        console.print(f"[green]✓ Reindex complete[/green] ({mode}, {elapsed:.1f}s)")
+    else:
+        console.print(f"[red]✗ Reindex failed[/red] ({mode}, {elapsed:.1f}s)")
+
+    cat_res = res.get("catalog")
+    if isinstance(cat_res, dict):
+        if cat_res.get("status") == "ok":
+            console.print(
+                f"  CASP parts: {res.get('casp_count', 0):,}  ·  "
+                f"STBL: {cat_res.get('stbl_loaded', 0):,}  ·  "
+                f"JSONL items: {cat_res.get('jsonl_items_loaded', 0):,}  ·  "
+                f"XML items: {cat_res.get('xml_items_loaded', 0):,}  ·  "
+                f"Total: {cat_res.get('total_items', 0):,}"
+            )
+        else:
+            console.print(f"  [yellow]status:[/yellow] {cat_res.get('status')}")
+            if cat_res.get("hint"):
+                console.print(f"  [dim]{cat_res['hint']}[/dim]")
+            if cat_res.get("stderr"):
+                console.print(f"  [dim]{cat_res['stderr']}[/dim]")
+
+    idx_res = res.get("indexes")
+    if isinstance(idx_res, dict):
+        t_res = idx_res.get("tuning") or {}
+        p_res = idx_res.get("python_api") or {}
+        d_res = idx_res.get("tdesc") or {}
+        console.print(
+            f"  Indexes — tuning: {t_res.get('status', 'ok')}  ·  "
+            f"python_api: {p_res.get('status', 'ok')}  ·  "
+            f"tdesc classes: {d_res.get('classes', 0):,}"
+        )
+
+    return 0 if res.get("ok") else 1
+
+
 def tui(host: str = "0.0.0.0",
         overrides: dict[str, str | None] | None = None) -> int:
     """Interactive menu for non-technical users."""
@@ -804,7 +958,7 @@ def tui(host: str = "0.0.0.0",
 
     console = Console()
     config = _load_or_build(host, overrides)
-    choices = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "d", "r", "b", "m", "q"]
+    choices = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "d", "r", "b", "m", "i", "q"]
 
     while True:
         if console.is_terminal:
@@ -887,6 +1041,8 @@ def tui(host: str = "0.0.0.0",
             from .roleplay.model_selector import run_nanogpt_model_selector_tui
 
             run_nanogpt_model_selector_tui(console)
+        elif choice == "i":
+            run_reindex_tui(console, config)
         elif choice == "b":
             ui_mode = Prompt.ask("UI mode", choices=["hud", "notification", "modal"], default="hud")
             res = deploy_roleplay_mod(config, reply_ui_mode=ui_mode)
@@ -986,6 +1142,8 @@ def _parser() -> argparse.ArgumentParser:
                         help="fetch NanoGPT / TypeSafe Jev models and configure routing tiers")
     parser.add_argument("--deploy-mod", action="store_true",
                         help="build and deploy Sims 4-ST bridge files into Mods/Sims4ST")
+    parser.add_argument("--reindex", action="store_true",
+                        help="rebuild catalog_index.db from vanilla + Mods CASP/STBL/tuning")
     parser.add_argument("--print-client-config", action="store_true",
                         help="print the OpenCode entry and exit")
     parser.add_argument("--port", type=int, default=None)
@@ -1022,6 +1180,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.deploy_mod:
         config = _load_or_build(args.host, overrides)
         res = deploy_roleplay_mod(config)
+        print(json.dumps(res, indent=2), flush=True)
+        return 0 if res.get("ok") else 1
+    if args.reindex:
+        config = _load_or_build(args.host, overrides)
+        res = reindex_catalog_and_indexes(config, mode="catalog", force=False)
         print(json.dumps(res, indent=2), flush=True)
         return 0 if res.get("ok") else 1
     if args.roleplay:

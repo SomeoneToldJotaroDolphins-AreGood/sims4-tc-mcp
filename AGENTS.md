@@ -15,6 +15,7 @@ This workspace (`/home/baris/Sims4Modding`) and companion extractor (`/home/bari
 ## MCP Server Ownership & Game-PC Sync Workflow
 - **Remote / Game-PC Execution:** The live `sims4-tc-mcp` MCP server runs on the user's game PC where it has direct access to the Steam/Proton Sims 4 user folder, `Mods/`, and extracted tuning/TDESC corpora.
 - **Permission to Extend:** Agents are authorized and encouraged to extend, optimize, and add diagnostic, indexing, or build tools directly in `sims4-tc-mcp` and `ts4-extract` whenever needed.
+- **Always Commit & Push:** After verifying tests pass, always commit your changes and `git push` them to `origin` before concluding so the game PC can immediately `git pull` them.
 - **Mandatory Handoff Rule:** Whenever you modify MCP server tools, indexers, or `ts4-extract`, you **must explicitly tell the user** in your response when to:
   1. Run `git pull` (and `uv sync` if `pyproject.toml` or dependencies changed) on the game PC.
   2. Restart the `sims4-tc-mcp` service/server so the updated MCP tools and schemas take effect.
