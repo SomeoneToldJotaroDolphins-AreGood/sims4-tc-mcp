@@ -1301,4 +1301,124 @@ def test_process_turn_holds_autonomy_even_on_casual_banter(tmp_path):
     assert not any(m == "execute_sim_actions" for m, _p in calls)
 
 
+def test_walk_to_sim_stand_up_object_matching_and_live_validation(tmp_path, monkeypatch):
+    from sims4_mcp.tuning import catalog
+
+    # 1. Plain-text movement & stand-up cue extraction
+    d_walk = heuristic_classify("I walk towards Jane slowly")
+    assert d_walk.needs_action is True
+    assert any("walk" in c.intent.lower() for c in d_walk.action_cues)
+
+    d_stand = heuristic_classify("I stand up")
+    assert d_stand.needs_action is True
+    assert any("stand" in c.intent.lower() for c in d_stand.action_cues)
+
+    home = init_workspace(tmp_path / "st_walk_and_live")
+    cfg = load_config(home)
+
+    validation_calls: list[list[int]] = []
+
+    class _ValidatingBridge:
+        async def call_async(self, method, params=None, timeout=6.0):
+            if method == "filter_valid_affordances":
+                ids = list((params or {}).get("affordance_ids") or [])
+                validation_calls.append(ids)
+                # Simulate pack-missing ID 999123 and valid 77365, 13998, 13983
+                valid = [i for i in ids if i != 999123]
+                return {"ok": True, "available": True, "checked": len(ids), "valid_ids": valid, "invalid_ids": [i for i in ids if i == 999123]}
+            return {"ok": True}
+
+    monkeypatch.setattr(catalog, "catalog_status", lambda: {"indexed": True, "items": 5000})
+    monkeypatch.setattr(
+        catalog,
+        "search_catalog",
+        lambda *_a, **kw: {"count": 0, "results": []}
+        if kw.get("kind") == "buff"
+        else {
+            "count": 3,
+            "results": [
+                {"id": 259665, "kind": "interaction", "name": "Fox_Walk_ToPoint", "display_name": "Walk", "class": "SuperInteraction", "target_type": "object", "tags": ["Actor", "FOX", "Object"]},
+                {"id": 888001, "kind": "interaction", "name": "bar_MixDrink_Unique", "display_name": "Mix Drink", "class": "SuperInteraction", "target_type": "object", "tags": ["Actor", "Object", "Bar"]},
+                {"id": 888002, "kind": "interaction", "name": "terrain-gohere_Custom", "display_name": "Go Here", "class": "GoHereSuperInteraction", "target_type": "object", "tags": ["Actor", "Object"]},
+            ],
+        },
+    )
+
+    harness = RoleplayHarness(cfg, _ValidatingBridge(), home=home)
+    scene = {
+        "sims": [
+            {"sim_id": 1001, "name": "Nova Curious", "age": "YOUNGADULT", "instanced": True},
+            {"sim_id": 2001, "name": "Jane Doe", "age": "YOUNGADULT", "instanced": True},
+        ],
+        "nearby_objects": [
+            {"object_id": 55555, "name": "object_sitSofa_01", "tags": ["func_sofa"], "distance": 1.0, "affordances": []},
+        ],
+    }
+
+    # 2. Walk towards Jane includes 77365, excludes Fox_Walk_ToPoint (259665), unmatchable bar, and raw terrain GoHere
+    inters, _ = harness._gather_jev_action_candidates(
+        player_text="I walk towards Jane",
+        scene=scene,
+        decision=d_walk,
+        actor_age="YOUNGADULT",
+        has_partner=True,
+    )
+    inter_ids = {int(h["id"]) for h in inters}
+    assert 77365 in inter_ids
+    assert 259665 not in inter_ids
+    assert 888001 not in inter_ids
+    assert 888002 not in inter_ids
+
+    walk_hit = next(h for h in inters if int(h["id"]) == 77365)
+    walk_payload = harness._build_sim_action_payload(walk_hit, actor_sim_id=1001, other_sim_id=2001, scene=scene, intent="walk towards")
+    assert walk_payload["target_sim_id"] == 2001
+    assert walk_payload["action_type"] == "walk_to_sim"
+
+    # 3. Stand up includes sim-stand (13983) with target_type=self and clean payload
+    stand_inters, _ = harness._gather_jev_action_candidates(
+        player_text="I stand up",
+        scene=scene,
+        decision=d_stand,
+        actor_age="YOUNGADULT",
+        has_partner=True,
+    )
+    assert any(int(h["id"]) == 13983 for h in stand_inters)
+    stand_hit = next(h for h in stand_inters if int(h["id"]) == 13983)
+    stand_payload = harness._build_sim_action_payload(stand_hit, actor_sim_id=1001, other_sim_id=2001, scene=scene, intent="stand up")
+    assert stand_payload == {"sim_id": 1001, "affordance_id": 13983, "intent": "stand up"}
+
+    # 4. _build_sim_action_payload never emits "actor" or "object" as target_object_tag
+    obj_payload = harness._build_sim_action_payload(
+        {"id": 777001, "name": "fridge_GrabSnack", "display_name": "Grab Snack", "target_type": "object", "tags": ["Actor", "Object", "12345", "Fridge"]},
+        actor_sim_id=1001,
+        other_sim_id=2001,
+        scene={"nearby_objects": []},
+    )
+    assert obj_payload["target_object_tag"] == "fridge"
+
+    # 5. Live affordance validation filters invalid IDs and caches across calls
+    sample_cands = [
+        {"id": 77365, "source": "vanilla:curated"},
+        {"id": 999123, "source": "vanilla"},
+        {"id": 12345, "source": "live_scene"},
+    ]
+    filtered1 = asyncio.run(harness._filter_live_valid_interactions(sample_cands))
+    assert [c["id"] for c in filtered1] == [77365, 12345]
+    assert validation_calls == [[77365, 999123]]
+
+    filtered2 = asyncio.run(harness._filter_live_valid_interactions(sample_cands))
+    assert [c["id"] for c in filtered2] == [77365, 12345]
+    assert len(validation_calls) == 1  # cached!
+
+    # 6. No-op when bridge does not report available=True
+    class _LegacyBridge:
+        async def call_async(self, _method, _params=None, timeout=6.0):
+            return {"ok": True}
+
+    legacy_harness = RoleplayHarness(cfg, _LegacyBridge(), home=home)
+    filtered_legacy = asyncio.run(legacy_harness._filter_live_valid_interactions([{"id": 999123, "source": "vanilla"}]))
+    assert [c["id"] for c in filtered_legacy] == [999123]
+
+
+
 

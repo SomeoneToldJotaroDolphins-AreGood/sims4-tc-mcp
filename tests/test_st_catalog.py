@@ -413,3 +413,28 @@ def test_search_catalog_sql_filters_prevent_age_gender_starvation(tmp_path, monk
     )
     assert empty_hits["count"] == 2
     assert {h["id"] for h in empty_hits["results"]} == {0x9000, 0x9001}
+
+
+def test_is_playable_interaction_hit_filters_animal_debug_and_terrain_noise():
+    bad_hits = [
+        {"id": 259665, "name": "Fox_Walk_ToPoint", "display_name": "Walk", "class": "SuperInteraction", "tags": ["Actor", "FOX", "Object"]},
+        {"id": 331413, "name": "foalInteractions_FoalToHorse_CanterTowards", "display_name": "Canter Towards", "class": "SuperInteraction", "tags": ["TargetSim", "HORSE"]},
+        {"id": 311436, "name": "groupWalkingTrail_walkSolo_walk_arboretum", "display_name": "Walk Around the Arboretum", "class": "SuperInteraction", "tags": ["Actor", "Object"]},
+        {"id": 312457, "name": "waypoint_GroupWalkingTrail_solo_powerWalk", "display_name": "Power Walk", "class": "WaypointInteraction", "tags": ["Actor"]},
+        {"id": 113324, "name": "collapsedSim_WalkInside", "display_name": "Collapsed Sim Walk Inside", "class": "SuperInteraction", "tags": ["Actor"]},
+        {"id": 287851, "name": "terrain-gohere_Werewolf_Scavenge", "display_name": "Scavenge Ground", "class": "GoHereSuperInteraction", "tags": ["PICK_TERRAIN"]},
+        {"id": 396427, "name": "sI_HobbyClass_ListenToLecture_PipeOrgan", "display_name": "**DEBUG**", "class": "SuperInteraction", "tags": ["TargetSim"]},
+        {"id": 165486, "name": "some_interaction", "display_name": "Something", "class": "SuperInteraction", "tags": ["INVALID", "Actor"]},
+    ]
+    for hit in bad_hits:
+        assert catalog.is_playable_interaction_hit(hit, actor_age="YOUNGADULT", query_text="walk towards") is False, hit["name"]
+
+    # Valid human interactions stay allowed
+    good_hits = [
+        {"id": 13998, "name": "sim_Chat", "display_name": "Chat", "class": "SocialSuperInteraction", "tags": ["Friendly"]},
+        {"id": 13983, "name": "sim-stand", "display_name": "Stand Up", "class": "StandSuperInteraction", "tags": ["Actor"]},
+        {"id": 31564, "name": "sit_On_Sofa", "display_name": "Sit", "class": "SuperInteraction", "tags": ["Sit", "Sofa"]},
+    ]
+    for hit in good_hits:
+        assert catalog.is_playable_interaction_hit(hit, actor_age="YOUNGADULT", query_text="sit stand chat") is True, hit["name"]
+

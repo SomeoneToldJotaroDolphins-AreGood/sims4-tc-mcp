@@ -191,9 +191,22 @@ _GENERIC_OBJ_MATCH_STOP_WORDS = frozenset({
     "object", "all", "the", "sim", "func", "interaction", "super",
     "mixer", "generic", "with", "from",
 })
+_NON_OBJECT_TAG_STOP_WORDS = _GENERIC_OBJ_MATCH_STOP_WORDS | frozenset({
+    "actor", "target", "targetsim", "pickedsim", "normal", "invalid",
+    "exit_naturally", "social_group", "ensemble", "teen", "youngadult",
+    "adult", "elder", "child", "toddler", "infant", "fox", "dog", "cat",
+    "horse", "pet", "pick_terrain", "pick_floor", "pick_object", "pick_sim",
+    "on_lot", "is_outside", "greater", "less", "equal", "greater_or_equal",
+    "less_or_equal", "when_visible", "go_inertial", "on_remove", "has_buff",
+    "interaction_super", "interaction_all", "interaction_mixer",
+    "interaction_socialsuper", "speech", "body", "lot", "savedactor1",
+    "savedactor2", "carriedobject", "targetsimposturetarget",
+    "contains_any_tag_in_set", "contains_all_tags_in_set",
+})
 
 _REAL_SOCIAL_BASELINE: list[dict[str, Any]] = [
     {"id": 13998, "kind": "interaction", "name": "sim_Chat", "display_name": "Chat / Talk", "target_type": "sim", "class": "SocialSuperInteraction", "tags": ["Friendly", "Chat"], "source": "vanilla:curated"},
+    {"id": 77365, "kind": "interaction", "name": "terrain-gonear", "display_name": "Walk Towards / Approach", "target_type": "sim", "class": "GoHereSuperInteraction", "tags": ["Walk", "Approach", "Closer", "Move", "Come", "Step", "Over"], "source": "vanilla:curated", "action_type": "walk_to_sim"},
     {"id": 130523, "kind": "interaction", "name": "socialMixer_Greetings_Wave", "display_name": "Wave Hello", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Greeting", "Wave"], "source": "vanilla:curated"},
     {"id": 26909, "kind": "interaction", "name": "mixer_social_AskAboutDay_targeted_Friendly_alwaysOn", "display_name": "Ask About Day / Warm Chat", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Friendly", "Chat"], "source": "vanilla:curated"},
     {"id": 26913, "kind": "interaction", "name": "mixer_social_Flatter_targeted_Friendly_alwaysOn", "display_name": "Compliment / Flatter", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Friendly", "Compliment"], "source": "vanilla:curated"},
@@ -214,6 +227,10 @@ _REAL_SOCIAL_BASELINE: list[dict[str, Any]] = [
     {"id": 98293, "kind": "interaction", "name": "mixer_social_KissHands_targeted_romance_emotionSpecific", "display_name": "Kiss Hands", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Kiss"], "source": "vanilla:curated"},
     {"id": 26167, "kind": "interaction", "name": "mixer_social_CaressCheek_targeted_romance_highScore", "display_name": "Caress Cheek", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Caress"], "source": "vanilla:curated"},
     {"id": 26168, "kind": "interaction", "name": "mixer_social_BlowAKiss_targeted_romance_highScore", "display_name": "Blow a Kiss", "target_type": "sim", "class": "SocialMixerInteraction", "tags": ["Romance", "Kiss"], "source": "vanilla:curated"},
+]
+
+_REAL_SELF_BASELINE: list[dict[str, Any]] = [
+    {"id": 13983, "kind": "interaction", "name": "sim-stand", "display_name": "Stand Up", "target_type": "self", "class": "StandSuperInteraction", "tags": ["Stand", "StandUp", "GetUp", "Posture"], "source": "vanilla:curated"},
 ]
 
 _REAL_BUFF_BASELINE: list[dict[str, Any]] = [
@@ -378,6 +395,7 @@ class RoleplayHarness:
         self.llm: LLMClient = llm or OpenAICompatClient()
         self.systemone: SystemOneClient = systemone or SystemOneClient()
         self._card_sim_bindings: dict[str, int] = {}
+        self._live_affordance_cache: dict[int, bool] = {}
         catalog.seed_builtin_fallback_catalog()
 
     def bind_card_sim(self, card_id: str, sim_id: int) -> None:
@@ -574,6 +592,97 @@ class RoleplayHarness:
             lines.append("Nearby Surroundings: " + ", ".join(surroundings))
         return "\n".join(lines)
 
+    async def _filter_live_valid_interactions(
+        self, candidates: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        if not candidates:
+            return []
+        unchecked: list[int] = []
+        seen_unchecked: set[int] = set()
+        for item in candidates:
+            if str(item.get("source") or "") == "live_scene":
+                continue
+            try:
+                aid = int(item.get("id") or 0)
+            except (TypeError, ValueError):
+                continue
+            if aid <= 0 or aid in self._live_affordance_cache or aid in seen_unchecked:
+                continue
+            seen_unchecked.add(aid)
+            unchecked.append(aid)
+
+        if unchecked:
+            try:
+                res = await self.bridge.call_async(
+                    "filter_valid_affordances",
+                    {"affordance_ids": unchecked},
+                    timeout=3.0,
+                )
+            except Exception:  # noqa: BLE001 - older bridges/mocks may not implement filter_valid_affordances
+                res = None
+            if isinstance(res, dict) and res.get("available") and isinstance(res.get("valid_ids"), list):
+                valid_set = {int(v) for v in res["valid_ids"]}
+                for aid in unchecked:
+                    self._live_affordance_cache[aid] = aid in valid_set
+
+        return [
+            item
+            for item in candidates
+            if str(item.get("source") or "") == "live_scene"
+            or self._live_affordance_cache.get(int(item.get("id") or 0), True)
+        ]
+
+    @staticmethod
+    def _match_scene_object_id(hit: dict[str, Any], nearby_objects: list[dict[str, Any]]) -> int | None:
+        raw_parts = (
+            re.split(r"[^A-Za-z0-9]+", str(hit.get("display_name") or ""))
+            + re.split(r"[^A-Za-z0-9]+", str(hit.get("name") or ""))
+            + [str(t) for t in (hit.get("tags") or [])]
+        )
+        hit_words = {
+            w.lower()
+            for w in raw_parts
+            if len(w) >= 3 and not w.isdigit() and w.lower() not in _NON_OBJECT_TAG_STOP_WORDS
+        }
+        if not hit_words:
+            return None
+        for obj in nearby_objects:
+            obj_id = obj.get("object_id")
+            if obj_id is None:
+                continue
+            raw_obj_name = str(obj.get("name") or "").lower()
+            obj_tags_low = [str(t).lower() for t in (obj.get("tags") or [])]
+            if any(skip in raw_obj_name for skip in _IGNORED_SCENE_OBJECTS):
+                continue
+            if any(skip in obj_tags_low for skip in _IGNORED_SCENE_OBJECTS):
+                continue
+            obj_blob = " ".join([raw_obj_name] + obj_tags_low)
+            if any(tok in obj_blob for tok in hit_words):
+                return int(obj_id)
+        return None
+
+    async def _pre_resolve_catalog_live(self, decision: RouterDecision) -> str:
+        raw = await asyncio.to_thread(self._pre_resolve_catalog, decision)
+        if not raw:
+            return raw
+        id_re = re.compile(r"^- interaction id=(\d+)\b")
+        inter_ids: list[dict[str, Any]] = []
+        for line in raw.splitlines():
+            m = id_re.match(line)
+            if m:
+                inter_ids.append({"id": int(m.group(1)), "source": "catalog"})
+        if not inter_ids:
+            return raw
+        valid = await self._filter_live_valid_interactions(inter_ids)
+        valid_set = {int(v["id"]) for v in valid}
+        kept_lines = []
+        for line in raw.splitlines():
+            m = id_re.match(line)
+            if m and int(m.group(1)) not in valid_set:
+                continue
+            kept_lines.append(line)
+        return "\n".join(kept_lines)
+
     def _pre_resolve_catalog(self, decision: RouterDecision) -> str:
         lines: list[str] = []
         seen: set[tuple[str, int]] = set()
@@ -616,6 +725,13 @@ class RoleplayHarness:
                     ).lower()
                     if any(tok in blob for tok in cue_tokens):
                         _append_hits([base_hit])
+                for self_hit in _REAL_SELF_BASELINE:
+                    blob = " ".join(
+                        [str(self_hit.get("name") or ""), str(self_hit.get("display_name") or "")]
+                        + [str(t) for t in (self_hit.get("tags") or [])]
+                    ).lower()
+                    if any(tok in blob for tok in cue_tokens):
+                        _append_hits([self_hit])
         if decision.needs_state_mutation:
             _append_hits(list(_REAL_BUFF_BASELINE))
             for hit in catalog.search_catalog("happy flirty", kind="buff", limit=3).get("results") or []:
@@ -808,7 +924,9 @@ class RoleplayHarness:
     ) -> list[dict[str, Any]]:
         names = sim_names or {}
         lookup: dict[int, dict[str, Any]] = {
-            int(item["id"]): item for item in _REAL_SOCIAL_BASELINE if item.get("id") is not None
+            int(item["id"]): item
+            for item in (_REAL_SOCIAL_BASELINE + _REAL_SELF_BASELINE)
+            if item.get("id") is not None
         }
         if aff_lookup:
             lookup.update({int(k): v for k, v in aff_lookup.items()})
@@ -1107,6 +1225,15 @@ class RoleplayHarness:
             if not has_partner and ttype == "sim":
                 return
             src = str(hit.get("source") or "")
+            if is_full_catalog and ttype == "object" and src not in ("live_scene", "vanilla:curated", "vanilla:seed"):
+                cls_low = str(hit.get("class") or "").lower()
+                if "goheresuperinteraction" in cls_low:
+                    return
+                if nearby_sorted:
+                    matched_oid = self._match_scene_object_id(hit, nearby_sorted)
+                    if matched_oid is None:
+                        return
+                    hit = {**hit, "_target_object_id": matched_oid}
             if ttype == "sim" and src not in ("vanilla:curated", "vanilla:seed"):
                 upper_tags = {str(t).upper() for t in (hit.get("tags") or [])}
                 cls_low = str(hit.get("class") or "").lower()
@@ -1140,6 +1267,15 @@ class RoleplayHarness:
                     break
 
         baseline_sorted = sorted(_REAL_SOCIAL_BASELINE, key=_score_baseline_social)
+
+        if is_full_catalog:
+            for self_hit in _REAL_SELF_BASELINE:
+                blob = " ".join(
+                    [str(self_hit.get("name") or ""), str(self_hit.get("display_name") or "")]
+                    + [str(t) for t in (self_hit.get("tags") or [])]
+                ).lower()
+                if any(tok in blob for tok in q_words):
+                    _append_hit(dict(self_hit))
 
         if has_obj_cue:
             # Object-directed turn: live scene object affordances FIRST (up to 10 slots)
@@ -1226,40 +1362,34 @@ class RoleplayHarness:
         if resolved_intent:
             payload["intent"] = resolved_intent
         target_type = str(hit.get("target_type") or "")
+        if target_type == "self":
+            return payload
         if target_type == "object":
             if hit.get("_target_object_id") is not None:
                 payload["target_object_id"] = int(hit["_target_object_id"])
             else:
-                hit_words = {
-                    w.lower()
-                    for w in (
-                        str(hit.get("display_name") or "").split()
-                        + str(hit.get("name") or "").replace("_", " ").split()
-                        + [str(t) for t in (hit.get("tags") or [])]
-                    )
-                    if len(w) >= 3 and w.lower() not in _GENERIC_OBJ_MATCH_STOP_WORDS
-                }
-                matched_obj_id = None
-                for obj in scene.get("nearby_objects") or []:
-                    raw_obj_name = str(obj.get("name") or "").lower()
-                    obj_tags_low = [str(t).lower() for t in (obj.get("tags") or [])]
-                    if any(skip in raw_obj_name for skip in _IGNORED_SCENE_OBJECTS):
-                        continue
-                    if any(skip in obj_tags_low for skip in _IGNORED_SCENE_OBJECTS):
-                        continue
-                    obj_blob = " ".join([raw_obj_name] + obj_tags_low)
-                    if any(tok in obj_blob for tok in hit_words):
-                        matched_obj_id = obj.get("object_id")
-                        break
+                matched_obj_id = RoleplayHarness._match_scene_object_id(
+                    hit, list(scene.get("nearby_objects") or [])
+                )
                 if matched_obj_id is not None:
                     payload["target_object_id"] = int(matched_obj_id)
                 else:
-                    tags = [str(t).lower() for t in (hit.get("tags") or []) if str(t).strip()]
-                    payload["target_object_tag"] = tags[0] if tags else str(hit.get("display_name") or "").lower()
+                    clean_tags = [
+                        str(t).lower()
+                        for t in (hit.get("tags") or [])
+                        if str(t).strip()
+                        and not str(t).strip().isdigit()
+                        and str(t).strip().lower() not in _NON_OBJECT_TAG_STOP_WORDS
+                    ]
+                    payload["target_object_tag"] = (
+                        clean_tags[0] if clean_tags else str(hit.get("display_name") or "").lower()
+                    )
         elif target_type == "sim" and other_sim_id != actor_sim_id:
             payload["target_sim_id"] = other_sim_id
             payload["fallback_gesture"] = "sim_Chat"
             payload["fallback_affordance_id"] = 13998
+            if hit.get("action_type") == "walk_to_sim" or int(hit["id"]) in (77365, 14410):
+                payload["action_type"] = "walk_to_sim"
         return payload
 
     async def _run_jev_action_selector(
@@ -1305,6 +1435,7 @@ class RoleplayHarness:
                 actor_age=actor_age,
                 has_partner=has_partner,
             )
+            interactions = (await self._filter_live_valid_interactions(interactions))[:25]
             inter_by_key = {f"id_{int(h['id'])}": h for h in interactions}
             buff_by_key = {f"id_{int(b['id'])}": b for b in buffs}
 
@@ -1459,12 +1590,15 @@ class RoleplayHarness:
             ]
 
             # De-conflict mutual simultaneous socials targeting each other in the same tick
+            # (allow both Sims to walk toward each other simultaneously)
             if (
                 len(chosen_actions) == 2
                 and chosen_actions[0].get("target_sim_id") is not None
                 and chosen_actions[1].get("target_sim_id") is not None
                 and int(chosen_actions[0]["target_sim_id"]) == int(chosen_actions[1]["sim_id"])
                 and int(chosen_actions[1]["target_sim_id"]) == int(chosen_actions[0]["sim_id"])
+                and chosen_actions[0].get("action_type") != "walk_to_sim"
+                and chosen_actions[1].get("action_type") != "walk_to_sim"
             ):
                 if (
                     int(chosen_actions[0].get("affordance_id") or 0) == 13998
@@ -1654,7 +1788,7 @@ class RoleplayHarness:
         )
 
         # Pre-resolve candidate tuning IDs
-        pre_resolved = await asyncio.to_thread(self._pre_resolve_catalog, decision)
+        pre_resolved = await self._pre_resolve_catalog_live(decision)
         preset = load_director_preset(self.config.director_preset, self.home)
         director_block = format_director_block(
             preset,

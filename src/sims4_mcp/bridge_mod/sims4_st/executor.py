@@ -11,6 +11,22 @@ from .context import BIT_HAS_MET, _object_name, _resolve_tag_name, _safe_name, _
 
 SIM_CHAT_AFFORDANCE_ID = 13998
 SMILE_AFFORDANCE_ID = 25824
+TERRAIN_GONEAR_AFFORDANCE_ID = 77365
+TERRAIN_GOHERE_AFFORDANCE_ID = 14410
+SIM_STAND_AFFORDANCE_ID = 13983
+
+_WALK_TO_SIM_PRIMARY_TOKENS = frozenset(("walk", "approach", "stroll", "stride"))
+_WALK_TO_SIM_PHRASES = (
+    "step closer", "move closer", "come closer", "come over",
+    "walk over", "walk up", "walk toward", "walk to",
+)
+_EXPLICIT_SOCIAL_VERBS = frozenset((
+    "hug", "embrace", "cuddle", "kiss", "smooch", "makeout", "flirt", "wink",
+    "seduc", "compliment", "flatter", "joke", "laugh", "wave", "greet",
+    "comfort", "cheer", "console", "highfive", "apologize", "argue", "yell",
+    "insult", "slap", "dance", "whisper", "tease", "caress", "rose",
+))
+_STAND_INTENT_TOKENS = frozenset(("stand", "standup", "getup"))
 
 _STOP_WORDS = frozenset((
     "i", "me", "my", "myself", "you", "your", "the", "a", "an", "at", "on",
@@ -24,7 +40,8 @@ _AGE_AND_NOISE_TOKENS = frozenset((
 _CORE_VERBS = (
     "sit", "sleep", "nap", "relax", "drink", "eat", "cook", "read",
     "watch", "wash", "shower", "bath", "use", "play", "write",
-    "browse", "make",
+    "browse", "make", "stand", "dance", "clean", "listen", "paint",
+    "sing", "exercise", "workout", "swim", "garden", "grab", "pour", "brew",
 )
 _OBJECT_SYNONYMS = {
     "bed": ("bed", "func_bed", "buycat_bed", "sleepsurface"),
@@ -104,6 +121,7 @@ _SOCIAL_INTENT_SYNONYMS = {
 }
 _BAD_SOCIAL_TOKENS = (
     "toddler", "infant", "child", "childonly", "pet", "dog", "cat", "horse",
+    "fox", "foal", "chicken", "cow", "llama", "sheep", "goat", "rabbit",
     "ghost", "vampire", "werewolf", "mermaid", "spellcaster", "alien", "servo",
     "grim", "death", "carry_hug", "stuffedanimal", "debug", "cheat",
     "autonomous_only", "_autonomous", "picker", "leave_lot", "leavelot",
@@ -954,7 +972,7 @@ def _find_host_social_si(sim, target_sim, require_running=False):
     return best_ready if best_ready is not None else best_queued
 
 
-def _make_context(sim, priority_name="high", insert_name="next"):
+def _make_context(sim, priority_name="high", insert_name="next", pick=None):
     from interactions.context import InteractionContext, QueueInsertStrategy
     from interactions.priority import Priority
 
@@ -973,12 +991,218 @@ def _make_context(sim, priority_name="high", insert_name="next"):
         "SOURCE_SCRIPT_WITH_USER_INTENT",
         InteractionContext.SOURCE_SCRIPT,
     )
-    return InteractionContext(
-        sim,
-        source,
-        pmap.get(str(priority_name).lower(), Priority.High),
-        insert_strategy=imap.get(str(insert_name).lower(), QueueInsertStrategy.NEXT),
-    )
+    prio = pmap.get(str(priority_name).lower(), Priority.High)
+    ins = imap.get(str(insert_name).lower(), QueueInsertStrategy.NEXT)
+    if pick is not None:
+        try:
+            return InteractionContext(sim, source, prio, insert_strategy=ins, pick=pick)
+        except TypeError:
+            pass
+    return InteractionContext(sim, source, prio, insert_strategy=ins)
+
+
+def filter_valid_affordances(params):
+    """Return valid/invalid affordance IDs loaded in the running game client."""
+    raw_ids = params.get("affordance_ids") or []
+    try:
+        import services
+        from sims4.resources import Types
+        inter_mgr = services.get_instance_manager(Types.INTERACTION)
+    except Exception:
+        return {"ok": True, "available": False, "checked": 0, "valid_ids": [], "invalid_ids": []}
+    if inter_mgr is None or not callable(getattr(inter_mgr, "get", None)):
+        return {"ok": True, "available": False, "checked": 0, "valid_ids": [], "invalid_ids": []}
+
+    checked = []
+    seen = set()
+    for raw_aid in raw_ids:
+        if len(checked) >= 500:
+            break
+        try:
+            aid = int(raw_aid)
+        except Exception:
+            continue
+        if aid <= 0 or aid in seen:
+            continue
+        seen.add(aid)
+        checked.append(aid)
+
+    valid_ids = []
+    invalid_ids = []
+    for aid in checked:
+        try:
+            aff = inter_mgr.get(aid)
+        except Exception:
+            aff = None
+        if aff is not None and not getattr(aff, "cheat", False) and not getattr(aff, "debug", False):
+            valid_ids.append(aid)
+        else:
+            invalid_ids.append(aid)
+
+    return {
+        "ok": True,
+        "available": True,
+        "checked": len(checked),
+        "valid_ids": valid_ids,
+        "invalid_ids": invalid_ids,
+    }
+
+
+def _make_vector3(x, y, z, template=None):
+    try:
+        from sims4.math import Vector3
+        return Vector3(float(x), float(y), float(z))
+    except Exception:
+        pass
+    if template is not None:
+        try:
+            return type(template)(float(x), float(y), float(z))
+        except Exception:
+            pass
+
+    class _SimpleVec3(object):
+        def __init__(self, vx, vy, vz):
+            self.x = float(vx)
+            self.y = float(vy)
+            self.z = float(vz)
+
+    return _SimpleVec3(x, y, z)
+
+
+def _compute_approach_position(sim, target_sim, standoff=1.1):
+    tpos = getattr(target_sim, "position", None)
+    if tpos is None:
+        return None
+    spos = getattr(sim, "position", None)
+    tx = float(getattr(tpos, "x", 0.0))
+    ty = float(getattr(tpos, "y", 0.0))
+    tz = float(getattr(tpos, "z", 0.0))
+    if spos is not None:
+        dx = float(getattr(spos, "x", tx)) - tx
+        dz = float(getattr(spos, "z", tz)) - tz
+        dist = math.sqrt(dx * dx + dz * dz)
+        if dist > float(standoff) + 0.2 and dist > 0.0001:
+            scale = float(standoff) / dist
+            return _make_vector3(tx + dx * scale, ty, tz + dz * scale, template=tpos)
+    fwd = getattr(target_sim, "forward", None)
+    if fwd is not None:
+        fx = float(getattr(fwd, "x", 0.0))
+        fz = float(getattr(fwd, "z", 0.0))
+        flen = math.sqrt(fx * fx + fz * fz)
+        if flen > 0.0001:
+            scale = 0.9 / flen
+            return _make_vector3(tx + fx * scale, ty, tz + fz * scale, template=tpos)
+    return _make_vector3(tx, ty, tz, template=tpos)
+
+
+def _make_terrain_point_and_pick(sim, target_sim, pick_type):
+    pos = _compute_approach_position(sim, target_sim)
+    if pos is None:
+        return None, None
+    routing_surface = getattr(target_sim, "routing_surface", None) or getattr(sim, "routing_surface", None)
+    try:
+        import placement
+        start_loc = placement.create_starting_location(position=pos, routing_surface=routing_surface)
+        fgl_ctx = placement.create_fgl_context_for_sim(start_loc, sim)
+        fgl_res = placement.find_good_location(fgl_ctx)
+        if fgl_res and fgl_res[0] is not None:
+            pos = fgl_res[0]
+    except Exception:
+        pass
+
+    terrain_pt = None
+    try:
+        from objects.terrain import TerrainPoint
+        create_fn = getattr(TerrainPoint, "create_for_position_and_orientation", None)
+        if callable(create_fn):
+            terrain_pt = create_fn(pos, routing_surface)
+        if terrain_pt is None:
+            import routing
+            loc = routing.Location(pos, None, routing_surface)
+            terrain_pt = TerrainPoint(loc)
+    except Exception:
+        terrain_pt = None
+
+    pick = None
+    try:
+        from server.pick_info import PickInfo
+        pick = PickInfo(
+            pick_type=pick_type,
+            target=terrain_pt,
+            location=pos,
+            routing_surface=routing_surface,
+        )
+    except Exception:
+        pick = None
+
+    return terrain_pt, pick
+
+
+def _dispatch_walk_to_sim(sim, target_sim, inter_mgr, priority_name="high", insert_name="next"):
+    if inter_mgr is None or target_sim is None:
+        return False, "failed", "walk_unavailable", None
+    aff_cands = []
+    for cid in (TERRAIN_GONEAR_AFFORDANCE_ID, TERRAIN_GOHERE_AFFORDANCE_ID):
+        cand = inter_mgr.get(cid)
+        if cand is not None:
+            aff_cands.append(cand)
+    if not aff_cands:
+        return False, "failed", "walk_unavailable", None
+
+    try:
+        from server.pick_info import PickType
+        pick_types = (PickType.PICK_TERRAIN, PickType.PICK_FLOOR)
+    except Exception:
+        pick_types = (6, 5)
+
+    last_reason = None
+    for aff in aff_cands:
+        for ptype in pick_types:
+            terrain_pt, pick = _make_terrain_point_and_pick(sim, target_sim, ptype)
+            if terrain_pt is None:
+                last_reason = "terrain_point_unavailable"
+                continue
+            ctx = _make_context(sim, priority_name=priority_name, insert_name=insert_name, pick=pick)
+            try:
+                res = sim.push_super_affordance(aff, terrain_pt, ctx)
+            except Exception:
+                last_reason = "walk_push_error"
+                continue
+            if res:
+                return True, "queued", None, aff
+            last_reason = _reject_reason(res, "push_rejected")
+    return False, "failed", last_reason or "walk_unavailable", None
+
+
+def _is_walk_to_sim_action(act, aff_id, affordance, has_other_target_sim):
+    if not has_other_target_sim:
+        return False
+    if str(act.get("action_type") or "").lower() == "walk_to_sim":
+        return True
+    try:
+        aid_int = int(aff_id or 0)
+    except (TypeError, ValueError):
+        aid_int = 0
+    if aid_int in (TERRAIN_GONEAR_AFFORDANCE_ID, TERRAIN_GOHERE_AFFORDANCE_ID):
+        return True
+    if affordance is not None:
+        return False
+    intent = str(act.get("intent") or "").strip().lower()
+    if not intent:
+        return False
+    raw_tokens = set(_split_tokens(intent))
+    for tok in list(raw_tokens):
+        for root in _normalize_action_token(tok):
+            if root in _EXPLICIT_SOCIAL_VERBS:
+                return False
+    for phrase in _WALK_TO_SIM_PHRASES:
+        if phrase in intent:
+            return True
+    for tok in raw_tokens:
+        for root in _normalize_action_token(tok):
+            if root in _WALK_TO_SIM_PRIMARY_TOKENS:
+                return True
+    return False
 
 
 def _reject_reason(res, default_reason="push_rejected"):
@@ -2123,6 +2347,46 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
 
         orig_affordance = affordance
         req_aff_name = getattr(orig_affordance, "__name__", "") if orig_affordance is not None else ""
+        missing_obj = bool((target_obj_id or target_obj_tag) and target is None)
+        last_reason = None
+
+        # Route directly to another Sim for walk/approach actions instead of pushing a bogus affordance.
+        if _is_walk_to_sim_action(act, aff_id, affordance, has_other_target_sim):
+            ok_walk, status_walk, walk_reason, used_walk_aff = _dispatch_walk_to_sim(
+                sim,
+                target_sim_obj,
+                inter_mgr,
+                priority_name=priority_name,
+                insert_name=insert_name,
+            )
+            if ok_walk:
+                used_walk_gid = int(getattr(used_walk_aff, "guid64", 0) or 0)
+                walk_entry = {
+                    "sim_id": sim_id,
+                    "target_sim_id": int(target_sim_id),
+                    "affordance_id": used_walk_gid,
+                    "affordance": getattr(used_walk_aff, "__name__", ""),
+                    "status": status_walk,
+                    "fallback_used": False,
+                }
+                if sim_name:
+                    walk_entry["sim_name"] = sim_name
+                if target_sim_name:
+                    walk_entry["target_sim_name"] = target_sim_name
+                try:
+                    req_aid_int = int(aff_id or 0)
+                except (TypeError, ValueError):
+                    req_aid_int = 0
+                if req_aid_int and req_aid_int != used_walk_gid:
+                    walk_entry["adapted"] = True
+                    walk_entry["requested_affordance_id"] = aff_id
+                    if req_aff_name:
+                        walk_entry["requested_affordance"] = req_aff_name
+                    walk_entry["adapt_reason"] = "affordance_unavailable" if affordance is None else "walk_to_sim_routing"
+                results.append(walk_entry)
+                continue
+            last_reason = walk_reason
+
         adapted_initial = False
         if has_other_target_sim and affordance is None and act.get("intent"):
             init_socials = _find_live_social_affordances(
@@ -2135,9 +2399,19 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
             if init_socials:
                 affordance = init_socials[0]
                 adapted_initial = True
+        elif not has_other_target_sim and not is_obj_target and not missing_obj and affordance is None and act.get("intent"):
+            intent_low = str(act.get("intent") or "").lower()
+            intent_toks = set(_split_tokens(intent_low))
+            if (
+                intent_toks.intersection(_STAND_INTENT_TOKENS)
+                or "stand up" in intent_low
+                or "get up" in intent_low
+            ):
+                stand_aff = inter_mgr.get(SIM_STAND_AFFORDANCE_ID)
+                if stand_aff is not None:
+                    affordance = stand_aff
+                    adapted_initial = True
 
-        missing_obj = bool((target_obj_id or target_obj_tag) and target is None)
-        last_reason = None
         if affordance is not None and not missing_obj:
             ok, status, reason = _dispatch_single(
                 sim,
@@ -2366,6 +2640,43 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
             if adapted_ok:
                 continue
 
+        # Live self-affordance adaptation if a self-targeted action was rejected or missing
+        if not has_other_target_sim and not is_obj_target and not missing_obj and (affordance is not None or act.get("intent")):
+            orig_reason = last_reason
+            self_ok = False
+            for live_aff in _find_live_object_affordances(
+                sim,
+                sim,
+                requested_affordance=affordance,
+                intent=act.get("intent"),
+                sim_info=sim_info,
+            ):
+                ok_live, status_live, reason_live, _used_cand = _push_super_with_parts(
+                    sim, live_aff, sim, context, claimed_parts=claimed_parts
+                )
+                if ok_live:
+                    self_entry = {
+                        "sim_id": sim_id,
+                        "affordance_id": int(getattr(live_aff, "guid64", 0) or 0),
+                        "affordance": getattr(live_aff, "__name__", ""),
+                        "requested_affordance_id": aff_id,
+                        "status": status_live,
+                        "adapted": True,
+                        "fallback_used": False,
+                    }
+                    if sim_name:
+                        self_entry["sim_name"] = sim_name
+                    if req_aff_name:
+                        self_entry["requested_affordance"] = req_aff_name
+                    if orig_reason:
+                        self_entry["adapt_reason"] = orig_reason
+                    results.append(self_entry)
+                    self_ok = True
+                    break
+                last_reason = reason_live
+            if self_ok:
+                continue
+
         # Fallback tier: never push a social mixer onto a furniture object or self
         explicit_fb_id = act.get("fallback_affordance_id")
         fb_reason = "missing_object" if missing_obj else (last_reason or "affordance_unavailable")
@@ -2453,11 +2764,13 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
             err_entry["target_object"] = _object_name(target)
             err_entry["available_affordances"] = _sample_object_affordances(target, limit=6)
         log_warn(
-            "action_failed sim={} target_sim={} aff={}({}) reason={}".format(
+            "action_failed sim={} target_sim={} aff={}({}) loaded={} intent={} reason={}".format(
                 sim_id,
                 int(target_sim_id) if has_other_target_sim else 0,
                 req_aff_name,
                 aff_id,
+                orig_affordance is not None,
+                act.get("intent") or "",
                 fb_reason,
             )
         )

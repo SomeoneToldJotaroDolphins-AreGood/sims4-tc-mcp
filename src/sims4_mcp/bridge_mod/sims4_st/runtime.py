@@ -4,7 +4,12 @@
 from .adapters import AdapterRegistry
 from .config import load_bridge_config, log_info
 from .context import get_scene_context
-from .executor import PendingMixerQueue, SceneAutonomyLock, execute_sim_actions
+from .executor import (
+    PendingMixerQueue,
+    SceneAutonomyLock,
+    execute_sim_actions,
+    filter_valid_affordances,
+)
 from .ipc import BridgeIPCClient
 from .state_mutator import (
     apply_sim_appearance_rpc,
@@ -193,6 +198,9 @@ class BridgeRuntime(object):
 
         if method == "filter_valid_casparts":
             return filter_valid_casparts(params)
+
+        if method == "filter_valid_affordances":
+            return filter_valid_affordances(params)
 
         if method == "open_sim_in_cas":
             return open_sim_in_cas(params)

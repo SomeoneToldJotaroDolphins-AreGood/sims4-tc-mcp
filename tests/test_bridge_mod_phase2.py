@@ -3181,6 +3181,244 @@ def test_delete_sim_destroys_removes_cleans_empty_household_and_guards_active(mo
     assert res_missing["ok"] is False
 
 
+def test_filter_valid_affordances_walk_to_sim_and_self_stand(monkeypatch):
+    import sys
+    import types
+
+    from sims4_mcp.bridge_mod.sims4_st import executor as exec_mod
+    from sims4_mcp.bridge_mod.sims4_st import runtime as rt_mod
+
+    class FakeVec3:
+        def __init__(self, x, y, z):
+            self.x = float(x)
+            self.y = float(y)
+            self.z = float(z)
+
+    class FakeTerrainPoint:
+        def __init__(self, location):
+            self.location = location
+
+        @classmethod
+        def create_for_position_and_orientation(cls, pos, routing_surface):
+            return types.SimpleNamespace(position=pos, routing_surface=routing_surface, is_terrain=True)
+
+    class FakePickInfo:
+        def __init__(self, pick_type=0, target=None, location=None, routing_surface=None):
+            self.pick_type = pick_type
+            self.target = target
+            self.location = location
+            self.routing_surface = routing_surface
+
+    class FakePickType:
+        PICK_TERRAIN = 6
+        PICK_FLOOR = 5
+
+    class FakeInteractionContext:
+        SOURCE_SCRIPT = 1
+        SOURCE_SCRIPT_WITH_USER_INTENT = 2
+
+        def __init__(self, sim, source, priority, insert_strategy=None, pick=None):
+            self.sim = sim
+            self.source = source
+            self.priority = priority
+            self.insert_strategy = insert_strategy
+            self.pick = pick
+
+    services_mod = types.ModuleType("services")
+    monkeypatch.setitem(sys.modules, "services", services_mod)
+
+    sims4_pkg = types.ModuleType("sims4")
+    resources_mod = types.ModuleType("sims4.resources")
+    resources_mod.Types = types.SimpleNamespace(INTERACTION=1, RELATIONSHIP_BIT=2)
+    math_mod = types.ModuleType("sims4.math")
+    math_mod.Vector3 = FakeVec3
+    sims4_pkg.resources = resources_mod
+    sims4_pkg.math = math_mod
+    monkeypatch.setitem(sys.modules, "sims4", sims4_pkg)
+    monkeypatch.setitem(sys.modules, "sims4.resources", resources_mod)
+    monkeypatch.setitem(sys.modules, "sims4.math", math_mod)
+
+    inter_pkg = types.ModuleType("interactions")
+    prio_mod = types.ModuleType("interactions.priority")
+    prio_mod.Priority = types.SimpleNamespace(Low=1, High=2, Critical=3)
+    ctx_mod = types.ModuleType("interactions.context")
+    ctx_mod.InteractionContext = FakeInteractionContext
+    ctx_mod.QueueInsertStrategy = types.SimpleNamespace(NEXT=1, FIRST=2, LAST=3)
+    inter_pkg.priority = prio_mod
+    inter_pkg.context = ctx_mod
+    monkeypatch.setitem(sys.modules, "interactions", inter_pkg)
+    monkeypatch.setitem(sys.modules, "interactions.priority", prio_mod)
+    monkeypatch.setitem(sys.modules, "interactions.context", ctx_mod)
+
+    terrain_mod = types.ModuleType("objects.terrain")
+    terrain_mod.TerrainPoint = FakeTerrainPoint
+    objects_pkg = types.ModuleType("objects")
+    objects_pkg.terrain = terrain_mod
+    monkeypatch.setitem(sys.modules, "objects", objects_pkg)
+    monkeypatch.setitem(sys.modules, "objects.terrain", terrain_mod)
+
+    pick_mod = types.ModuleType("server.pick_info")
+    pick_mod.PickInfo = FakePickInfo
+    pick_mod.PickType = FakePickType
+    server_pkg = types.ModuleType("server")
+    server_pkg.pick_info = pick_mod
+    monkeypatch.setitem(sys.modules, "server", server_pkg)
+    monkeypatch.setitem(sys.modules, "server.pick_info", pick_mod)
+
+    class FakeAff:
+        def __init__(self, gid, name, is_super=True, cheat=False, debug=False):
+            self.guid64 = gid
+            self.__name__ = name
+            self.is_super = is_super
+            self.cheat = cheat
+            self.debug = debug
+
+    aff_chat = FakeAff(13998, "sim_Chat")
+    aff_gonear = FakeAff(77365, "terrain-gonear")
+    aff_gohere = FakeAff(14410, "terrain-gohere")
+    aff_stand = FakeAff(13983, "sim-stand")
+    aff_cheat = FakeAff(99001, "cheat_Aff", cheat=True)
+    aff_debug = FakeAff(99002, "debug_Aff", debug=True)
+
+    aff_map = {
+        13998: aff_chat,
+        77365: aff_gonear,
+        14410: aff_gohere,
+        13983: aff_stand,
+        99001: aff_cheat,
+        99002: aff_debug,
+    }
+
+    pushed_calls = []
+    reject_gonear_terrain = [False]
+    reject_all_terrain = [False]
+
+    class FakeSim:
+        def __init__(self, sim_id, pos, fwd):
+            self.sim_id = sim_id
+            self.is_sim = True
+            self.position = pos
+            self.forward = fwd
+            self.routing_surface = ("world", 0)
+            self.parts = ()
+            self.sim_info = None
+
+        def get_all_running_and_queued_interactions(self):
+            return []
+
+        def super_affordances(self):
+            return [aff_stand]
+
+        def push_super_affordance(self, affordance, target, context):
+            pushed_calls.append((self.sim_id, affordance.guid64, target, getattr(context, "pick", None)))
+
+            class _RejectResult:
+                def __init__(self, reason):
+                    self.test_result = types.SimpleNamespace(reason=reason)
+
+                def __bool__(self):
+                    return False
+
+            if affordance.guid64 in (77365, 14410) and reject_all_terrain[0]:
+                return _RejectResult("routing_blocked")
+            if (
+                affordance.guid64 == 77365
+                and reject_gonear_terrain[0]
+                and getattr(getattr(context, "pick", None), "pick_type", None) == FakePickType.PICK_TERRAIN
+            ):
+                return _RejectResult("no_terrain_pick")
+            return True
+
+    sim_a = FakeSim(1001, FakeVec3(0.0, 0.0, 0.0), FakeVec3(0.0, 0.0, 1.0))
+    sim_b = FakeSim(2002, FakeVec3(5.0, 0.0, 0.0), FakeVec3(-1.0, 0.0, 0.0))
+
+    class FakeSimInfo:
+        def __init__(self, sim_inst, first, last):
+            self.sim_id = sim_inst.sim_id
+            self.first_name = first
+            self.last_name = last
+            self.age = types.SimpleNamespace(name="YOUNGADULT")
+            self._inst = sim_inst
+            sim_inst.sim_info = self
+
+        def get_sim_instance(self):
+            return self._inst
+
+    info_map = {
+        1001: FakeSimInfo(sim_a, "Nova", "Curious"),
+        2002: FakeSimInfo(sim_b, "Jane", "Doe"),
+    }
+
+    services_mod = sys.modules["services"]
+    services_mod.sim_info_manager = lambda: types.SimpleNamespace(get=lambda sid: info_map.get(sid))
+    services_mod.get_instance_manager = lambda _t: types.SimpleNamespace(get=lambda aid: aff_map.get(int(aid)), types=aff_map)
+
+    # 1. filter_valid_affordances via BridgeRuntime RPC
+    rt = rt_mod.BridgeRuntime()
+    vres = rt.handle_rpc("filter_valid_affordances", {"affordance_ids": [77365, 259665, 99001, 99002, 13983, 77365]})
+    assert vres["ok"] is True
+    assert vres["available"] is True
+    assert vres["valid_ids"] == [77365, 13983]
+    assert vres["invalid_ids"] == [259665, 99001, 99002]
+
+    # 2. Direct walk_to_sim via terrain-gonear with TerrainPoint + PickInfo
+    res_walk = exec_mod.execute_sim_actions([
+        {"sim_id": 1001, "target_sim_id": 2002, "affordance_id": 77365, "action_type": "walk_to_sim", "intent": "walk towards Jane"}
+    ])["results"][0]
+    assert res_walk["status"] == "queued"
+    assert res_walk["affordance_id"] == 77365
+    assert res_walk["fallback_used"] is False
+    assert pushed_calls[-1][1] == 77365
+    assert getattr(pushed_calls[-1][2], "is_terrain", False) is True
+    assert pushed_calls[-1][3].pick_type == FakePickType.PICK_TERRAIN
+
+    # 3. Unloaded DLC affordance (259665 Fox_Walk_ToPoint) with walk intent routes via terrain-gonear
+    res_rec = exec_mod.execute_sim_actions([
+        {"sim_id": 1001, "target_sim_id": 2002, "affordance_id": 259665, "intent": "walk towards Jane"}
+    ])["results"][0]
+    assert res_rec["status"] == "queued"
+    assert res_rec["affordance_id"] == 77365
+    assert res_rec["adapted"] is True
+    assert res_rec["requested_affordance_id"] == 259665
+
+    # 4. PICK_TERRAIN rejection falls back to PICK_FLOOR cleanly
+    reject_gonear_terrain[0] = True
+    pushed_calls.clear()
+    res_floor = exec_mod.execute_sim_actions([
+        {"sim_id": 1001, "target_sim_id": 2002, "affordance_id": 77365, "action_type": "walk_to_sim", "intent": "approach"}
+    ])["results"][0]
+    assert res_floor["status"] == "queued"
+    assert res_floor["affordance_id"] == 77365
+    assert pushed_calls[0][3].pick_type == FakePickType.PICK_TERRAIN
+    assert pushed_calls[1][3].pick_type == FakePickType.PICK_FLOOR
+
+    # 5. If all terrain pushes fail, falls back to sim_Chat (13998)
+    reject_gonear_terrain[0] = False
+    reject_all_terrain[0] = True
+    pushed_calls.clear()
+    res_fb = exec_mod.execute_sim_actions([
+        {"sim_id": 1001, "target_sim_id": 2002, "affordance_id": 77365, "action_type": "walk_to_sim", "intent": "walk towards Jane"}
+    ])["results"][0]
+    assert res_fb["status"] == "fallback_queued"
+    assert res_fb["fallback_used"] is True
+    assert res_fb["fallback_affordance_id"] == 13998
+
+    # 6. Self-targeted stand up + unloaded ID recovery
+    res_stand = exec_mod.execute_sim_actions([
+        {"sim_id": 1001, "affordance_id": 13983, "intent": "stand up"}
+    ])["results"][0]
+    assert res_stand["status"] == "queued"
+    assert res_stand["affordance_id"] == 13983
+
+    res_stand_rec = exec_mod.execute_sim_actions([
+        {"sim_id": 1001, "affordance_id": 999999, "intent": "stand up"}
+    ])["results"][0]
+    assert res_stand_rec["status"] == "queued"
+    assert res_stand_rec["affordance_id"] == 13983
+    assert res_stand_rec["adapted"] is True
+
+
+
 
 
 

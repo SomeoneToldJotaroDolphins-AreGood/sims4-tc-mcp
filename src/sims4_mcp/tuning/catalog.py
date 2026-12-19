@@ -1182,7 +1182,51 @@ _NON_PLAYABLE_INTERACTION_TOKENS = (
     "alien_",
     "servo_",
     "grim_",
+    "fox_",
+    "_fox",
+    "foal",
+    "chicken_",
+    "cow_",
+    "llama_",
+    "sheep_",
+    "goat_",
+    "rabbit_",
+    "crow_",
+    "pettopet",
+    "horseriding",
+    "horsebed",
+    "groupwalkingtrail",
+    "walkingtrail",
+    "waypoint_",
+    "collapsedsim",
+    "attractorpoint",
+    "moveaway",
+    "walkaway",
+    "fadeout",
+    "batuu_",
+    "hsgraduation",
+    "temple_gate",
+    "moldsystem",
+    "interiordecorator",
+    "naturopath_",
+    "hobbyclass_",
+    "noblecareer_",
+    "wolftown_",
+    "magicduel",
+    "sandactivities",
+    "roommatenpc",
+    "careerproxy",
+    "vacuumhere",
+    "protestforcause",
+    "bringthelightning",
+    "sirencall",
 )
+_NON_HUMAN_SPECIES_TAGS = frozenset({
+    "FOX", "DOG", "CAT", "HORSE", "SMALLDOG", "LARGE_DOG", "PET",
+    "CHICKEN", "COW", "LLAMA", "MINI_SHEEP", "MINI_GOAT", "RABBIT",
+    "BIRD", "CROW", "RACCOON", "DOLPHIN",
+})
+_NON_PLAYABLE_INTERACTION_TAGS = frozenset({"INVALID"})
 _YOUNG_AGE_RE = re.compile(r"(^|_)(infant|toddler|child|childonly|ct|teen)($|_)")
 _YOUNG_AGE_TOKENS = frozenset({"infant", "toddler", "child", "childonly", "ct", "teen"})
 _NON_PLAYABLE_BUFF_TOKENS = (
@@ -1202,16 +1246,38 @@ _NON_PLAYABLE_BUFF_TOKENS = (
 def is_playable_interaction_hit(hit: dict, *, actor_age: str = "YOUNGADULT", query_text: str = "") -> bool:
     """Filter out non-playable, debug, picker, pet, or age-mismatched interactions."""
     cls = str(hit.get("class") or "").lower()
-    if any(bad in cls for bad in ("clubinteractiongroup", "picker", "situationgoal")):
+    if any(
+        bad in cls
+        for bad in (
+            "clubinteractiongroup",
+            "picker",
+            "situationgoal",
+            "waypointinteraction",
+            "careerterrainproxy",
+        )
+    ):
         return False
     raw_name = str(hit.get("name") or "")
     lname = raw_name.lower()
     qlow = (query_text or "").lower()
+    disp_low = str(hit.get("display_name") or "").lower()
+    if "debug" in disp_low and "debug" not in qlow:
+        return False
     for tok in _NON_PLAYABLE_INTERACTION_TOKENS:
         if tok in lname and tok.strip("_") not in qlow:
             return False
     if (lname.endswith("_auto") or "_auto_" in lname) and "auto" not in qlow:
         return False
+    for tag in hit.get("tags") or ():
+        t_up = str(tag).strip().upper()
+        if not t_up:
+            continue
+        if t_up in _NON_PLAYABLE_INTERACTION_TAGS:
+            return False
+        if t_up in _NON_HUMAN_SPECIES_TAGS:
+            t_low = t_up.lower()
+            if t_low not in qlow and t_low.replace("_", " ") not in qlow:
+                return False
     age_up = (actor_age or "YOUNGADULT").upper()
     if age_up in ("YOUNGADULT", "ADULT", "ELDER"):
         m = _YOUNG_AGE_RE.search(lname)
