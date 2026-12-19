@@ -21,8 +21,10 @@ from .cards import (
     CharacterCard,
     PersonaProfile,
     build_cas_blueprint,
+    build_persona_from_scene_sim,
     find_character_card,
     find_persona,
+    format_pronouns_spec,
 )
 from .config import ProviderConfig, RoleplayConfig, TierModelConfig, resolve_home
 from .llm_client import LLMClient, OpenAICompatClient
@@ -586,6 +588,57 @@ class RoleplayHarness:
         except FileNotFoundError:
             return PersonaProfile(persona_id=pid, name="Alex", sim_id=1001)
 
+    def _resolve_active_persona(
+        self,
+        base_persona: PersonaProfile,
+        scene: dict[str, Any],
+        p_sim_id: int,
+    ) -> PersonaProfile:
+        should_sync = (
+            self.config.sync_persona_with_active_sim
+            or base_persona.sync_with_active_sim
+            or base_persona.persona_id == "active_sim"
+        )
+        if not should_sync:
+            return base_persona
+        sims = scene.get("sims") or []
+        if not sims:
+            return base_persona
+        matched: dict[str, Any] | None = None
+        for s in sims:
+            if int(s.get("sim_id") or 0) == int(p_sim_id):
+                matched = s
+                break
+        if matched is None:
+            active_sid = int(scene.get("active_sim_id") or 0)
+            for s in sims:
+                if s.get("is_active") or (active_sid and int(s.get("sim_id") or 0) == active_sid):
+                    matched = s
+                    break
+        if matched is None:
+            return base_persona
+        return build_persona_from_scene_sim(base_persona, matched)
+
+    @staticmethod
+    def _format_player_persona_block(persona: PersonaProfile, expanded_desc: str) -> str:
+        lines = [f"[Player Persona: {persona.name}]"]
+        if persona.pronouns:
+            lines.append(
+                f"Pronouns: {persona.pronouns} — ALWAYS refer to {persona.name} using these pronouns."
+            )
+        id_parts = [p for p in (persona.age, persona.occult, persona.gender) if p]
+        if id_parts:
+            lines.append(f"Identity: {', '.join(id_parts)}")
+        if persona.traits:
+            lines.append(f"Traits: {', '.join(persona.traits)}")
+        if persona.career:
+            lines.append(f"Career: {persona.career}")
+        if persona.aspiration:
+            lines.append(f"Aspiration: {persona.aspiration}")
+        if expanded_desc:
+            lines.append(expanded_desc)
+        return "\n".join(lines)
+
     def _load_card(self, card_id: str | None) -> CharacterCard:
         cid = card_id or self.config.active_character
         try:
@@ -652,12 +705,17 @@ class RoleplayHarness:
             else:
                 role_note = ""
             age = str(s.get("age") or "").replace("YOUNGADULT", "young adult").replace("_", " ").lower()
+            gender = str(s.get("gender") or "").replace("_", " ").lower()
+            short_pronouns, _ = format_pronouns_spec(s.get("pronouns"), str(s.get("gender") or ""))
+            bio_bits = " ".join(p for p in (age, gender) if p)
+            if short_pronouns:
+                bio_bits = f"{bio_bits} ({short_pronouns})".strip()
             mood = _humanize_label(str(s.get("mood") or "Fine"), "Mood_").lower()
             posture_raw = _humanize_label(str(s.get("posture") or "standing"), "posture_").lower()
             posture = {"sit": "sitting", "stand": "standing", "sleep": "sleeping", "nap": "napping"}.get(
                 posture_raw, posture_raw
             )
-            details = [d for d in (age, f"feeling {mood}", posture) if d]
+            details = [d for d in (bio_bits, f"feeling {mood}", posture) if d]
             motives = s.get("motives") or {}
             low_motives: list[str] = []
             for key, adj in (
@@ -1700,8 +1758,13 @@ class RoleplayHarness:
                 inter_options[ckey] = f"{h['display_name']} ({h['name']}, target={h['target_type']})"
             buff_by_key = {f"id_{int(b['id'])}": b for b in buffs}
 
+            persona_state: dict[str, Any] = {"name": persona.name, "sim_id": p_sim_id}
+            if persona.pronouns:
+                persona_state["pronouns"] = persona.pronouns
+            if persona.gender:
+                persona_state["gender"] = persona.gender
             state = {
-                "persona": {"name": persona.name, "sim_id": p_sim_id},
+                "persona": persona_state,
                 "character": {"name": card.name, "sim_id": c_sim_id},
                 "player_input": player_text,
                 "recent_turns": [f"{t.speaker}: {t.content}" for t in history[-4:]],
@@ -2074,20 +2137,38 @@ class RoleplayHarness:
         suppress_game_reply: bool = False,
     ) -> TurnResult:
         t0 = time.monotonic()
-        persona = self._load_persona(persona_id)
+        base_persona = self._load_persona(persona_id)
         card = self._load_card(card_id)
-        p_sim_id = actor_sim_id or persona.sim_id or 1001
+        sync_active = (
+            self.config.sync_persona_with_active_sim
+            or base_persona.sync_with_active_sim
+            or base_persona.persona_id == "active_sim"
+        )
+        p_sim_id = actor_sim_id or base_persona.sim_id or 1001
         c_sim_id = target_sim_id or self._card_sim_bindings.get(card.card_id) or card.sidecar.sim_id or 2001
 
+        scene_params: dict[str, Any] = {"target_sim_id": c_sim_id, "radius": 32.0}
+        if actor_sim_id is not None or not sync_active:
+            scene_params["actor_sim_id"] = p_sim_id
         scene = await self.bridge.call_async(
             "get_scene_context",
-            {"actor_sim_id": p_sim_id, "target_sim_id": c_sim_id, "radius": 32.0},
+            scene_params,
             timeout=6.0,
         )
         if scene.get("ok") is False or (not scene.get("ok") and "sims" not in scene):
             scene = {"ok": True, "lot": {"name": "Offline Lot"}, "sims": [], "nearby_objects": [], "adapters": []}
 
         scene_sims = scene.get("sims") or []
+        if actor_sim_id is None and sync_active and scene_sims:
+            active_sid = int(scene.get("active_sim_id") or 0)
+            if not active_sid:
+                for s in scene_sims:
+                    if s.get("is_active") and s.get("sim_id"):
+                        active_sid = int(s["sim_id"])
+                        break
+            if active_sid and any(int(s.get("sim_id") or 0) == active_sid for s in scene_sims):
+                p_sim_id = active_sid
+
         p_sim_id, c_sim_id = self._resolve_scene_sim_ids(
             scene_sims,
             p_sim_id,
@@ -2095,6 +2176,7 @@ class RoleplayHarness:
             card,
             explicit_target_sim_id=target_sim_id,
         )
+        persona = self._resolve_active_persona(base_persona, scene, p_sim_id)
         if scene_sims:
             lock_ids = [int(p_sim_id)]
             if int(c_sim_id) != int(p_sim_id):
@@ -2153,7 +2235,7 @@ class RoleplayHarness:
 
         system_parts = [
             director_block,
-            f"[Player Persona: {persona.name}]\n{p_desc}\nTraits: {', '.join(persona.traits)}",
+            self._format_player_persona_block(persona, p_desc),
             f"[Character Card: {card.name}]\nDescription: {c_desc}\nPersonality: {c_pers}\nScenario: {c_scen}",
         ]
         if c_sys:

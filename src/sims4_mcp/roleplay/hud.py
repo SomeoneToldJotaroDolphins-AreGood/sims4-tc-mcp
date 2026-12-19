@@ -555,6 +555,14 @@ def format_live_sim_queue_line(sim: dict[str, Any], *, is_active: bool = False) 
     """Format a compact live simulation status line for the debug tracker drawer."""
     sid = sim.get("sim_id")
     name = str(sim.get("name") or (f"Sim {sid}" if sid is not None else "Sim")).strip()
+    raw_pronouns = sim.get("pronouns")
+    pronoun_label = ""
+    if isinstance(raw_pronouns, dict):
+        pronoun_label = str(raw_pronouns.get("label") or "").strip()
+    elif isinstance(raw_pronouns, str):
+        pronoun_label = raw_pronouns.split("(", 1)[0].strip()
+    if pronoun_label:
+        name = f"{name} ({pronoun_label})"
     if is_active:
         name = f"{name} [You]"
     parts: list[str] = [name]
@@ -2269,9 +2277,16 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
 
             sims = list(scene.get("sims") or [])
             if sims:
+                scene_active_sid = int(scene.get("active_sim_id") or 0) or None
+                flagged_active_sid = None
+                for s in sims:
+                    if s.get("is_active") and s.get("sim_id"):
+                        flagged_active_sid = int(s["sim_id"])
+                        break
                 first_sid = int(sims[0].get("sim_id") or 0) or None
-                if first_sid is not None:
-                    self._active_sim_id = first_sid
+                resolved_active_sid = scene_active_sid or flagged_active_sid or first_sid
+                if resolved_active_sid is not None:
+                    self._active_sim_id = resolved_active_sid
                 prev_target = self._selected_target_sim_id()
                 name_counts: dict[str, int] = {}
                 for s in sims:

@@ -64,6 +64,7 @@ class MemoryConfig(BaseModel):
 class RoleplayConfig(BaseModel):
     active_profile: str = "openrouter_balanced"
     active_persona: str = "default"
+    sync_persona_with_active_sim: bool = True
     active_character: str = "jane_doe"
     active_worldbooks: list[str] = Field(default_factory=lambda: ["willow_creek"])
     director_preset: str = "marinara_director"
@@ -377,6 +378,7 @@ def dump_config_toml(cfg: RoleplayConfig) -> str:
         "# Sims 4-ST Headless Configuration (no web UI)",
         f"active_profile = {_toml_value(cfg.active_profile)}",
         f"active_persona = {_toml_value(cfg.active_persona)}",
+        f"sync_persona_with_active_sim = {_toml_value(cfg.sync_persona_with_active_sim)}",
         f"active_character = {_toml_value(cfg.active_character)}",
         f"active_worldbooks = {_toml_value(cfg.active_worldbooks)}",
         f"director_preset = {_toml_value(cfg.director_preset)}",
@@ -458,6 +460,7 @@ def save_config(cfg: RoleplayConfig, home: Path | str | None = None) -> Path:
 _STARTER_CONFIG_TOML = """# Sims 4-ST Headless Configuration (no web UI)
 active_profile = "openrouter_balanced"
 active_persona = "default"
+sync_persona_with_active_sim = true
 active_character = "jane_doe"
 active_worldbooks = ["willow_creek"]
 director_preset = "marinara_director"

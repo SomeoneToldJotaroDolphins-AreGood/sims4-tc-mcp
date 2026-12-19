@@ -1596,4 +1596,26 @@ def test_gtk_hud_duplicate_disambiguation_and_delete_sim(gtk_offscreen):
         pump()
 
 
+def test_format_live_sim_queue_line_with_and_without_pronouns():
+    from sims4_mcp.roleplay.hud import format_live_sim_queue_line
+
+    plain = format_live_sim_queue_line(
+        {"sim_id": 1001, "name": "Nova Curious", "mood": "Mood_Fine", "posture": "Standing"},
+        is_active=True,
+    )
+    assert plain.startswith("Nova Curious [You] · Fine · Standing")
+
+    with_pronouns = format_live_sim_queue_line(
+        {
+            "sim_id": 1001,
+            "name": "Nova Curious",
+            "pronouns": {"label": "they/them", "custom": True},
+            "mood": "Mood_Flirty",
+            "posture": "Standing",
+        },
+        is_active=True,
+    )
+    assert with_pronouns.startswith("Nova Curious (they/them) [You] · Flirty · Standing")
+
+
 

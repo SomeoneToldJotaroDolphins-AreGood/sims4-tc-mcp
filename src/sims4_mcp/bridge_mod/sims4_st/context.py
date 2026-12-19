@@ -2,10 +2,241 @@
 """Live Sims 4 scene context serializer (runs on the main simulation thread)."""
 
 import math
+import re
 
 TRACK_FRIENDSHIP = 16650
 TRACK_ROMANCE = 16651
 BIT_HAS_MET = 15803
+
+_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_PRONOUN_CASE_MAP = {
+    1: "subjective",
+    2: "objective",
+    3: "possessive_dependent",
+    4: "possessive_independent",
+    5: "reflexive",
+}
+
+
+def _humanize_tuning_name(raw_name, strip_prefixes=()):
+    text = str(raw_name or "").strip()
+    if not text:
+        return ""
+    low = text.lower()
+    for pref in strip_prefixes:
+        if low.startswith(pref.lower()):
+            text = text[len(pref):]
+            break
+    text = _CAMEL_BOUNDARY_RE.sub(" ", text).replace("_", " ")
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text or text.isdigit():
+        return ""
+    return text.title()
+
+
+def _extract_sim_pronouns(sim_info, gender_str):
+    raw_candidates = [getattr(sim_info, "packed_pronouns", None)]
+    base = getattr(sim_info, "_base", None)
+    if base is not None:
+        raw_candidates.append(getattr(base, "packed_pronouns", None))
+
+    for raw in raw_candidates:
+        if not raw:
+            continue
+        if isinstance(raw, str):
+            text = raw.strip()
+            if not text:
+                continue
+            sep = ":" if ":" in text else ("/" if "/" in text else "")
+            if not sep:
+                continue
+            parts = [p.strip().lower() for p in text.split(sep)]
+            if len(parts) >= 2 and parts[0] and parts[1]:
+                subj = parts[0]
+                obj = parts[1]
+                pdep = parts[2] if len(parts) >= 3 and parts[2] else obj
+                pind = parts[3] if len(parts) >= 4 and parts[3] else pdep
+                refl = parts[4] if len(parts) >= 5 and parts[4] else (obj + "self")
+                return {
+                    "subjective": subj,
+                    "objective": obj,
+                    "possessive_dependent": pdep,
+                    "possessive_independent": pind,
+                    "reflexive": refl,
+                    "label": "{}/{}".format(subj, obj),
+                    "custom": True,
+                }
+        else:
+            p_list = getattr(raw, "pronouns", None)
+            if p_list is not None:
+                parsed = {}
+                try:
+                    for item in list(p_list):
+                        case_val = getattr(item, "case", 0)
+                        try:
+                            case_int = int(case_val)
+                        except (TypeError, ValueError):
+                            case_int = 0
+                        key = _PRONOUN_CASE_MAP.get(case_int)
+                        pval = str(getattr(item, "pronoun", "") or "").strip().lower()
+                        if key and pval:
+                            parsed[key] = pval
+                except Exception:
+                    parsed = {}
+                if parsed.get("subjective") and parsed.get("objective"):
+                    subj = parsed["subjective"]
+                    obj = parsed["objective"]
+                    pdep = parsed.get("possessive_dependent") or obj
+                    pind = parsed.get("possessive_independent") or pdep
+                    refl = parsed.get("reflexive") or (obj + "self")
+                    return {
+                        "subjective": subj,
+                        "objective": obj,
+                        "possessive_dependent": pdep,
+                        "possessive_independent": pind,
+                        "reflexive": refl,
+                        "label": "{}/{}".format(subj, obj),
+                        "custom": True,
+                    }
+
+    g_up = str(gender_str or "").strip().upper()
+    if g_up == "MALE":
+        return {
+            "subjective": "he",
+            "objective": "him",
+            "possessive_dependent": "his",
+            "possessive_independent": "his",
+            "reflexive": "himself",
+            "label": "he/him",
+            "custom": False,
+        }
+    if g_up == "FEMALE":
+        return {
+            "subjective": "she",
+            "objective": "her",
+            "possessive_dependent": "her",
+            "possessive_independent": "hers",
+            "reflexive": "herself",
+            "label": "she/her",
+            "custom": False,
+        }
+    return {
+        "subjective": "they",
+        "objective": "them",
+        "possessive_dependent": "their",
+        "possessive_independent": "theirs",
+        "reflexive": "themselves",
+        "label": "they/them",
+        "custom": False,
+    }
+
+
+def _sim_traits_and_names(sim_info):
+    trait_ids = []
+    trait_names = []
+    try:
+        tracker = getattr(sim_info, "trait_tracker", None)
+        raw_traits = list(getattr(tracker, "personality_traits", ()) or ()) if tracker is not None else []
+        for t in raw_traits[:8]:
+            tid = int(getattr(t, "guid64", 0) or 0)
+            if tid:
+                trait_ids.append(tid)
+            tname = _humanize_tuning_name(
+                _safe_name(t),
+                strip_prefixes=("trait_cas_", "trait_"),
+            )
+            if tname and tname not in trait_names:
+                trait_names.append(tname)
+    except Exception:
+        pass
+    return trait_ids, trait_names
+
+
+def _sim_career_name(sim_info):
+    try:
+        tracker = getattr(sim_info, "career_tracker", None)
+        if tracker is None:
+            return ""
+        careers = None
+        if hasattr(tracker, "get_all_careers"):
+            try:
+                careers = tracker.get_all_careers()
+            except Exception:
+                careers = None
+        if careers is None:
+            careers = getattr(tracker, "careers", None)
+        items = list(careers.values()) if isinstance(careers, dict) else list(careers or ())
+        for career in items:
+            raw = _safe_name(career)
+            cleaned = _humanize_tuning_name(
+                raw,
+                strip_prefixes=("career_adult_", "career_teen_", "career_child_", "career_parttime_", "career_"),
+            )
+            if cleaned and "career" not in cleaned.lower():
+                return cleaned
+            raw_cls = _safe_name(type(career))
+            cleaned_cls = _humanize_tuning_name(
+                raw_cls,
+                strip_prefixes=("career_adult_", "career_teen_", "career_child_", "career_parttime_", "career_"),
+            )
+            if cleaned_cls and cleaned_cls.lower() not in ("type", "object", "career", "simple namespace", "simplenamespace"):
+                return cleaned_cls
+    except Exception:
+        pass
+    return ""
+
+
+def _sim_aspiration_name(sim_info):
+    try:
+        asp = getattr(sim_info, "primary_aspiration", None)
+        if asp is None:
+            return ""
+        raw = _safe_name(asp)
+        return _humanize_tuning_name(
+            raw,
+            strip_prefixes=("aspiration_", "track_", "asp_"),
+        )
+    except Exception:
+        pass
+    return ""
+
+
+def _sim_occult_name(sim_info):
+    try:
+        tracker = getattr(sim_info, "occult_tracker", None)
+        if tracker is None:
+            return ""
+        raw_types = None
+        if hasattr(tracker, "get_current_occult_types"):
+            try:
+                raw_types = tracker.get_current_occult_types()
+            except Exception:
+                raw_types = None
+        if not raw_types:
+            raw_types = getattr(tracker, "occult_types", None)
+        if not raw_types:
+            return ""
+        if isinstance(raw_types, (set, list, tuple)):
+            iterable = list(raw_types)
+        else:
+            iterable = [raw_types]
+        for ot in iterable:
+            if ot is None:
+                continue
+            name = getattr(ot, "name", None)
+            if name:
+                nstr = str(name).strip().upper()
+                if nstr and nstr not in ("HUMAN", "NONE", "UNKNOWN"):
+                    return _humanize_tuning_name(nstr, strip_prefixes=("occulttype.", "occult_"))
+            else:
+                if isinstance(ot, int) and ot in (0, 1):
+                    continue
+                cleaned = _humanize_tuning_name(str(ot), strip_prefixes=("occulttype.", "occult_"))
+                if cleaned and cleaned.upper() not in ("HUMAN", "NONE", "UNKNOWN"):
+                    return cleaned
+    except Exception:
+        pass
+    return ""
 
 
 def _safe_name(obj, fallback=""):
@@ -165,7 +396,7 @@ def _sim_rel_summary(actor_info, target_id):
     return friendship, romance, bits[:10], has_met
 
 
-def _serialize_sim(sim_info, actor_info=None, autonomy_lock=None, adapters=None):
+def _serialize_sim(sim_info, actor_info=None, autonomy_lock=None, adapters=None, active_sim_id=0):
     sim_id = int(getattr(sim_info, "sim_id", 0) or 0)
     sim = sim_info.get_sim_instance() if hasattr(sim_info, "get_sim_instance") else None
 
@@ -212,23 +443,20 @@ def _serialize_sim(sim_info, actor_info=None, autonomy_lock=None, adapters=None)
     except Exception:
         pass
 
-    traits = []
-    try:
-        for t in list(sim_info.trait_tracker.personality_traits or ()):
-            traits.append(int(getattr(t, "guid64", 0) or 0))
-    except Exception:
-        pass
+    traits, trait_names = _sim_traits_and_names(sim_info)
 
     target_id_for_rel = int(getattr(actor_info, "sim_id", 0) or 0) if actor_info is not None and int(getattr(actor_info, "sim_id", 0) or 0) != sim_id else 0
     friendship, romance, bits, has_met = _sim_rel_summary(sim_info, target_id_for_rel)
 
     age_val = getattr(sim_info, "age", "YOUNGADULT")
     gender_val = getattr(sim_info, "gender", "FEMALE")
+    gender_str = str(getattr(gender_val, "name", gender_val))
     entry = {
         "sim_id": sim_id,
         "name": _safe_name(sim_info, "Sim {}".format(sim_id)),
         "age": str(getattr(age_val, "name", age_val)),
-        "gender": str(getattr(gender_val, "name", gender_val)),
+        "gender": gender_str,
+        "pronouns": _extract_sim_pronouns(sim_info, gender_str),
         "mood": mood_name,
         "mood_intensity": mood_intensity,
         "posture": posture,
@@ -237,6 +465,11 @@ def _serialize_sim(sim_info, actor_info=None, autonomy_lock=None, adapters=None)
         "motives": _sim_motives(sim_info),
         "active_buffs": _sim_buffs(sim_info),
         "traits": traits,
+        "trait_names": trait_names,
+        "career": _sim_career_name(sim_info),
+        "aspiration": _sim_aspiration_name(sim_info),
+        "occult": _sim_occult_name(sim_info),
+        "is_active": bool(active_sim_id and sim_id == active_sim_id),
         "friendship": round(friendship, 1),
         "romance": round(romance, 1),
         "has_met": has_met,
@@ -458,13 +691,16 @@ def get_scene_context(params=None, adapters=None, autonomy_lock=None, ui_mode="n
     sims_out = []
     actor_info = None
     actor_sim = None
+    active_sid = 0
     try:
         import services
         sim_mgr = services.sim_info_manager()
+        active_info = services.active_sim_info()
+        active_sid = int(getattr(active_info, "sim_id", 0) or 0) if active_info is not None else 0
         if actor_sim_id:
             actor_info = sim_mgr.get(int(actor_sim_id))
         if actor_info is None:
-            actor_info = services.active_sim_info()
+            actor_info = active_info
 
         seen_ids = set()
         actor_sid = int(getattr(actor_info, "sim_id", 0) or 0) if actor_info is not None else 0
@@ -480,13 +716,21 @@ def get_scene_context(params=None, adapters=None, autonomy_lock=None, ui_mode="n
                     if is_other_target and hasattr(sinfo, "get_sim_instance") and sinfo.get_sim_instance() is None:
                         continue
                     seen_ids.add(int(sinfo.sim_id))
-                    sims_out.append(_serialize_sim(sinfo, actor_info, autonomy_lock, adapters))
+                    sims_out.append(_serialize_sim(sinfo, actor_info, autonomy_lock, adapters, active_sim_id=active_sid))
 
         if actor_info is not None:
             actor_sim = actor_info.get_sim_instance()
             if int(actor_info.sim_id) not in seen_ids:
                 seen_ids.add(int(actor_info.sim_id))
-                sims_out.insert(0, _serialize_sim(actor_info, actor_info, autonomy_lock, adapters))
+                sims_out.insert(0, _serialize_sim(actor_info, actor_info, autonomy_lock, adapters, active_sim_id=active_sid))
+
+        if active_info is not None and active_sid and active_sid not in seen_ids:
+            seen_ids.add(active_sid)
+            active_serialized = _serialize_sim(active_info, actor_info, autonomy_lock, adapters, active_sim_id=active_sid)
+            if actor_info is active_info:
+                sims_out.insert(0, active_serialized)
+            else:
+                sims_out.append(active_serialized)
 
         # Include other instanced Sims (preferring within radius, widening up to 50m so lot partners are visible)
         if actor_sim is not None:
@@ -508,11 +752,12 @@ def get_scene_context(params=None, adapters=None, autonomy_lock=None, ui_mode="n
                 if len(sims_out) >= 8:
                     break
                 seen_ids.add(sid)
-                sims_out.append(_serialize_sim(sinfo.sim_info, actor_info, autonomy_lock, adapters))
+                sims_out.append(_serialize_sim(sinfo.sim_info, actor_info, autonomy_lock, adapters, active_sim_id=active_sid))
     except Exception:
         pass
 
     return {
+        "active_sim_id": active_sid,
         "lot": _get_lot_info(),
         "sims": sims_out,
         "nearby_objects": _nearby_objects(actor_sim, radius=radius),

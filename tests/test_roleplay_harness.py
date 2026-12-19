@@ -686,6 +686,7 @@ def test_narrative_scene_brief_macros_and_card_examples(tmp_path):
     home = init_workspace(tmp_path / "st_narrative")
     cfg = load_config(home)
     cfg.active_profile = "dry_run"
+    cfg.sync_persona_with_active_sim = False
 
     card_path = home / "characters" / "jane_doe.json"
     card_data = json.loads(card_path.read_text(encoding="utf-8"))
@@ -1794,6 +1795,131 @@ def test_detect_outfit_request_and_in_chat_outfit_flow(tmp_path, monkeypatch):
     assert hist["source"] == "disk"
     assert hist["character"] == "jane_doe"
     assert len(hist["turns"]) >= 2
+
+
+def test_active_sim_persona_sync_and_pronouns(tmp_path):
+    from sims4_mcp.roleplay.config import dump_config_toml
+    from sims4_mcp.roleplay.llm_client import LLMResponse
+    from sims4_mcp.roleplay.memory import SessionStore
+
+    home = init_workspace(tmp_path / "st_active_persona")
+    cfg = load_config(home)
+    cfg.active_profile = "dry_run"
+    assert cfg.sync_persona_with_active_sim is True
+
+    # Config TOML round-trip
+    cfg_path = home / "config.toml"
+    cfg.sync_persona_with_active_sim = False
+    cfg_path.write_text(dump_config_toml(cfg), encoding="utf-8")
+    assert load_config(home).sync_persona_with_active_sim is False
+    cfg.sync_persona_with_active_sim = True
+    cfg_path.write_text(dump_config_toml(cfg), encoding="utf-8")
+    assert load_config(home).sync_persona_with_active_sim is True
+
+    card_path = home / "characters" / "jane_doe.json"
+    card_data = json.loads(card_path.read_text(encoding="utf-8"))
+    card_data["data"]["description"] = "{{char}} smiles at {{user}}."
+    card_path.write_text(json.dumps(card_data), encoding="utf-8")
+
+    current_scene = {
+        "ok": True,
+        "active_sim_id": 1001,
+        "lot": {"name": "Streamlet Single", "venue": "venue_residential", "time_of_day": "Evening", "sim_time_hhmm": "19:00", "weather": "Clear"},
+        "sims": [
+            {
+                "sim_id": 1001,
+                "name": "Nova Curious",
+                "age": "YOUNGADULT",
+                "gender": "FEMALE",
+                "pronouns": {
+                    "subjective": "they",
+                    "objective": "them",
+                    "possessive_dependent": "their",
+                    "possessive_independent": "theirs",
+                    "reflexive": "themselves",
+                    "label": "they/them",
+                    "custom": True,
+                },
+                "trait_names": ["Curious", "Genius", "Geek"],
+                "career": "Tech Guru",
+                "aspiration": "Computer Whiz",
+                "mood": "Mood_Happy",
+                "posture": "posture_Stand",
+                "is_active": True,
+                "instanced": True,
+            },
+            {
+                "sim_id": 2002,
+                "name": "Marcus Flex",
+                "age": "ADULT",
+                "gender": "MALE",
+                "mood": "Mood_Energized",
+                "posture": "posture_Stand",
+                "is_active": False,
+                "instanced": True,
+            },
+            {
+                "sim_id": 3003,
+                "name": "Jane Doe",
+                "age": "YOUNGADULT",
+                "gender": "FEMALE",
+                "mood": "Mood_Flirty",
+                "posture": "posture_Stand",
+                "is_active": False,
+                "instanced": True,
+            },
+        ],
+        "nearby_objects": [],
+        "adapters": [],
+    }
+
+    bridge = BridgeRPCClient()
+    bridge.bind_local_handler(lambda m, _p: current_scene if m == "get_scene_context" else {"ok": True})
+
+    captured_prompts: list[str] = []
+
+    class _CaptureLLM:
+        async def chat(self, provider, tier, messages, tools=None, response_format=None):
+            if not tools and not response_format:
+                captured_prompts.append(messages[0]["content"])
+                return LLMResponse(content="Hey!", model="dlg")
+            return LLMResponse(content="OK", model="act")
+
+    harness = RoleplayHarness(cfg, bridge, home=home, llm=_CaptureLLM())
+
+    # Turn 1: active Sim is Nova Curious with custom they/them pronouns
+    asyncio.run(harness.process_turn("Hello!", target_sim_id=3003, suppress_game_reply=True))
+    sys_msg_1 = captured_prompts[-1]
+    assert "[Player Persona: Nova Curious]" in sys_msg_1
+    assert "Pronouns: they/them (they/them/their/theirs/themselves)" in sys_msg_1
+    assert "Traits: Curious, Genius, Geek" in sys_msg_1
+    assert "Career: Tech Guru" in sys_msg_1
+    assert "Aspiration: Computer Whiz" in sys_msg_1
+    assert "Jane Doe smiles at Nova Curious." in sys_msg_1
+    assert "young adult female (they/them)" in sys_msg_1
+    turns = SessionStore("default__jane_doe", home).recent_turns(5)
+    assert turns[0].speaker == "Nova Curious"
+
+    # Turn 2: switch active Sim to Marcus Flex (MALE -> default he/him)
+    current_scene["active_sim_id"] = 2002
+    current_scene["sims"][0]["is_active"] = False
+    current_scene["sims"][1]["is_active"] = True
+    asyncio.run(harness.process_turn("Hey Jane!", target_sim_id=3003, suppress_game_reply=True))
+    sys_msg_2 = captured_prompts[-1]
+    assert "[Player Persona: Marcus Flex]" in sys_msg_2
+    assert "Pronouns: he/him (he/him/his/his/himself)" in sys_msg_2
+    assert "Jane Doe smiles at Marcus Flex." in sys_msg_2
+    assert "adult male (he/him)" in sys_msg_2
+
+    # Turn 3: custom non-starter persona description is preserved alongside live Sim bio
+    (home / "personas" / "default.toml").write_text(
+        'name = "Nova"\ndescription = "Loves late-night espresso runs."\n',
+        encoding="utf-8",
+    )
+    asyncio.run(harness.process_turn("Still here!", target_sim_id=3003, suppress_game_reply=True))
+    sys_msg_3 = captured_prompts[-1]
+    assert "Loves late-night espresso runs." in sys_msg_3
+    assert "Marcus Flex is a adult male (he/him)." in sys_msg_3
 
 
 

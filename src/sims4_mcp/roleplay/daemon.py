@@ -20,8 +20,10 @@ from ..live_bridge.session_client import (
 from ..tuning import catalog
 from .cards import (
     build_cas_blueprint,
+    build_persona_from_scene_sim,
     describe_card_look_for_ai,
     find_character_card,
+    find_persona,
     import_character_card_file,
     list_characters,
     list_personas,
@@ -212,12 +214,32 @@ class RoleplayDaemon:
             except FileNotFoundError:
                 active_char_name = self.config.active_character
                 active_char_look = {"has_saved_look": False, "source_name": "", "outfit_count": 0, "slots": [], "path": ""}
+            active_persona_profile: dict[str, Any] | None = None
+            sims_list = scene.get("sims") or [] if isinstance(scene, dict) else []
+            if self.config.sync_persona_with_active_sim and sims_list:
+                active_sid = int(scene.get("active_sim_id") or 0)
+                active_entry = None
+                for s in sims_list:
+                    if s.get("is_active") or (active_sid and int(s.get("sim_id") or 0) == active_sid):
+                        active_entry = s
+                        break
+                if active_entry is None:
+                    active_entry = sims_list[0]
+                try:
+                    base_persona = find_persona(self.config.active_persona, self.home)
+                except FileNotFoundError:
+                    from .cards import PersonaProfile
+
+                    base_persona = PersonaProfile(persona_id=self.config.active_persona, name="Alex", sim_id=1001)
+                active_persona_profile = build_persona_from_scene_sim(base_persona, active_entry).model_dump()
             return {
                 **self._status_payload(),
                 "scene": scene,
                 "bound_target_sim_id": bound_sid,
                 "active_character_name": active_char_name,
                 "active_character_look": active_char_look,
+                "active_persona_profile": active_persona_profile,
+                "sync_persona_with_active_sim": self.config.sync_persona_with_active_sim,
             }
 
         if method == "daemon.chat":

@@ -4220,6 +4220,112 @@ def test_auto_chat_after_walk_chained_mixer_ensure_chat_and_distance_to_actor(mo
     assert r_active["status"] == "already_active"
 
 
+def test_context_extract_pronouns_and_active_sim_profile(monkeypatch):
+    import sys
+    import types
+    from sims4_mcp.bridge_mod.sims4_st import context as ctx_mod
+
+    # 1. Colon-delimited custom packed_pronouns
+    sim_custom = types.SimpleNamespace(packed_pronouns="xe:xem:xyr:xyrs:xemself")
+    p_custom = ctx_mod._extract_sim_pronouns(sim_custom, "FEMALE")
+    assert p_custom["subjective"] == "xe"
+    assert p_custom["objective"] == "xem"
+    assert p_custom["possessive_dependent"] == "xyr"
+    assert p_custom["possessive_independent"] == "xyrs"
+    assert p_custom["reflexive"] == "xemself"
+    assert p_custom["label"] == "xe/xem"
+    assert p_custom["custom"] is True
+
+    # 2. Protobuf SimPronounList-like object
+    proto_list = types.SimpleNamespace(pronouns=[
+        types.SimpleNamespace(case=1, pronoun="they"),
+        types.SimpleNamespace(case=2, pronoun="them"),
+        types.SimpleNamespace(case=3, pronoun="their"),
+        types.SimpleNamespace(case=4, pronoun="theirs"),
+        types.SimpleNamespace(case=5, pronoun="themselves"),
+    ])
+    p_proto = ctx_mod._extract_sim_pronouns(types.SimpleNamespace(_base=types.SimpleNamespace(packed_pronouns=proto_list)), "MALE")
+    assert p_proto["label"] == "they/them"
+    assert p_proto["custom"] is True
+    assert p_proto["reflexive"] == "themselves"
+
+    # 3. Gender fallbacks
+    assert ctx_mod._extract_sim_pronouns(types.SimpleNamespace(packed_pronouns=""), "MALE")["label"] == "he/him"
+    assert ctx_mod._extract_sim_pronouns(types.SimpleNamespace(packed_pronouns=""), "FEMALE")["label"] == "she/her"
+    assert ctx_mod._extract_sim_pronouns(types.SimpleNamespace(packed_pronouns=""), "NONBINARY")["label"] == "they/them"
+    assert ctx_mod._extract_sim_pronouns(types.SimpleNamespace(packed_pronouns=""), "FEMALE")["custom"] is False
+
+    # 4. _serialize_sim & get_scene_context expose pronouns, trait_names, career, aspiration, occult, is_active, active_sim_id
+    def _make_trait(gid, name):
+        t = types.SimpleNamespace(guid64=gid, tuning_name=name)
+        return t
+
+    career_obj = types.SimpleNamespace(tuning_name="career_Adult_TechGuru")
+    asp_obj = types.SimpleNamespace(tuning_name="aspiration_ComputerWhiz")
+    occult_type = types.SimpleNamespace(name="VAMPIRE")
+
+    info_nova = types.SimpleNamespace(
+        sim_id=1001,
+        full_name="Nova Curious",
+        age=types.SimpleNamespace(name="YOUNGADULT"),
+        gender=types.SimpleNamespace(name="FEMALE"),
+        packed_pronouns="they:them:their:theirs:themselves",
+        trait_tracker=types.SimpleNamespace(personality_traits=[
+            _make_trait(11, "trait_Curious"),
+            _make_trait(12, "trait_Genius"),
+            _make_trait(13, "trait_Geek"),
+        ]),
+        career_tracker=types.SimpleNamespace(careers={1: career_obj}),
+        primary_aspiration=asp_obj,
+        occult_tracker=types.SimpleNamespace(get_current_occult_types=lambda: [occult_type]),
+        get_sim_instance=lambda: None,
+        get_mood=lambda: types.SimpleNamespace(tuning_name="Mood_Fine"),
+        get_mood_intensity=lambda: 0,
+        get_current_outfit=lambda: (types.SimpleNamespace(name="EVERYDAY"), 0),
+    )
+
+    info_other = types.SimpleNamespace(
+        sim_id=2002,
+        full_name="Marcus Flex",
+        age=types.SimpleNamespace(name="ADULT"),
+        gender=types.SimpleNamespace(name="MALE"),
+        packed_pronouns="",
+        trait_tracker=types.SimpleNamespace(personality_traits=[_make_trait(21, "trait_Active")]),
+        career_tracker=None,
+        primary_aspiration=None,
+        occult_tracker=types.SimpleNamespace(get_current_occult_types=lambda: [types.SimpleNamespace(name="HUMAN")]),
+        get_sim_instance=lambda: types.SimpleNamespace(sim_id=2002, position=types.SimpleNamespace(x=0.0, y=0.0, z=0.0)),
+        get_mood=lambda: types.SimpleNamespace(tuning_name="Mood_Fine"),
+        get_mood_intensity=lambda: 0,
+        get_current_outfit=lambda: (types.SimpleNamespace(name="EVERYDAY"), 0),
+    )
+
+    fake_mgr = types.SimpleNamespace(
+        get=lambda sid: {1001: info_nova, 2002: info_other}.get(int(sid)),
+        instanced_sims_gen=lambda: [],
+    )
+    fake_services = types.SimpleNamespace(
+        sim_info_manager=lambda: fake_mgr,
+        active_sim_info=lambda: info_nova,
+    )
+    monkeypatch.setitem(sys.modules, "services", fake_services)
+
+    scene = ctx_mod.get_scene_context({"target_sim_id": 2002})
+    assert scene["active_sim_id"] == 1001
+    by_id = {s["sim_id"]: s for s in scene["sims"]}
+    assert by_id[1001]["is_active"] is True
+    assert by_id[1001]["pronouns"]["label"] == "they/them"
+    assert by_id[1001]["pronouns"]["custom"] is True
+    assert by_id[1001]["trait_names"] == ["Curious", "Genius", "Geek"]
+    assert by_id[1001]["career"] == "Tech Guru"
+    assert by_id[1001]["aspiration"] == "Computer Whiz"
+    assert by_id[1001]["occult"] == "Vampire"
+    assert by_id[2002]["is_active"] is False
+    assert by_id[2002]["pronouns"]["label"] == "he/him"
+    assert by_id[2002]["pronouns"]["custom"] is False
+    assert by_id[2002]["occult"] == ""
+
+
 
 
 

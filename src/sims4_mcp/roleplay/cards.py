@@ -59,6 +59,188 @@ class PersonaProfile(BaseModel):
     description: str = ""
     traits: list[str] = Field(default_factory=list)
     sim_id: int | None = None
+    gender: str = ""
+    age: str = ""
+    pronouns: str = ""
+    career: str = ""
+    aspiration: str = ""
+    occult: str = ""
+    sync_with_active_sim: bool = False
+
+
+_STARTER_PERSONA_DESC_PREFIX = "An observant newcomer settling into Willow Creek"
+
+_AGE_DISPLAY_MAP: dict[str, str] = {
+    "BABY": "baby",
+    "INFANT": "infant",
+    "TODDLER": "toddler",
+    "CHILD": "child",
+    "TEEN": "teen",
+    "YOUNGADULT": "young adult",
+    "YOUNG_ADULT": "young adult",
+    "ADULT": "adult",
+    "ELDER": "elder",
+}
+
+
+def format_pronouns_spec(raw_pronouns: Any, gender: str = "") -> tuple[str, str]:
+    """Normalize live/config pronouns into ``(short_label, full_spec)``."""
+    subj = obj = pdep = pind = refl = ""
+
+    if isinstance(raw_pronouns, dict):
+        subj = str(raw_pronouns.get("subjective") or "").strip().lower()
+        obj = str(raw_pronouns.get("objective") or "").strip().lower()
+        pdep = str(raw_pronouns.get("possessive_dependent") or "").strip().lower()
+        pind = str(raw_pronouns.get("possessive_independent") or "").strip().lower()
+        refl = str(raw_pronouns.get("reflexive") or "").strip().lower()
+        if not (subj and obj):
+            label_raw = str(raw_pronouns.get("label") or "").strip()
+            if label_raw:
+                return format_pronouns_spec(label_raw, gender)
+    elif isinstance(raw_pronouns, str):
+        text = raw_pronouns.strip()
+        if text:
+            # Strip trailing parenthetical spec if already formatted
+            core = text.split("(", 1)[0].strip()
+            sep = ":" if ":" in core else ("/" if "/" in core else "")
+            if sep:
+                parts = [p.strip().lower() for p in core.split(sep) if p.strip()]
+                if len(parts) >= 2:
+                    subj, obj = parts[0], parts[1]
+                    if len(parts) >= 3:
+                        pdep = parts[2]
+                    if len(parts) >= 4:
+                        pind = parts[3]
+                    if len(parts) >= 5:
+                        refl = parts[4]
+                elif len(parts) == 1:
+                    subj = parts[0]
+            else:
+                return text, text
+
+    if subj and obj:
+        if not pdep:
+            if subj == "he" and obj == "him":
+                pdep, pind, refl = "his", "his", "himself"
+            elif subj == "she" and obj == "her":
+                pdep, pind, refl = "her", "hers", "herself"
+            elif subj == "they" and obj == "them":
+                pdep, pind, refl = "their", "theirs", "themselves"
+            else:
+                pdep = obj
+                pind = pind or pdep
+                refl = refl or f"{obj}self"
+        else:
+            pind = pind or pdep
+            refl = refl or f"{obj}self"
+        short = f"{subj}/{obj}"
+        full = f"{short} ({subj}/{obj}/{pdep}/{pind}/{refl})"
+        return short, full
+
+    g_up = str(gender or "").strip().upper()
+    if g_up == "MALE":
+        return "he/him", "he/him (he/him/his/his/himself)"
+    if g_up == "FEMALE":
+        return "she/her", "she/her (she/her/her/hers/herself)"
+    if g_up:
+        return "they/them", "they/them (they/them/their/theirs/themselves)"
+    return "", ""
+
+
+def build_persona_from_scene_sim(
+    base_persona: PersonaProfile,
+    sim_entry: dict[str, Any],
+) -> PersonaProfile:
+    """Build an effective PersonaProfile synced from a live scene Sim dict."""
+    name = str(sim_entry.get("name") or "").strip() or base_persona.name
+    raw_sid = sim_entry.get("sim_id")
+    sim_id = int(raw_sid) if raw_sid else base_persona.sim_id
+
+    raw_gender = str(sim_entry.get("gender") or "").strip()
+    gender = raw_gender.replace("_", " ").lower() if raw_gender else base_persona.gender
+
+    raw_age = str(sim_entry.get("age") or "").strip()
+    age = _AGE_DISPLAY_MAP.get(raw_age.upper(), raw_age.replace("_", " ").lower()) if raw_age else base_persona.age
+
+    short_pronouns, full_pronouns = format_pronouns_spec(sim_entry.get("pronouns"), raw_gender)
+    if not full_pronouns and base_persona.pronouns:
+        short_pronouns, full_pronouns = format_pronouns_spec(base_persona.pronouns, raw_gender)
+
+    has_trait_data = bool(sim_entry.get("trait_names") or sim_entry.get("traits"))
+    traits = [str(t).strip() for t in (sim_entry.get("trait_names") or []) if str(t).strip()]
+    if not traits and sim_entry.get("traits"):
+        try:
+            from ..tuning import catalog
+
+            resolved_names: list[str] = []
+            for tid in sim_entry.get("traits") or []:
+                if not isinstance(tid, (int, str)):
+                    continue
+                res = catalog.search_catalog(str(tid), kind="trait", limit=1)
+                hits = res.get("results") or []
+                if hits:
+                    hit = hits[0]
+                    if str(hit.get("id")) == str(tid):
+                        dname = str(hit.get("display_name") or hit.get("name") or "").strip()
+                        if dname and dname not in resolved_names:
+                            resolved_names.append(dname)
+            traits = resolved_names
+        except Exception:  # noqa: BLE001
+            traits = []
+    if not traits and not has_trait_data and base_persona.name.strip().lower() == name.lower():
+        traits = list(base_persona.traits)
+
+    career = str(sim_entry.get("career") or "").strip() or base_persona.career
+    aspiration = str(sim_entry.get("aspiration") or "").strip() or base_persona.aspiration
+    occult = str(sim_entry.get("occult") or "").strip() or base_persona.occult
+
+    # Compose concise 1-sentence identity bio from live Sim attributes
+    desc_parts = [p for p in (age, occult.lower() if occult else "", gender) if p]
+    identity_phrase = " ".join(desc_parts)
+    if identity_phrase and short_pronouns:
+        sentence = f"{name} is a {identity_phrase} ({short_pronouns})"
+    elif identity_phrase:
+        sentence = f"{name} is a {identity_phrase}"
+    elif short_pronouns:
+        sentence = f"{name} uses {short_pronouns} pronouns"
+    else:
+        sentence = ""
+
+    extras: list[str] = []
+    if traits:
+        extras.append(f"with the traits {', '.join(traits)}")
+    if career:
+        extras.append(f"working as a {career}")
+    if sentence and extras:
+        auto_bio = f"{sentence} {', '.join(extras)}."
+    elif sentence:
+        auto_bio = f"{sentence}."
+    elif extras:
+        auto_bio = f"{name} is {', '.join(extras)}."
+    else:
+        auto_bio = ""
+
+    base_desc = str(base_persona.description or "").strip()
+    is_starter_desc = base_desc.startswith(_STARTER_PERSONA_DESC_PREFIX)
+    if base_desc and not is_starter_desc:
+        description = f"{auto_bio} {base_desc}".strip() if auto_bio else base_desc
+    else:
+        description = auto_bio or base_desc
+
+    return PersonaProfile(
+        persona_id=base_persona.persona_id,
+        name=name,
+        description=description,
+        traits=traits,
+        sim_id=sim_id,
+        gender=gender,
+        age=age,
+        pronouns=full_pronouns,
+        career=career,
+        aspiration=aspiration,
+        occult=occult,
+        sync_with_active_sim=True,
+    )
 
 
 def _extract_png_chara(blob: bytes) -> dict[str, Any]:
@@ -614,6 +796,13 @@ def load_persona(path: Path) -> PersonaProfile:
         description=str(data.get("description") or ""),
         traits=[str(t) for t in (data.get("traits") or [])],
         sim_id=data.get("sim_id"),
+        gender=str(data.get("gender") or ""),
+        age=str(data.get("age") or ""),
+        pronouns=str(data.get("pronouns") or ""),
+        career=str(data.get("career") or ""),
+        aspiration=str(data.get("aspiration") or ""),
+        occult=str(data.get("occult") or ""),
+        sync_with_active_sim=bool(data.get("sync_with_active_sim", False)),
     )
 
 
