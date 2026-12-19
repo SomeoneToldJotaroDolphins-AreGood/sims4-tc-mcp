@@ -246,6 +246,14 @@ def _serialize_sim(sim_info, actor_info=None, autonomy_lock=None, adapters=None)
         "autonomy_held": bool(autonomy_lock.is_locked(sim_id)) if autonomy_lock is not None else False,
         "instanced": bool(sim is not None),
     }
+    if actor_info is not None and sim is not None and sim_id != int(getattr(actor_info, "sim_id", 0) or 0):
+        actor_sim = actor_info.get_sim_instance() if hasattr(actor_info, "get_sim_instance") else None
+        apos = getattr(actor_sim, "position", None) if actor_sim is not None else None
+        spos = getattr(sim, "position", None)
+        if apos is not None and spos is not None:
+            dx = float(spos.x) - float(apos.x)
+            dz = float(spos.z) - float(apos.z)
+            entry["distance_to_actor"] = round(math.sqrt(dx * dx + dz * dz), 2)
     if adapters is not None:
         astate = adapters.sim_states(sim_info)
         if astate:

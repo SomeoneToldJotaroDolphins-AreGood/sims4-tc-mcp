@@ -3373,11 +3373,13 @@ def test_filter_valid_affordances_walk_to_sim_and_self_stand(monkeypatch):
     assert res_walk["affordance_id"] == 14410
     assert res_walk.get("adapted") is None
     assert res_walk["fallback_used"] is False
-    assert pushed_calls[-1][1] == 14410
-    assert getattr(pushed_calls[-1][2], "is_terrain", False) is True
-    assert pushed_calls[-1][3].pick_type == FakePickType.PICK_TERRAIN
-    assert pushed_calls[-1][3].lot_id == 4242
-    assert pushed_calls[-1][3].level == 0
+    assert res_walk.get("chat_chained") is True
+    assert pushed_calls[0][1] == 14410
+    assert getattr(pushed_calls[0][2], "is_terrain", False) is True
+    assert pushed_calls[0][3].pick_type == FakePickType.PICK_TERRAIN
+    assert pushed_calls[0][3].lot_id == 4242
+    assert pushed_calls[0][3].level == 0
+    assert pushed_calls[1][1] == 13998
 
     # 3. Unloaded DLC affordance (259665 Fox_Walk_ToPoint) with walk intent routes via terrain-gohere (14410)
     res_rec = exec_mod.execute_sim_actions([
@@ -4040,6 +4042,182 @@ def test_walk_to_object_exact_plant_and_bystander_isolation(monkeypatch):
     finally:
         lock.unlock_all()
         exec_mod._uninstall_autonomy_component_hooks(FakeAutonomyComponent)
+
+
+def test_auto_chat_after_walk_chained_mixer_ensure_chat_and_distance_to_actor(monkeypatch):
+    import sys
+    import types
+
+    from sims4_mcp.bridge_mod.sims4_st import context as ctx_mod
+    from sims4_mcp.bridge_mod.sims4_st import executor as exec_mod
+
+    class FakeVec3:
+        def __init__(self, x, y, z):
+            self.x = float(x)
+            self.y = float(y)
+            self.z = float(z)
+
+    class FakeTerrainPoint:
+        @classmethod
+        def create_for_position_and_orientation(cls, pos, routing_surface):
+            return types.SimpleNamespace(position=pos, routing_surface=routing_surface, is_terrain=True)
+
+    class FakePickInfo:
+        def __init__(self, pick_type=0, target=None, location=None, routing_surface=None, lot_id=None, level=0):
+            self.pick_type = pick_type
+            self.target = target
+            self.location = location
+            self.routing_surface = routing_surface
+            self.lot_id = lot_id
+            self.level = level
+
+    class FakePickType:
+        PICK_TERRAIN = 6
+        PICK_FLOOR = 5
+
+    class FakeInteractionContext:
+        SOURCE_SCRIPT = 1
+        SOURCE_SCRIPT_WITH_USER_INTENT = 2
+
+        def __init__(self, sim, source, priority, insert_strategy=None, pick=None):
+            self.sim = sim
+            self.source = source
+            self.priority = priority
+            self.insert_strategy = insert_strategy
+            self.pick = pick
+
+    class FakeQueueInsert:
+        NEXT = 1
+        FIRST = 2
+        LAST = 3
+
+    services_mod = types.ModuleType("services")
+    monkeypatch.setitem(sys.modules, "services", services_mod)
+
+    sims4_pkg = types.ModuleType("sims4")
+    resources_mod = types.ModuleType("sims4.resources")
+    resources_mod.Types = types.SimpleNamespace(INTERACTION=1, RELATIONSHIP_BIT=2)
+    math_mod = types.ModuleType("sims4.math")
+    math_mod.Vector3 = FakeVec3
+    sims4_pkg.resources = resources_mod
+    sims4_pkg.math = math_mod
+    monkeypatch.setitem(sys.modules, "sims4", sims4_pkg)
+    monkeypatch.setitem(sys.modules, "sims4.resources", resources_mod)
+    monkeypatch.setitem(sys.modules, "sims4.math", math_mod)
+
+    inter_pkg = types.ModuleType("interactions")
+    prio_mod = types.ModuleType("interactions.priority")
+    prio_mod.Priority = types.SimpleNamespace(Low=1, High=2, Critical=3)
+    ctx_mod_stub = types.ModuleType("interactions.context")
+    ctx_mod_stub.InteractionContext = FakeInteractionContext
+    ctx_mod_stub.QueueInsertStrategy = FakeQueueInsert
+    inter_pkg.priority = prio_mod
+    inter_pkg.context = ctx_mod_stub
+    monkeypatch.setitem(sys.modules, "interactions", inter_pkg)
+    monkeypatch.setitem(sys.modules, "interactions.priority", prio_mod)
+    monkeypatch.setitem(sys.modules, "interactions.context", ctx_mod_stub)
+
+    terrain_mod = types.ModuleType("objects.terrain")
+    terrain_mod.TerrainPoint = FakeTerrainPoint
+    objects_pkg = types.ModuleType("objects")
+    objects_pkg.terrain = terrain_mod
+    monkeypatch.setitem(sys.modules, "objects", objects_pkg)
+    monkeypatch.setitem(sys.modules, "objects.terrain", terrain_mod)
+
+    pick_mod = types.ModuleType("server.pick_info")
+    pick_mod.PickInfo = FakePickInfo
+    pick_mod.PickType = FakePickType
+    server_pkg = types.ModuleType("server")
+    server_pkg.pick_info = pick_mod
+    monkeypatch.setitem(sys.modules, "server", server_pkg)
+    monkeypatch.setitem(sys.modules, "server.pick_info", pick_mod)
+
+    aff_gohere = types.SimpleNamespace(guid64=14410, __name__="terrain-gohere", is_super=True, cheat=False, debug=False)
+    aff_chat = types.SimpleNamespace(guid64=13998, __name__="sim_Chat", is_super=True, cheat=False, debug=False)
+    aff_stand = types.SimpleNamespace(guid64=13983, __name__="sim-stand", is_super=True, cheat=False, debug=False)
+    aff_kiss = types.SimpleNamespace(guid64=28612, __name__="mixer_social_Kiss", is_super=False, cheat=False, debug=False)
+    aff_map = {14410: aff_gohere, 13998: aff_chat, 13983: aff_stand, 28612: aff_kiss}
+
+    pushed = []
+
+    class _Sim:
+        def __init__(self, sim_id, pos):
+            self.sim_id = sim_id
+            self.is_sim = True
+            self.position = pos
+            self.forward = FakeVec3(1.0, 0.0, 0.0)
+            self.routing_surface = ("world", 0)
+            self.parts = ()
+            self.queue = []
+            self.sim_info = types.SimpleNamespace(
+                sim_id=sim_id, first_name="S", last_name=str(sim_id),
+                age=types.SimpleNamespace(name="YOUNGADULT"),
+                gender=types.SimpleNamespace(name="FEMALE"),
+                get_sim_instance=lambda s=self: s,
+            )
+
+        def get_all_running_and_queued_interactions(self):
+            return list(self.queue)
+
+        def push_super_affordance(self, affordance, target, context):
+            pushed.append((self.sim_id, affordance.guid64, context.insert_strategy))
+            return types.SimpleNamespace(interaction=types.SimpleNamespace(
+                affordance=affordance, target=target, is_super=True, is_finishing=False, social_group=None
+            ))
+
+    sim_a = _Sim(1001, FakeVec3(0.0, 0.0, 0.0))
+    sim_b = _Sim(2002, FakeVec3(3.0, 0.0, 4.0))  # distance = 5.0m
+    info_map = {1001: sim_a.sim_info, 2002: sim_b.sim_info}
+    services_mod.sim_info_manager = lambda: types.SimpleNamespace(get=lambda sid: info_map.get(sid))
+    services_mod.get_instance_manager = lambda _t: types.SimpleNamespace(get=lambda aid: aff_map.get(int(aid)), types=aff_map)
+
+    # 1. _serialize_sim computes distance_to_actor
+    ser_b = ctx_mod._serialize_sim(sim_b.sim_info, sim_a.sim_info)
+    assert ser_b["distance_to_actor"] == 5.0
+
+    # 2. Mutual walk_to_sim auto-chains sim_Chat (13998) with LAST ONCE per pair
+    res_walk = exec_mod.execute_sim_actions([
+        {"sim_id": 1001, "target_sim_id": 2002, "affordance_id": 77365, "action_type": "walk_to_sim"},
+        {"sim_id": 2002, "target_sim_id": 1001, "affordance_id": 77365, "action_type": "walk_to_sim"},
+    ])["results"]
+    assert res_walk[0].get("chat_chained") is True
+    assert res_walk[1].get("chat_chained") is None
+    assert [p for p in pushed if p[1] == 13998] == [(1001, 13998, FakeQueueInsert.LAST)]
+
+    # 3. Walk + chained mixer skips auto-chat and queues sim_Chat(LAST) + defers mixer
+    pushed.clear()
+    pending_q = exec_mod.PendingMixerQueue()
+    native_called = []
+    monkeypatch.setattr(exec_mod, "_try_native_social_mixer_aop", lambda *_a, **_kw: native_called.append(True) or (True, "mixer_queued", None))
+    res_chain = exec_mod.execute_sim_actions([
+        {"sim_id": 1001, "affordance_id": 13983, "intent": "stand up"},
+        {"sim_id": 1001, "target_sim_id": 2002, "affordance_id": 28612, "insert_strategy": "last", "chained": True, "intent": "kiss"},
+    ], pending_mixers=pending_q)["results"]
+    assert res_chain[0]["status"] == "queued"
+    assert res_chain[1]["status"] == "mixer_deferred"
+    assert native_called == []
+    assert pending_q.pending_count() == 1
+    assert pushed == [(1001, 13983, FakeQueueInsert.NEXT), (1001, 13998, FakeQueueInsert.LAST)]
+
+    # 4. ensure_chat_nearby: queues when close, skips when too far, already_active when chatting
+    pushed.clear()
+    r_close = exec_mod.execute_sim_actions([
+        {"sim_id": 1001, "target_sim_id": 2002, "affordance_id": 13998, "action_type": "ensure_chat_nearby", "max_distance": 6.0}
+    ])["results"][0]
+    assert r_close["status"] == "queued"
+
+    sim_b.position = FakeVec3(10.0, 0.0, 0.0)
+    r_far = exec_mod.execute_sim_actions([
+        {"sim_id": 1001, "target_sim_id": 2002, "affordance_id": 13998, "action_type": "ensure_chat_nearby", "max_distance": 6.0}
+    ])["results"][0]
+    assert r_far["status"] == "skipped_too_far"
+
+    sim_b.position = FakeVec3(1.0, 0.0, 0.0)
+    sim_a.queue = [types.SimpleNamespace(target=sim_b, affordance=aff_chat, is_super=True, is_finishing=False, social_group={sim_a, sim_b})]
+    r_active = exec_mod.execute_sim_actions([
+        {"sim_id": 1001, "target_sim_id": 2002, "affordance_id": 13998, "action_type": "ensure_chat_nearby", "max_distance": 6.0}
+    ])["results"][0]
+    assert r_active["status"] == "already_active"
 
 
 

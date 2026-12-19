@@ -194,6 +194,19 @@ _GENERIC_OBJ_MATCH_STOP_WORDS = frozenset({
 _WALK_TO_OBJ_CUES = frozenset({
     "walk", "go", "head", "stroll", "move", "approach", "wander", "step",
 })
+_MULTI_ACTION_RE = re.compile(
+    r"\b(?:and\s+then|then|before|after)\b"
+    r"|\band\s+(?:sit|sits|stand|stands|hug|hugs|kiss|kisses|offer|offers|give|gives|hand|hands|"
+    r"flirt|flirts|laugh|laughs|chat|talk|walk|walks|go|head|approach|wave|nap|sleep|drink|eat|"
+    r"dance|cuddle|embrace|caress)\b",
+    re.IGNORECASE,
+)
+
+
+def _has_multi_action_cue(player_text: str, decision: RouterDecision) -> bool:
+    if len(decision.action_cues) >= 2:
+        return True
+    return bool(_MULTI_ACTION_RE.search(player_text or ""))
 _NON_OBJECT_TAG_STOP_WORDS = _GENERIC_OBJ_MATCH_STOP_WORDS | frozenset({
     "actor", "target", "targetsim", "pickedsim", "normal", "invalid",
     "exit_naturally", "social_group", "ensemble", "teen", "youngadult",
@@ -1620,13 +1633,22 @@ class RoleplayHarness:
                 f"id_{int(b['id'])}": f"{b['display_name']} ({b['name']})"
                 for b in buffs
             }
+            is_multi_action = _has_multi_action_cue(player_text, decision)
+            p_primary_instr = (
+                (
+                    f"Pick the FIRST physical Sims 4 interaction for {persona.name} in the sequence requested "
+                    "(do NOT substitute an unrelated gesture such as Offer Rose for Kiss), or none if no option matches."
+                )
+                if is_multi_action
+                else (
+                    f"Pick the exact physical Sims 4 interaction for {persona.name} matching the requested "
+                    "action (do NOT substitute an unrelated gesture such as Offer Rose for Kiss), or none if no option matches."
+                )
+            )
             questions: dict[str, dict[str, Any]] = {
                 "persona_action": {
                     "type": "choice",
-                    "instructions": (
-                        f"Pick the exact physical Sims 4 interaction for {persona.name} matching the requested "
-                        "action (do NOT substitute an unrelated gesture such as Offer Rose for Kiss), or none if no option matches."
-                    ),
+                    "instructions": p_primary_instr,
                     "criteria": {
                         "none": "No physical action for the player Sim",
                         **inter_options,
@@ -1656,18 +1678,51 @@ class RoleplayHarness:
                     },
                 },
             }
+            if is_multi_action:
+                questions["persona_followup_action"] = {
+                    "type": "choice",
+                    "instructions": (
+                        f"Pick the SECOND chained Sims 4 interaction for {persona.name} to run right after "
+                        "the first action (e.g. sitting down after walking over, or kissing after standing up), "
+                        "or none if there is no second action."
+                    ),
+                    "criteria": {
+                        "none": "No second chained action",
+                        **inter_options,
+                    },
+                }
             if has_partner:
                 questions["character_action"] = {
                     "type": "choice",
                     "instructions": (
-                        f"Pick the exact physical Sims 4 interaction for {card.name} matching the requested "
-                        "action (do NOT substitute an unrelated gesture such as Offer Rose for Kiss), or none if no option matches."
+                        (
+                            f"Pick the FIRST physical Sims 4 interaction for {card.name} in the sequence requested "
+                            "(do NOT substitute an unrelated gesture such as Offer Rose for Kiss), or none if no option matches."
+                        )
+                        if is_multi_action
+                        else (
+                            f"Pick the exact physical Sims 4 interaction for {card.name} matching the requested "
+                            "action (do NOT substitute an unrelated gesture such as Offer Rose for Kiss), or none if no option matches."
+                        )
                     ),
                     "criteria": {
                         "none": "No physical action for the character Sim",
                         **inter_options,
                     },
                 }
+                if is_multi_action:
+                    questions["character_followup_action"] = {
+                        "type": "choice",
+                        "instructions": (
+                            f"Pick the SECOND chained Sims 4 interaction for {card.name} to run right after "
+                            "the first action (e.g. sitting down after walking over, or kissing after standing up), "
+                            "or none if there is no second action."
+                        ),
+                        "criteria": {
+                            "none": "No second chained action",
+                            **inter_options,
+                        },
+                    }
                 questions["friendship_delta"] = {
                     "type": "choice",
                     "instructions": "Select how friendship changes on this turn.",
@@ -1701,10 +1756,18 @@ class RoleplayHarness:
                 (c.intent for c in decision.action_cues if c.actor in ("persona", "both") and c.intent.strip()),
                 "",
             )
+            p_cue_intents = [
+                c.intent.strip() for c in decision.action_cues if c.actor in ("persona", "both") and c.intent.strip()
+            ]
+            p_followup_intent = p_cue_intents[1] if len(p_cue_intents) >= 2 else ""
             c_cue_intent = next(
                 (c.intent for c in decision.action_cues if c.actor in ("character", "both") and c.intent.strip()),
                 "",
             )
+            c_cue_intents = [
+                c.intent.strip() for c in decision.action_cues if c.actor in ("character", "both") and c.intent.strip()
+            ]
+            c_followup_intent = c_cue_intents[1] if len(c_cue_intents) >= 2 else ""
 
             chosen_actions: list[dict[str, Any]] = []
             p_choice = answers.get("persona_action").choice if "persona_action" in answers else None
@@ -1736,13 +1799,8 @@ class RoleplayHarness:
                     )
                 )
 
-            chosen_actions = [
-                a for a in chosen_actions
-                if not (a.get("target_sim_id") is not None and int(a["target_sim_id"]) == int(a["sim_id"]))
-            ]
-
-            # De-conflict mutual simultaneous socials targeting each other in the same tick
-            # (allow both Sims to walk toward each other simultaneously)
+            # De-conflict mutual simultaneous primary socials targeting each other in the same tick
+            # (allow both Sims to walk toward/away from each other, and keep chained followups intact)
             if (
                 len(chosen_actions) == 2
                 and chosen_actions[0].get("target_sim_id") is not None
@@ -1751,6 +1809,8 @@ class RoleplayHarness:
                 and int(chosen_actions[1]["target_sim_id"]) == int(chosen_actions[0]["sim_id"])
                 and chosen_actions[0].get("action_type") not in ("walk_to_sim", "walk_away_from_sim")
                 and chosen_actions[1].get("action_type") not in ("walk_to_sim", "walk_away_from_sim")
+                and not chosen_actions[0].get("chained")
+                and not chosen_actions[1].get("chained")
             ):
                 if (
                     int(chosen_actions[0].get("affordance_id") or 0) == 13998
@@ -1759,6 +1819,44 @@ class RoleplayHarness:
                     chosen_actions = [chosen_actions[1]]
                 else:
                     chosen_actions = [chosen_actions[0]]
+
+            # Append chained followup actions (insert_strategy="last", chained=True)
+            pf_choice = answers.get("persona_followup_action").choice if "persona_followup_action" in answers else None
+            if pf_choice and pf_choice in inter_by_key and pf_choice != p_choice:
+                pf_hit = inter_by_key[pf_choice]
+                if has_partner or str(pf_hit.get("target_type") or "") != "sim":
+                    pf_target_sim_id = self._resolve_named_target_sim_id(
+                        p_followup_intent or player_text, scene, p_sim_id, c_sim_id
+                    )
+                    pf_payload = self._build_sim_action_payload(
+                        pf_hit,
+                        actor_sim_id=p_sim_id,
+                        other_sim_id=pf_target_sim_id,
+                        scene=scene,
+                        intent=p_followup_intent or str(pf_hit.get("display_name") or pf_hit.get("name") or ""),
+                    )
+                    pf_payload["insert_strategy"] = "last"
+                    pf_payload["chained"] = True
+                    chosen_actions.append(pf_payload)
+
+            cf_choice = answers.get("character_followup_action").choice if (has_partner and "character_followup_action" in answers) else None
+            if cf_choice and cf_choice in inter_by_key and cf_choice != c_choice:
+                cf_hit = inter_by_key[cf_choice]
+                cf_payload = self._build_sim_action_payload(
+                    cf_hit,
+                    actor_sim_id=c_sim_id,
+                    other_sim_id=p_sim_id,
+                    scene=scene,
+                    intent=c_followup_intent or str(cf_hit.get("display_name") or cf_hit.get("name") or ""),
+                )
+                cf_payload["insert_strategy"] = "last"
+                cf_payload["chained"] = True
+                chosen_actions.append(cf_payload)
+
+            chosen_actions = [
+                a for a in chosen_actions
+                if not (a.get("target_sim_id") is not None and int(a["target_sim_id"]) == int(a["sim_id"]))
+            ]
 
             sim_names = self._build_scene_sim_names(scene, p_sim_id, c_sim_id, persona, card)
             aff_lookup = {int(h["id"]): h for h in interactions if h.get("id") is not None}
@@ -2044,6 +2142,43 @@ class RoleplayHarness:
             ),
             action_coro,
         )
+
+        # Ambient nearby chat: when chatting without actions and Sims are within 6m
+        # (only triggers when live bridge provided distance_to_actor)
+        if (
+            p_sim_id != c_sim_id
+            and not actions_dispatched
+            and not re.search(r"\b(?:walk\s+away|step\s+back|back\s+away|move\s+away)\b", player_text, re.IGNORECASE)
+        ):
+            scene_sims_map = {int(s["sim_id"]): s for s in (scene.get("sims") or []) if s.get("sim_id")}
+            p_s = scene_sims_map.get(int(p_sim_id)) or {}
+            c_s = scene_sims_map.get(int(c_sim_id)) or {}
+            raw_dist = c_s.get("distance_to_actor")
+            p_sg = {int(x) for x in (p_s.get("in_social_group_with") or ())}
+            c_sg = {int(x) for x in (c_s.get("in_social_group_with") or ())}
+            if (
+                raw_dist is not None
+                and float(raw_dist) <= 6.0
+                and int(c_sim_id) not in p_sg
+                and int(p_sim_id) not in c_sg
+            ):
+                chat_req = [{
+                    "sim_id": p_sim_id,
+                    "target_sim_id": c_sim_id,
+                    "affordance_id": 13998,
+                    "action_type": "ensure_chat_nearby",
+                    "max_distance": 6.0,
+                    "intent": "chat",
+                }]
+                try:
+                    chat_out = await self._run_tool("execute_sim_actions", {"actions": chat_req})
+                    raw_chat = chat_out.get("results") or []
+                    if raw_chat and isinstance(raw_chat[0], dict) and raw_chat[0].get("status") == "queued":
+                        actions_dispatched.extend(
+                            self._enrich_action_results(raw_chat, chat_req, sim_names=sim_names)
+                        )
+                except Exception:  # noqa: BLE001 - ambient chat must never break turn
+                    pass
 
         total_prompt = int(dlg_usage.get("prompt_tokens", 0)) + int(act_usage.get("prompt_tokens", 0))
         total_completion = int(dlg_usage.get("completion_tokens", 0)) + int(act_usage.get("completion_tokens", 0))

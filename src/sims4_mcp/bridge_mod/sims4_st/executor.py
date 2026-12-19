@@ -2585,8 +2585,10 @@ def _dispatch_single(
     fallback_ids=None,
     priority="high",
     insert_strategy="next",
+    chained=False,
 ):
     is_super = getattr(affordance, "is_super", True)
+    is_chained_last = bool(chained or str(insert_strategy).lower() == "last")
     if kind == "mixer" or (kind == "auto" and not is_super):
         host_si = _find_host_social_si(sim, target, require_running=True)
         if host_si is not None:
@@ -2608,23 +2610,24 @@ def _dispatch_single(
                     return bool(res), "mixer_queued" if res else "mixer_failed", None if res else "push_rejected"
                 return False, "mixer_failed", "mixer_aop_error"
 
-        # No running social host yet: try native pie-menu AOP first, then host via sim_Chat
+        # No running social host yet: try native pie-menu AOP first (unless chained behind another action), then host via sim_Chat
         import services
         from sims4.resources import Types
         chat_aff = services.get_instance_manager(Types.INTERACTION).get(SIM_CHAT_AFFORDANCE_ID)
         if chat_aff is not None:
-            try:
-                ok_nat, nat_status, _nat_err = _try_native_social_mixer_aop(
-                    affordance,
-                    target,
-                    chat_aff,
-                    context,
-                    allow_force_execute=allow_force_execute,
-                )
-                if ok_nat:
-                    return True, nat_status, None
-            except Exception:
-                pass
+            if not is_chained_last:
+                try:
+                    ok_nat, nat_status, _nat_err = _try_native_social_mixer_aop(
+                        affordance,
+                        target,
+                        chat_aff,
+                        context,
+                        allow_force_execute=allow_force_execute,
+                    )
+                    if ok_nat:
+                        return True, nat_status, None
+                except Exception:
+                    pass
 
             queued_host = _find_host_social_si(sim, target, require_running=False)
             if queued_host is None:
@@ -2747,6 +2750,17 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
     results = []
     claimed_parts = set()
     dispatched_social_pairs = set()
+    queued_chat_after_walk_pairs = set()
+    sims_with_followup = set()
+    seen_sim_ids = set()
+    for act in actions or []:
+        sid_f = int(act.get("sim_id") or 0)
+        if not sid_f:
+            continue
+        is_fu = bool(act.get("chained")) or str(act.get("insert_strategy") or "").lower() == "last"
+        if sid_f in seen_sim_ids and is_fu:
+            sims_with_followup.add(sid_f)
+        seen_sim_ids.add(sid_f)
     walk_obj_counts = {}
     walk_obj_batch_totals = {}
     for act in actions or []:
@@ -2885,7 +2899,7 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
         social_pair_key = frozenset((sim_id, int(target_sim_id))) if has_other_target_sim else None
         req_aff_name = getattr(affordance, "__name__", "") if affordance is not None else ""
         if has_other_target_sim:
-            if social_pair_key in dispatched_social_pairs:
+            if social_pair_key in dispatched_social_pairs and not act.get("chained"):
                 skip_entry = {
                     "sim_id": sim_id,
                     "target_sim_id": int(target_sim_id),
@@ -2922,6 +2936,84 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
         req_aff_name = getattr(orig_affordance, "__name__", "") if orig_affordance is not None else ""
         missing_obj = bool((target_obj_id or target_obj_tag) and target is None)
         last_reason = None
+
+        # Ambient nearby chat: push sim_Chat if Sims are close and not yet chatting
+        if has_other_target_sim and str(act.get("action_type") or "").lower() == "ensure_chat_nearby":
+            if _find_host_social_si(sim, target_sim_obj, require_running=False) is not None:
+                active_chat = {
+                    "sim_id": sim_id,
+                    "target_sim_id": int(target_sim_id),
+                    "affordance_id": SIM_CHAT_AFFORDANCE_ID,
+                    "affordance": "sim_Chat",
+                    "status": "already_active",
+                    "fallback_used": False,
+                }
+                if sim_name:
+                    active_chat["sim_name"] = sim_name
+                if target_sim_name:
+                    active_chat["target_sim_name"] = target_sim_name
+                results.append(active_chat)
+                continue
+            max_dist = float(act.get("max_distance") or 6.0)
+            spos = getattr(sim, "position", None)
+            tpos = getattr(target_sim_obj, "position", None)
+            if spos is not None and tpos is not None:
+                dx = float(getattr(tpos, "x", 0.0)) - float(getattr(spos, "x", 0.0))
+                dz = float(getattr(tpos, "z", 0.0)) - float(getattr(spos, "z", 0.0))
+                dist = math.sqrt(dx * dx + dz * dz)
+                if dist > max_dist:
+                    far_entry = {
+                        "sim_id": sim_id,
+                        "target_sim_id": int(target_sim_id),
+                        "affordance_id": SIM_CHAT_AFFORDANCE_ID,
+                        "status": "skipped_too_far",
+                        "distance": round(dist, 2),
+                        "fallback_used": False,
+                    }
+                    if sim_name:
+                        far_entry["sim_name"] = sim_name
+                    if target_sim_name:
+                        far_entry["target_sim_name"] = target_sim_name
+                    results.append(far_entry)
+                    continue
+            chat_aff = inter_mgr.get(SIM_CHAT_AFFORDANCE_ID)
+            if chat_aff is None:
+                results.append({
+                    "sim_id": sim_id,
+                    "target_sim_id": int(target_sim_id),
+                    "affordance_id": SIM_CHAT_AFFORDANCE_ID,
+                    "status": "failed",
+                    "reason": "chat_unavailable",
+                    "fallback_used": False,
+                })
+                continue
+            chat_ctx = _make_context(sim, priority_name="high", insert_name="last")
+            chat_res = sim.push_super_affordance(chat_aff, target_sim_obj, chat_ctx)
+            if chat_res:
+                dispatched_social_pairs.add(social_pair_key)
+                chat_entry = {
+                    "sim_id": sim_id,
+                    "target_sim_id": int(target_sim_id),
+                    "affordance_id": SIM_CHAT_AFFORDANCE_ID,
+                    "affordance": getattr(chat_aff, "__name__", "sim_Chat"),
+                    "status": "queued",
+                    "fallback_used": False,
+                }
+                if sim_name:
+                    chat_entry["sim_name"] = sim_name
+                if target_sim_name:
+                    chat_entry["target_sim_name"] = target_sim_name
+                results.append(chat_entry)
+            else:
+                results.append({
+                    "sim_id": sim_id,
+                    "target_sim_id": int(target_sim_id),
+                    "affordance_id": SIM_CHAT_AFFORDANCE_ID,
+                    "status": "failed",
+                    "reason": _reject_reason(chat_res, "chat_rejected"),
+                    "fallback_used": False,
+                })
+            continue
 
         # Route directly to a nearby/lot object or plant when action_type == "walk_to_object".
         if is_obj_target and not missing_obj and str(act.get("action_type") or "").lower() == "walk_to_object":
@@ -3070,6 +3162,22 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
                     if req_aff_name:
                         walk_entry["requested_affordance"] = req_aff_name
                     walk_entry["adapt_reason"] = "affordance_unavailable" if affordance is None else "walk_to_sim_routing"
+                # Auto-chain sim_Chat after walking up to another Sim unless a chained followup exists
+                if (
+                    sim_id not in sims_with_followup
+                    and int(target_sim_id) not in sims_with_followup
+                    and social_pair_key not in queued_chat_after_walk_pairs
+                    and _find_host_social_si(sim, target_sim_obj, require_running=False) is None
+                ):
+                    chat_aff = inter_mgr.get(SIM_CHAT_AFFORDANCE_ID)
+                    if chat_aff is not None:
+                        try:
+                            chat_ctx = _make_context(sim, priority_name="high", insert_name="last")
+                            if sim.push_super_affordance(chat_aff, target_sim_obj, chat_ctx):
+                                queued_chat_after_walk_pairs.add(social_pair_key)
+                                walk_entry["chat_chained"] = True
+                        except Exception:
+                            pass
                 results.append(walk_entry)
                 continue
             last_reason = walk_reason
@@ -3112,6 +3220,7 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
                 intent=act.get("intent"),
                 priority=priority_name,
                 insert_strategy=insert_name,
+                chained=bool(act.get("chained", False)),
             )
             last_reason = reason
             if ok:
@@ -3158,6 +3267,7 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
                     intent=act.get("intent"),
                     priority=priority_name,
                     insert_strategy=insert_name,
+                    chained=bool(act.get("chained", False)),
                 )
                 if ok_pf:
                     dispatched_social_pairs.add(social_pair_key)

@@ -108,19 +108,53 @@ def _has_mood_trigger(text: str) -> bool:
     return bool(_MOOD_TRIGGER_RE.search(text))
 
 
+_COMPOUND_SPLIT_RE = re.compile(r"\s*(?:,\s*then\s+|\s+and\s+then\s+|\s+then\s+|\s+and\s+)\s*", re.IGNORECASE)
+_CLAUSE_VERB_RE = re.compile(
+    r"\b(?:walk|walks|walked|walking|go|goes|going|head|heads|stroll|strolls|approach|approaches|"
+    r"sit|sits|sitting|stand|stands|standing|hug|hugs|kiss|kisses|offer|offers|give|gives|hand|hands|"
+    r"flirt|flirts|laugh|laughs|giggle|giggles|chuckle|chuckles|wave|waves|dance|dances|nap|naps|"
+    r"sleep|sleeps|drink|drinks|eat|eats|cuddle|cuddles|embrace|embraces|caress|caresses|chat|talk|slap)\b",
+    re.IGNORECASE,
+)
+
+
 def _extract_plain_action_cues(player_text: str) -> list[ActionCue]:
-    match = _PLAIN_ACTION_RE.search(player_text)
-    if not match:
-        return []
-    span = (match.group(1) or match.group(2) or match.group(0)).strip()
-    return [ActionCue(actor="persona", intent=span, requires_object=_infer_object_hint(span))]
+    cues: list[ActionCue] = []
+    seen: set[str] = set()
+    for match in _PLAIN_ACTION_RE.finditer(player_text):
+        span = (match.group(1) or match.group(2) or match.group(0)).strip()
+        key = span.lower()
+        if not span or key in seen:
+            continue
+        seen.add(key)
+        cues.append(ActionCue(actor="persona", intent=span, requires_object=_infer_object_hint(span)))
+        if len(cues) >= 3:
+            break
+    if len(cues) <= 1 and re.search(r"\band\b|\bthen\b", player_text, re.IGNORECASE):
+        clauses = [c.strip() for c in _COMPOUND_SPLIT_RE.split(player_text) if c.strip()]
+        verb_clauses = [c for c in clauses if _CLAUSE_VERB_RE.search(c)]
+        if len(verb_clauses) >= 2:
+            cues = [
+                ActionCue(actor="persona", intent=c, requires_object=_infer_object_hint(c))
+                for c in verb_clauses[:3]
+            ]
+    return cues
 
 
 def extract_action_cues(player_text: str) -> list[ActionCue]:
-    """Parse ``*action cue*`` spans and obvious object hints from player input."""
+    """Parse ``*action cue*`` spans (splitting compound clauses) and obvious object hints."""
     cues: list[ActionCue] = []
     for raw in _CUE_RE.findall(player_text):
-        cues.append(ActionCue(actor="persona", intent=raw.strip(), requires_object=_infer_object_hint(raw)))
+        raw_clean = raw.strip()
+        if not raw_clean:
+            continue
+        clauses = [c.strip() for c in _COMPOUND_SPLIT_RE.split(raw_clean) if c.strip()]
+        if len(clauses) >= 2 and sum(1 for c in clauses if _CLAUSE_VERB_RE.search(c)) >= 2:
+            for c in clauses[:3]:
+                if _CLAUSE_VERB_RE.search(c):
+                    cues.append(ActionCue(actor="persona", intent=c, requires_object=_infer_object_hint(c)))
+        else:
+            cues.append(ActionCue(actor="persona", intent=raw_clean, requires_object=_infer_object_hint(raw_clean)))
     return cues
 
 

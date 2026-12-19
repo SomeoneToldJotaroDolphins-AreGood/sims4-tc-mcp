@@ -1550,5 +1550,133 @@ def test_offer_rose_baseline_and_walk_to_object_snapdragon(tmp_path, monkeypatch
     assert not any(h.get("action_type") == "walk_to_object" for h in alex_inters)
 
 
+def test_action_chaining_and_ambient_nearby_chat(tmp_path, monkeypatch):
+    from sims4_mcp.roleplay.harness import _has_multi_action_cue
+    from sims4_mcp.roleplay.llm_client import LLMResponse
+    from sims4_mcp.roleplay.systemone import SystemOneAnswer, SystemOneResponse
+    from sims4_mcp.tuning import catalog
+
+    # 1. Compound cue extraction (plain + starred)
+    d_plain = heuristic_classify("I walk over to the bench and sit down")
+    assert len(d_plain.action_cues) >= 2
+    assert _has_multi_action_cue("I walk over to the bench and sit down", d_plain) is True
+
+    d_star = heuristic_classify("*walks over to the bench and sits down*")
+    assert len(d_star.action_cues) >= 2
+    assert _has_multi_action_cue("*walks over to the bench and sits down*", d_star) is True
+
+    # 2. _run_jev_action_selector emits followup questions on multi-action turns & skips on single-action turns
+    home = init_workspace(tmp_path / "st_chaining")
+    cfg = load_config(home)
+    monkeypatch.setattr(catalog, "catalog_status", lambda: {"indexed": True, "items": 5000})
+    monkeypatch.setattr(catalog, "search_catalog", lambda *_a, **_kw: {"count": 0, "results": []})
+
+    seen_questions: list[dict] = []
+    dispatched: list[list[dict]] = []
+
+    class _FakeBridge:
+        async def call_async(self, method, params=None, timeout=6.0):
+            if method == "execute_sim_actions":
+                acts = list((params or {}).get("actions") or [])
+                dispatched.append(acts)
+                return {"results": [{**a, "status": "queued"} for a in acts]}
+            return {"ok": True}
+
+    class _FakeSystemOne:
+        async def decide(self, **kw):
+            qs = kw["questions"]
+            seen_questions.append(qs)
+            walk_key = next((k for k in qs["persona_action"]["criteria"] if k.startswith("walk_obj_")), "none")
+            sit_key = next((k for k in qs["persona_action"]["criteria"] if k.startswith("id_") and "sit" in qs["persona_action"]["criteria"][k].lower()), "none")
+            ans = {
+                "persona_action": SystemOneAnswer(type="choice", choice=walk_key),
+                "character_action": SystemOneAnswer(type="choice", choice="none"),
+                "friendship_delta": SystemOneAnswer(type="choice", choice="none"),
+                "romance_delta": SystemOneAnswer(type="choice", choice="none"),
+                "character_buff": SystemOneAnswer(type="choice", choice="none"),
+            }
+            if "persona_followup_action" in qs:
+                ans["persona_followup_action"] = SystemOneAnswer(type="choice", choice=sit_key)
+                ans["character_followup_action"] = SystemOneAnswer(type="choice", choice="none")
+            return SystemOneResponse(model="typesafe/jev-latest", provider="nanogpt_decisions", answers=ans)
+
+    harness = RoleplayHarness(cfg, _FakeBridge(), home=home, systemone=_FakeSystemOne())
+    persona = harness._load_persona(None)
+    from sims4_mcp.roleplay.cards import CharacterCard
+    card = CharacterCard(card_id="jane_doe", name="Jane Doe")
+    scene = {
+        "sims": [
+            {"sim_id": 1001, "name": "Nova Curious", "age": "YOUNGADULT", "instanced": True},
+            {"sim_id": 2001, "name": "Jane Doe", "age": "YOUNGADULT", "instanced": True},
+        ],
+        "nearby_objects": [
+            {"object_id": 55555, "name": "object_sitDecoBenchCE3x1_01", "tags": ["buycatss_outdoorbench"], "distance": 3.0, "affordances": [{"id": 31564, "name": "seating_Sit"}]},
+        ],
+    }
+
+    asyncio.run(harness._run_jev_action_selector(
+        player_text="I walk over to the bench and sit down",
+        scene=scene, p_sim_id=1001, c_sim_id=2001, decision=d_plain,
+        history=[], persona=persona, card=card,
+        tier_cfg=cfg.current_profile().action_recognizer, provider_cfg=cfg.providers["nanogpt_decisions"],
+    ))
+    assert "persona_followup_action" in seen_questions[0]
+    assert "character_followup_action" in seen_questions[0]
+    assert len(dispatched[0]) == 2
+    assert dispatched[0][0]["action_type"] == "walk_to_object"
+    assert dispatched[0][1]["affordance_id"] == 31564
+    assert dispatched[0][1]["insert_strategy"] == "last"
+    assert dispatched[0][1]["chained"] is True
+
+    # Single-action turn skips followup questions
+    seen_questions.clear()
+    d_single = heuristic_classify("I hug her")
+    asyncio.run(harness._run_jev_action_selector(
+        player_text="I hug her",
+        scene=scene, p_sim_id=1001, c_sim_id=2001, decision=d_single,
+        history=[], persona=persona, card=card,
+        tier_cfg=cfg.current_profile().action_recognizer, provider_cfg=cfg.providers["nanogpt_decisions"],
+    ))
+    assert "persona_followup_action" not in seen_questions[0]
+
+    # 3. Ambient nearby chat triggers ONLY when distance_to_actor <= 6.0 and not in social group
+    cfg_dry = load_config(home)
+    cfg_dry.active_profile = "dry_run"
+
+    class _NoToolLLM:
+        async def chat(self, provider, tier, messages, tools=None, response_format=None):
+            return LLMResponse(content="Hey there!", model=tier.model, provider=tier.provider)
+
+    for dist_val, in_grp, expect_chat in ((2.5, [], True), (2.5, [1001], False), (9.0, [], False)):
+        chat_calls = []
+
+        class _SceneBridge:
+            async def call_async(self, method, params=None, timeout=15.0):
+                if method == "get_scene_context":
+                    return {
+                        "ok": True, "lot": {"name": "Park"},
+                        "sims": [
+                            {"sim_id": 1001, "name": "Nova Curious", "mood": "Fine", "instanced": True, "in_social_group_with": ([2001] if in_grp else [])},
+                            {"sim_id": 2001, "name": "Jane Doe", "mood": "Fine", "instanced": True, "distance_to_actor": dist_val, "in_social_group_with": list(in_grp)},
+                        ],
+                        "nearby_objects": [], "adapters": [],
+                    }
+                if method == "execute_sim_actions":
+                    acts = list((params or {}).get("actions") or [])
+                    chat_calls.extend(acts)
+                    return {"results": [{**a, "status": "queued", "affordance": "sim_Chat"} for a in acts]}
+                return {"ok": True}
+
+        h = RoleplayHarness(cfg_dry, _SceneBridge(), home=home, llm=_NoToolLLM())
+        res = asyncio.run(h.process_turn("Nice weather today, isn't it?", actor_sim_id=1001, target_sim_id=2001, suppress_game_reply=True))
+        if expect_chat:
+            assert len(chat_calls) == 1
+            assert chat_calls[0]["action_type"] == "ensure_chat_nearby"
+            assert chat_calls[0]["affordance_id"] == 13998
+            assert len(res.actions_dispatched) == 1
+        else:
+            assert chat_calls == []
+
+
 
 
