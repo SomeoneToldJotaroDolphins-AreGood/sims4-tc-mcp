@@ -1618,4 +1618,152 @@ def test_format_live_sim_queue_line_with_and_without_pronouns():
     assert with_pronouns.startswith("Nova Curious (they/them) [You] · Flirty · Standing")
 
 
+def test_daemon_game_action_reaction_poll_toggle_and_coalesce(tmp_path):
+    async def _run() -> None:
+        home = init_workspace(tmp_path / "st_react_daemon")
+        cfg = load_config(home)
+        cfg.ui.game_action_cooldown_s = 0.0
+        cfg.ui.react_to_game_actions = True
+        cfg.active_profile = "dry_run"
+
+        daemon = RoleplayDaemon(
+            home=home,
+            config=cfg,
+            host="127.0.0.1",
+            port=0,
+            control_port=0,
+            ui_mode="hud",
+            dry_run=True,
+        )
+        await daemon.start()
+
+        world = MockWorldState(with_ww_mock=False)
+        rpc_log: list[tuple[str, dict]] = []
+
+        async def _mock_bridge() -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+            reader, writer = await asyncio.open_connection(daemon.hub.host, daemon.hub.actual_port)
+            writer.write(json.dumps({"type": "hello", "token": "", "adapters": []}).encode("utf-8") + b"\n")
+            await writer.drain()
+            ack_line = await reader.readline()
+            ack = json.loads(ack_line.decode("utf-8"))
+            assert ack["observe_player_actions"] is True
+
+            async def _pump() -> None:
+                while True:
+                    line = await reader.readline()
+                    if not line:
+                        break
+                    msg = json.loads(line.decode("utf-8"))
+                    if msg.get("type") == "rpc":
+                        rpc_log.append((msg["method"], msg.get("params") or {}))
+                        res = world.handle_rpc(msg["method"], msg.get("params") or {})
+                        writer.write(
+                            json.dumps({"type": "rpc_result", "id": msg["id"], "ok": True, "result": res}).encode("utf-8")
+                            + b"\n"
+                        )
+                        await writer.drain()
+
+            asyncio.create_task(_pump())
+            return reader, writer
+
+        _reader, writer = await _mock_bridge()
+        try:
+            # 1. Select target Sim via control RPC
+            sel_res = await daemon.handle_control("daemon.select_target", {"target_sim_id": 2001})
+            assert sel_res == {"ok": True, "selected_target_sim_id": 2001}
+
+            # 2. Emit player_action from mock bridge -> daemon emits reaction_started + reaction_turn
+            writer.write(
+                json.dumps({
+                    "type": "event",
+                    "event": "player_action",
+                    "data": {
+                        "interaction_id": 1001,
+                        "actor_sim_id": 1001,
+                        "actor_name": "Alex",
+                        "affordance_id": 28612,
+                        "affordance_name": "mixer_social_Kiss_targeted_romance_middleScore",
+                        "interaction_kind": "social_mixer",
+                        "is_social": True,
+                        "target_sim_id": 2001,
+                        "target_sim_name": "Jane Doe",
+                        "pie_category": "Romance",
+                    },
+                }).encode("utf-8")
+                + b"\n"
+            )
+            await writer.drain()
+
+            deadline = time.monotonic() + 5.0
+            polled = {"events": []}
+            while time.monotonic() < deadline:
+                polled = await daemon.handle_control("daemon.poll_updates", {"after_seq": 0})
+                if len(polled["events"]) >= 2:
+                    break
+                await asyncio.sleep(0.05)
+            assert [e["type"] for e in polled["events"]] == ["reaction_started", "reaction_turn"]
+            assert polled["events"][0]["data"]["action_text"] == "*[In-Game] Kiss → Jane Doe*"
+            assert polled["events"][1]["data"]["turn"]["trigger_source"] == "game_action"
+            last_seq = polled["latest_seq"]
+
+            # 3. Coalescing: 3 rapid overlapping actions execute first + latest (at most 2 turns)
+            orig_proc = daemon.harness.process_game_action
+            seen_affs: list[int] = []
+
+            async def _slow_proc(action_data, **kw):
+                seen_affs.append(int(action_data["affordance_id"]))
+                await asyncio.sleep(0.15)
+                return await orig_proc(action_data, **kw)
+
+            daemon.harness.process_game_action = _slow_proc  # type: ignore[method-assign]
+            t1 = asyncio.create_task(
+                daemon._handle_player_action_event(
+                    {"actor_sim_id": 1001, "affordance_id": 26162, "affordance_name": "Flirt", "is_social": True, "target_sim_id": 2001}
+                )
+            )
+            await asyncio.sleep(0.03)
+            t2 = asyncio.create_task(
+                daemon._handle_player_action_event(
+                    {"actor_sim_id": 1001, "affordance_id": 25864, "affordance_name": "OfferRose", "is_social": True, "target_sim_id": 2001}
+                )
+            )
+            t3 = asyncio.create_task(
+                daemon._handle_player_action_event(
+                    {"actor_sim_id": 1001, "affordance_id": 97070, "affordance_name": "KissCheek", "is_social": True, "target_sim_id": 2001}
+                )
+            )
+            await asyncio.gather(t1, t2, t3)
+            daemon.harness.process_game_action = orig_proc  # type: ignore[method-assign]
+            assert seen_affs == [26162, 97070]  # middle (25864) coalesced away!
+
+            # 4. Toggle OFF forwards set_action_observer RPC, persists to TOML, and suppresses actions
+            st = await daemon.handle_control(
+                "daemon.set_react_mode",
+                {"enabled": False, "scope": "character_only", "cooldown_s": 2.5, "persist": True},
+            )
+            assert st["react_to_game_actions"] is False
+            assert st["game_action_scope"] == "character_only"
+            assert st["game_action_cooldown_s"] == 2.5
+            assert any(m == "set_action_observer" and p.get("enabled") is False for m, p in rpc_log)
+            assert world.observe_player_actions is False
+
+            reloaded = load_config(home)
+            assert reloaded.ui.react_to_game_actions is False
+            assert reloaded.ui.game_action_scope == "character_only"
+            assert reloaded.ui.game_action_cooldown_s == 2.5
+
+            prev_seq = daemon._hud_event_seq
+            await daemon._handle_player_action_event(
+                {"actor_sim_id": 1001, "affordance_id": 28612, "affordance_name": "Kiss", "is_social": True, "target_sim_id": 2001}
+            )
+            assert daemon._hud_event_seq == prev_seq
+            assert last_seq < prev_seq
+        finally:
+            writer.close()
+            await daemon.stop()
+
+    asyncio.run(_run())
+
+
+
 

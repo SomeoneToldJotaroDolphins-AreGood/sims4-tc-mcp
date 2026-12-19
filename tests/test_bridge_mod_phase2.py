@@ -4583,6 +4583,192 @@ def test_anti_sitting_autonomy_hooks_and_sources(monkeypatch):
         exec_mod._uninstall_autonomy_component_hooks()
 
 
+def test_player_action_observer_and_runtime_integration(monkeypatch, tmp_path):
+    import enum
+    import types
+
+    from sims4_mcp.bridge_mod.sims4_st import observer as obs_mod
+    from sims4_mcp.bridge_mod.sims4_st.runtime import BridgeRuntime
+    from sims4_mcp.pyengine.packager import build_ts4script
+
+    # 1. Verify observer.py passes strict Python 3.7 gatekeeper and full build_ts4script
+    obs_path = Path(__file__).resolve().parents[1] / "src" / "sims4_mcp" / "bridge_mod" / "sims4_st" / "observer.py"
+    gk_res = check_file(str(obs_path))
+    assert gk_res.compatible, gk_res.as_dict()
+    built = build_ts4script(
+        str(obs_path.parents[1]),
+        str(tmp_path / "Sims4ST_Bridge.ts4script"),
+        module_name="sims4_st",
+        strict=True,
+        emit_py37_loader=True,
+    )
+    assert built.compatible, built.as_dict()
+
+    # 2. Fake TS4 services & enums
+    class FakeSource(enum.IntEnum):
+        PIE_MENU = 0
+        AUTONOMY = 1
+        SCRIPT = 4
+        SCRIPT_WITH_USER_INTENT = 10
+
+    fake_ctx_mod = types.ModuleType("interactions.context")
+    fake_ctx_mod.InteractionSource = FakeSource
+    fake_ctx_mod.InteractionContext = types.SimpleNamespace(
+        SOURCE_PIE_MENU=FakeSource.PIE_MENU,
+        SOURCE_AUTONOMY=FakeSource.AUTONOMY,
+        SOURCE_SCRIPT=FakeSource.SCRIPT,
+        SOURCE_SCRIPT_WITH_USER_INTENT=FakeSource.SCRIPT_WITH_USER_INTENT,
+    )
+    monkeypatch.setitem(sys.modules, "interactions.context", fake_ctx_mod)
+
+    active_info = types.SimpleNamespace(sim_id=1001, full_name="Nova Curious", is_selectable=True)
+    other_info = types.SimpleNamespace(sim_id=2001, full_name="Jane Doe", is_selectable=False)
+    fake_services = types.ModuleType("services")
+    fake_services.active_sim_info = lambda: active_info
+    monkeypatch.setitem(sys.modules, "services", fake_services)
+
+    actor_sim = types.SimpleNamespace(sim_id=1001, is_sim=True, sim_info=active_info)
+    target_sim = types.SimpleNamespace(sim_id=2001, is_sim=True, sim_info=other_info)
+    sofa_obj = types.SimpleNamespace(
+        id=5003,
+        is_sim=False,
+        definition=types.SimpleNamespace(name="object_sitSofa_01"),
+        get_tags=lambda: ["func_sofa"],
+    )
+    terrain_obj = types.SimpleNamespace(id=99, is_sim=False, is_terrain=True)
+
+    class FakeInteraction:
+        def _trigger_interaction_start_event(self):
+            return "started"
+
+    emitted = []
+    obs = obs_mod.PlayerActionObserver(on_action=emitted.append, enabled=True, cooldown_s=0.0)
+    assert obs.install(FakeInteraction) is True
+    assert obs.install(FakeInteraction) is True  # idempotent
+    assert obs.install(FakeInteraction) is True
+
+    def _make_si(
+        inst_id,
+        aff_id,
+        aff_name,
+        *,
+        source=FakeSource.PIE_MENU,
+        sim=actor_sim,
+        target=target_sim,
+        is_social=True,
+        is_super=False,
+        visible=True,
+        cheat=False,
+        debug=False,
+        immediate=False,
+        category_name="pieMenuCategory_Romance",
+        social_group=None,
+    ):
+        aff = types.SimpleNamespace(
+            guid64=aff_id,
+            __name__=aff_name,
+            is_social=is_social,
+            is_super=is_super,
+            visible=visible,
+            cheat=cheat,
+            debug=debug,
+            immediate=immediate,
+            category=types.SimpleNamespace(__name__=category_name) if category_name else None,
+            interaction_category_tags=[],
+        )
+        return types.SimpleNamespace(
+            id=inst_id,
+            sim=sim,
+            target=target,
+            affordance=aff,
+            is_social=is_social,
+            is_super=is_super,
+            visible=visible,
+            immediate=immediate,
+            social_group=social_group,
+            context=types.SimpleNamespace(source=source),
+        )
+
+    try:
+        # Hook forwards original return value and emits PIE_MENU social mixer
+        orig_si = _make_si(101, 28612, "mixer_social_Kiss_targeted_romance_middleScore")
+        wrapped_obj = FakeInteraction()
+        wrapped_obj.__dict__.update(orig_si.__dict__)
+        assert wrapped_obj._trigger_interaction_start_event() == "started"
+        assert len(emitted) == 1
+        assert emitted[0]["actor_sim_id"] == 1001
+        assert emitted[0]["target_sim_id"] == 2001
+        assert emitted[0]["target_sim_name"] == "Jane Doe"
+        assert emitted[0]["interaction_kind"] == "social_mixer"
+        assert emitted[0]["pie_category"] == "Romance"
+
+        # Deduplicate same interaction instance ID
+        assert obs.observe_interaction(orig_si) is None
+
+        # Anti-loop: ignore SCRIPT_WITH_USER_INTENT, SCRIPT, AUTONOMY, and bool False
+        assert obs.observe_interaction(_make_si(102, 26162, "mixer_social_Flirt", source=FakeSource.SCRIPT_WITH_USER_INTENT)) is None
+        assert obs.observe_interaction(_make_si(103, 26162, "mixer_social_Flirt", source=FakeSource.SCRIPT)) is None
+        assert obs.observe_interaction(_make_si(104, 26162, "mixer_social_Flirt", source=FakeSource.AUTONOMY)) is None
+        assert obs.observe_interaction(_make_si(105, 26162, "mixer_social_Flirt", source=False)) is None
+
+        # Ignore non-active Sim
+        assert obs.observe_interaction(_make_si(106, 26162, "mixer_social_Flirt", sim=target_sim, target=actor_sim)) is None
+
+        # Ignore noise interactions: sim_Chat, terrain-gohere, terrain target, picker, cheat, debug, invisible, immediate (non-outfit)
+        assert obs.observe_interaction(_make_si(107, 13998, "sim_Chat")) is None
+        assert obs.observe_interaction(_make_si(108, 14410, "terrain-gohere", target=terrain_obj, is_social=False, is_super=True)) is None
+        assert obs.observe_interaction(_make_si(109, 55555, "some_picker_dialog", is_social=False, is_super=True)) is None
+        assert obs.observe_interaction(_make_si(110, 55556, "cool_action", cheat=True)) is None
+        assert obs.observe_interaction(_make_si(111, 55557, "cool_action", debug=True)) is None
+        assert obs.observe_interaction(_make_si(112, 55558, "cool_action", visible=False)) is None
+        assert obs.observe_interaction(_make_si(113, 55559, "random_immediate", immediate=True)) is None
+
+        # Group social extracts members from social_group when target is None
+        grp_ev = obs.observe_interaction(
+            _make_si(114, 25670, "mixer_socials_TellJoke_group_Funny", target=None, social_group=[actor_sim, target_sim])
+        )
+        assert grp_ev is not None
+        assert grp_ev["social_group_sim_ids"] == [2001]
+        assert grp_ev["target_sim_id"] == 2001
+
+        # Object super interaction
+        obj_ev = obs.observe_interaction(
+            _make_si(115, 31564, "seating_Sit", target=sofa_obj, is_social=False, is_super=True, category_name="")
+        )
+        assert obj_ev is not None
+        assert obj_ev["interaction_kind"] == "object_super"
+        assert obj_ev["target_object_id"] == 5003
+        assert obj_ev["target_object_name"] == "object_sitSofa_01"
+
+        # Defense-in-depth record_script_action suppresses matching (sim_id, aff_id)
+        obs.record_script_action(1001, 25864, ttl_s=10.0)
+        assert obs.observe_interaction(_make_si(116, 25864, "mixer_social_OfferRose")) is None
+
+        # Cooldown blocks rapid distinct actions
+        obs.set_cooldown(10.0)
+        assert obs.observe_interaction(_make_si(117, 97070, "mixer_social_KissCheek")) is None
+    finally:
+        obs.uninstall(FakeInteraction)
+        assert FakeInteraction not in obs_mod._ORIG_OBSERVER_METHODS
+
+    # 3. BridgeRuntime set_action_observer RPC & execute_sim_actions recording
+    rt = BridgeRuntime(config=BridgeConfig({"observe_player_actions": True, "observe_cooldown_s": 2.0}))
+    assert rt.action_observer.enabled is True
+    rpc_out = rt.handle_rpc("set_action_observer", {"enabled": False, "cooldown_s": 5.5})
+    assert rpc_out == {"enabled": False, "cooldown_s": 5.5}
+    assert rt.action_observer.enabled is False
+    assert rt.action_observer.cooldown_s == 5.5
+
+    monkeypatch.setattr(
+        "sims4_mcp.bridge_mod.sims4_st.runtime.execute_sim_actions",
+        lambda *_a, **_kw: {"results": [{"sim_id": 1001, "affordance_id": 25864, "requested_affordance_id": 26162, "status": "queued"}]},
+    )
+    rt.handle_rpc("execute_sim_actions", {"actions": []})
+    assert (1001, 25864) in rt.action_observer._recent_script_actions
+    assert (1001, 26162) in rt.action_observer._recent_script_actions
+
+
+
 
 
 

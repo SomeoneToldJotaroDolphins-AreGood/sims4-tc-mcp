@@ -73,6 +73,8 @@ class MockWorldState:
         ]
         self.adapters: list[str] = ["wickedwhims"] if with_ww_mock else []
         self.allow_temp_props = allow_temp_props
+        self.observe_player_actions: bool = True
+        self.observe_cooldown_s: float = 3.0
         self.ui_mode: str = "notification"
         self.rendered_replies: list[dict[str, Any]] = []
         self.action_log: list[dict[str, Any]] = []
@@ -111,6 +113,16 @@ class MockWorldState:
         return None
 
     def handle_rpc(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "set_action_observer":
+            if "enabled" in params and params.get("enabled") is not None:
+                self.observe_player_actions = bool(params.get("enabled"))
+            if "cooldown_s" in params and params.get("cooldown_s") is not None:
+                self.observe_cooldown_s = max(0.0, float(params.get("cooldown_s")))
+            return {
+                "enabled": self.observe_player_actions,
+                "cooldown_s": self.observe_cooldown_s,
+            }
+
         if method == "get_scene_context":
             return {
                 "ok": True,

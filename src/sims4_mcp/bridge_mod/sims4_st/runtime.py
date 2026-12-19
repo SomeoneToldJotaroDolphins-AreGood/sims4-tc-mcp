@@ -11,6 +11,7 @@ from .executor import (
     filter_valid_affordances,
 )
 from .ipc import BridgeIPCClient
+from .observer import PlayerActionObserver
 from .state_mutator import (
     apply_sim_appearance_rpc,
     capture_sim_appearance,
@@ -36,6 +37,11 @@ class BridgeRuntime(object):
             freeze_needs=self.config.freeze_needs_while_locked,
         )
         self.pending_mixers = PendingMixerQueue()
+        self.action_observer = PlayerActionObserver(
+            on_action=self._on_observed_player_action,
+            enabled=self.config.observe_player_actions,
+            cooldown_s=self.config.observe_cooldown_s,
+        )
         self.ui = ui or NativeRoleplayUI(ui_mode=self.config.reply_ui_mode)
         self.ipc = BridgeIPCClient(
             host=self.config.host,
@@ -57,10 +63,12 @@ class BridgeRuntime(object):
 
     def start(self):
         self.ipc.install_zone_pump()
+        self.action_observer.install()
         self.ipc.start()
         log_info("Sims 4-ST BridgeRuntime started")
 
     def stop(self):
+        self.action_observer.uninstall()
         self.pending_mixers.clear()
         self.autonomy_lock.unlock_all()
         self.ipc.stop()
@@ -69,7 +77,18 @@ class BridgeRuntime(object):
         ui_mode = ack.get("ui_mode")
         if ui_mode:
             self.ui.set_ui_mode(str(ui_mode))
+        if "observe_player_actions" in ack:
+            self.action_observer.set_enabled(bool(ack.get("observe_player_actions")))
+        if "observe_cooldown_s" in ack and ack.get("observe_cooldown_s") is not None:
+            try:
+                self.action_observer.set_cooldown(float(ack.get("observe_cooldown_s")))
+            except (TypeError, ValueError):
+                pass
         self.adapters.refresh()
+
+    def _on_observed_player_action(self, payload):
+        if self.ipc.is_connected:
+            self.ipc.send_event("player_action", payload)
 
     def open_conversation(self, actor_sim_id, target_sim_id, target_name=""):
         self.last_actor_sim_id = int(actor_sim_id or 0)
@@ -107,6 +126,7 @@ class BridgeRuntime(object):
             {"id": "pick_persona", "name": "Select Persona...", "description": "Choose active player Persona"},
             {"id": "pick_profile", "name": "Switch Model Routing Profile...", "description": "Switch OpenRouter / NanoGPT / DryRun profile"},
             {"id": "spawn_card", "name": "Spawn Sim from Character Card...", "description": "Create Sim from local Character Card"},
+            {"id": "toggle_react", "name": "Toggle Auto-React to In-Game Actions", "description": "Currently {}".format("ON" if self.action_observer.enabled else "OFF")},
             {"id": "reindex_mods", "name": "Re-index Mods Catalog", "description": "Rescan Mods/ packages via ts4-extract"},
         ]
 
@@ -124,6 +144,8 @@ class BridgeRuntime(object):
             elif choice == "spawn_card":
                 self._pending_picker = "spawn_from_card"
                 self.ipc.send_event("list_assets", {})
+            elif choice == "toggle_react":
+                self.ipc.send_event("set_react_mode", {"toggle": True})
             elif choice == "reindex_mods":
                 self.ipc.send_event("reindex_mods", {})
 
@@ -155,12 +177,32 @@ class BridgeRuntime(object):
             )
 
         if method == "execute_sim_actions":
-            return execute_sim_actions(
+            res = execute_sim_actions(
                 params.get("actions") or [],
                 config=self.config,
                 autonomy_lock=self.autonomy_lock,
                 pending_mixers=self.pending_mixers,
             )
+            if isinstance(res, dict):
+                for item in res.get("results") or []:
+                    if not isinstance(item, dict) or item.get("status") == "failed":
+                        continue
+                    sid = item.get("sim_id")
+                    if item.get("affordance_id"):
+                        self.action_observer.record_script_action(sid, item.get("affordance_id"))
+                    if item.get("requested_affordance_id"):
+                        self.action_observer.record_script_action(sid, item.get("requested_affordance_id"))
+            return res
+
+        if method == "set_action_observer":
+            if "enabled" in params and params.get("enabled") is not None:
+                self.action_observer.set_enabled(bool(params.get("enabled")))
+            if "cooldown_s" in params and params.get("cooldown_s") is not None:
+                self.action_observer.set_cooldown(float(params.get("cooldown_s")))
+            return {
+                "enabled": self.action_observer.enabled,
+                "cooldown_s": self.action_observer.cooldown_s,
+            }
 
         if method == "mutate_game_state":
             return mutate_game_state(params, autonomy_lock=self.autonomy_lock)

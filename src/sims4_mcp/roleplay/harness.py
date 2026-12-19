@@ -7,7 +7,7 @@ import json
 import re
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from pydantic import BaseModel, Field
 
@@ -510,6 +510,120 @@ def _humanize_affordance_name(raw_name: str) -> str:
     return cleaned.title() if cleaned else str(raw_name or "")
 
 
+_OBSERVED_PREFIX_RE = re.compile(
+    r"^(?:mixer_socials?|socialmixer|social|si|generic|seating|object|sim|bed|chair|sofa)[_\-]+",
+    re.IGNORECASE,
+)
+_OBSERVED_METADATA_TOKENS = frozenset({
+    "targeted", "group", "friendly", "romance", "romantic", "funny", "mischief",
+    "mean", "alwayson", "middlescore", "highscore", "lowscore",
+    "emotionspecific", "emotionspeficic", "stc", "nomoodtest", "looping",
+    "userdirected", "basic", "ctyae", "yae", "interaction", "super", "mixer",
+})
+
+
+def _humanize_observed_affordance_name(raw_name: str) -> str:
+    text = str(raw_name or "").strip()
+    if not text:
+        return "Interact"
+    prev = None
+    while prev != text:
+        prev = text
+        text = _OBSERVED_PREFIX_RE.sub("", text)
+    raw_parts = [p for p in re.split(r"[_\-\s]+", text) if p]
+    kept_parts = [p for p in raw_parts if p.lower() not in _OBSERVED_METADATA_TOKENS]
+    base = " ".join(kept_parts if kept_parts else raw_parts)
+    base = _CAMEL_SPLIT_RE.sub(" ", base)
+    tokens = [tok for tok in base.split() if tok]
+    filtered = [tok for tok in tokens if tok.lower() not in _OBSERVED_METADATA_TOKENS]
+    final_tokens = filtered if filtered else tokens
+    result = " ".join(final_tokens).strip()
+    return result.title() if result else "Interact"
+
+
+def format_observed_game_action(
+    action: dict[str, Any],
+    *,
+    actor_name: str = "",
+    target_char_name: str = "",
+) -> tuple[str, str, str]:
+    """Translate a bridge ``player_action`` event into ``(label, bubble_text, prompt_context)``."""
+    raw_aff_id = action.get("affordance_id")
+    try:
+        aff_id = int(raw_aff_id or 0)
+    except (TypeError, ValueError):
+        aff_id = 0
+    aff_name = str(action.get("affordance_name") or "").strip()
+    actor = str(actor_name or action.get("actor_name") or "The player").strip() or "The player"
+    pie_cat = str(action.get("pie_category") or "").strip()
+
+    action_label = ""
+    # 1) Indexed catalog STBL display name
+    if aff_id > 0:
+        try:
+            hits = catalog.lookup_items_by_ids([aff_id], kind="interaction")
+            hit = hits.get(aff_id)
+            if isinstance(hit, dict):
+                disp = str(hit.get("display_name") or "").strip()
+                if disp and disp.count("_") < 2:
+                    action_label = disp
+        except Exception:  # noqa: BLE001
+            pass
+    # 2) Curated vanilla social / self baseline
+    if not action_label and aff_id > 0:
+        for pool in (_REAL_SOCIAL_BASELINE, _REAL_SELF_BASELINE):
+            for item in pool:
+                if int(item.get("id") or 0) == aff_id:
+                    disp = str(item.get("display_name") or "").strip()
+                    if disp:
+                        action_label = disp
+                        break
+            if action_label:
+                break
+    # 3) Clean tuning name humanizer fallback
+    if not action_label:
+        action_label = _humanize_observed_affordance_name(aff_name)
+
+    target_sim_id = int(action.get("target_sim_id") or 0)
+    target_sim_name = str(action.get("target_sim_name") or target_char_name or "").strip()
+    raw_obj_name = str(action.get("target_object_name") or "").strip()
+    raw_obj_tags = [str(t) for t in (action.get("target_object_tags") or [])]
+    obj_label = _humanize_object_name(raw_obj_name, raw_obj_tags) if raw_obj_name else ""
+    kind = str(action.get("interaction_kind") or "").lower()
+
+    cat_note = f" ({pie_cat})" if pie_cat else ""
+    if target_sim_id and target_sim_name:
+        bubble_text = f"*[In-Game] {action_label} → {target_sim_name}*"
+        prompt_context = (
+            f"[Live Player Action]\n"
+            f"{actor} just initiated the in-game interaction \"{action_label}\"{cat_note} "
+            f"directly with {target_sim_name}.\n"
+            f"React naturally in-character to what {actor} just did right now. "
+            f"Do NOT narrate {actor}'s actions or dialogue for them, and stay 100% in character."
+        )
+    elif obj_label or kind == "object_super":
+        display_obj = obj_label or "a nearby object"
+        if obj_label and obj_label.lower() in action_label.lower():
+            bubble_text = f"*[In-Game] {action_label}*"
+        else:
+            bubble_text = f"*[In-Game] {action_label} ({display_obj})*"
+        prompt_context = (
+            f"[Live Player Action]\n"
+            f"{actor} just performed \"{action_label}\"{cat_note} on {display_obj} nearby.\n"
+            f"React naturally in-character if you notice what {actor} is doing. "
+            f"Do NOT narrate {actor}'s actions or dialogue for them, and stay 100% in character."
+        )
+    else:
+        bubble_text = f"*[In-Game] {action_label}*"
+        prompt_context = (
+            f"[Live Player Action]\n"
+            f"{actor} just started \"{action_label}\"{cat_note} nearby.\n"
+            f"React naturally in-character to what {actor} is doing right now. "
+            f"Do NOT narrate {actor}'s actions or dialogue for them, and stay 100% in character."
+        )
+    return action_label, bubble_text, prompt_context
+
+
 def _humanize_label(raw: str, prefix: str = "") -> str:
     text = str(raw or "").strip()
     if prefix and text.lower().startswith(prefix.lower()):
@@ -559,6 +673,8 @@ class TurnResult(BaseModel):
     action_status: str = ""
     elapsed_ms: int = 0
     dialogue_warning: str = ""
+    trigger_source: str = "chat"
+    action_label: str = ""
     actions_dispatched: list[dict[str, Any]] = Field(default_factory=list)
     mutations_applied: list[dict[str, Any]] = Field(default_factory=list)
     worldbook_hits: list[str] = Field(default_factory=list)
@@ -1319,6 +1435,7 @@ class RoleplayHarness:
         tier_cfg: TierModelConfig,
         provider_cfg: ProviderConfig,
         sim_names: dict[int, str] | None = None,
+        exclude_actor_sim_id: int | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str, str, dict[str, int], str]:
         actions_dispatched: list[dict[str, Any]] = []
         mutations_applied: list[dict[str, Any]] = []
@@ -1356,16 +1473,35 @@ class RoleplayHarness:
                 )
 
                 for tc in resp.tool_calls:
-                    tool_out = await self._run_tool(tc.name, tc.arguments)
+                    call_args = tc.arguments
+                    if tc.name == "execute_sim_actions" and exclude_actor_sim_id is not None:
+                        filtered_acts = [
+                            a
+                            for a in (call_args.get("actions") or [])
+                            if int(a.get("sim_id") or 0) != int(exclude_actor_sim_id)
+                        ]
+                        if not filtered_acts:
+                            tool_out = {"ok": True, "results": [], "skipped": "excluded_actor"}
+                            working_messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": tc.id,
+                                    "name": tc.name,
+                                    "content": json.dumps(tool_out, ensure_ascii=False),
+                                }
+                            )
+                            continue
+                        call_args = {**call_args, "actions": filtered_acts}
+                    tool_out = await self._run_tool(tc.name, call_args)
                     if tc.name == "execute_sim_actions":
-                        raw_acts = tool_out.get("results") or tc.arguments.get("actions") or []
-                        req_acts = tc.arguments.get("actions") or []
+                        raw_acts = tool_out.get("results") or call_args.get("actions") or []
+                        req_acts = call_args.get("actions") or []
                         actions_dispatched.extend(
                             self._enrich_action_results(raw_acts, req_acts, sim_names=sim_names)
                         )
                     elif tc.name == "mutate_game_state":
                         mutations_applied.append(
-                            self._enrich_mutation_result(tool_out, tc.arguments, sim_names=sim_names)
+                            self._enrich_mutation_result(tool_out, call_args, sim_names=sim_names)
                         )
                     working_messages.append(
                         {
@@ -1811,6 +1947,7 @@ class RoleplayHarness:
         card: CharacterCard,
         tier_cfg: TierModelConfig,
         provider_cfg: ProviderConfig,
+        character_only: bool = False,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str, str, dict[str, int], str]:
         # Action gate: skip System One call on pure casual banter with no cues or mood shifts.
         if not decision.needs_action and not decision.needs_state_mutation and not decision.action_cues:
@@ -1898,14 +2035,6 @@ class RoleplayHarness:
                 )
             )
             questions: dict[str, dict[str, Any]] = {
-                "persona_action": {
-                    "type": "choice",
-                    "instructions": p_primary_instr,
-                    "criteria": {
-                        "none": "No physical action for the player Sim",
-                        **inter_options,
-                    },
-                },
                 "persona_buff": {
                     "type": "choice",
                     "instructions": (
@@ -1930,7 +2059,16 @@ class RoleplayHarness:
                     },
                 },
             }
-            if is_multi_action:
+            if not character_only:
+                questions["persona_action"] = {
+                    "type": "choice",
+                    "instructions": p_primary_instr,
+                    "criteria": {
+                        "none": "No physical action for the player Sim",
+                        **inter_options,
+                    },
+                }
+            if is_multi_action and not character_only:
                 questions["persona_followup_action"] = {
                     "type": "choice",
                     "instructions": (
@@ -2108,6 +2246,7 @@ class RoleplayHarness:
             chosen_actions = [
                 a for a in chosen_actions
                 if not (a.get("target_sim_id") is not None and int(a["target_sim_id"]) == int(a["sim_id"]))
+                and not (character_only and int(a.get("sim_id") or 0) == int(p_sim_id))
             ]
 
             sim_names = self._build_scene_sim_names(scene, p_sim_id, c_sim_id, persona, card)
@@ -2229,6 +2368,12 @@ class RoleplayHarness:
         card_id: str | None = None,
         persona_id: str | None = None,
         suppress_game_reply: bool = False,
+        source: str = "chat",
+        game_action_context: str = "",
+        action_label: str = "",
+        skip_actions: bool = False,
+        character_only_actions: bool = False,
+        prefetched_scene: dict[str, Any] | None = None,
     ) -> TurnResult:
         t0 = time.monotonic()
         base_persona = self._load_persona(persona_id)
@@ -2241,14 +2386,17 @@ class RoleplayHarness:
         p_sim_id = actor_sim_id or base_persona.sim_id or 1001
         c_sim_id = target_sim_id or self._card_sim_bindings.get(card.card_id) or card.sidecar.sim_id or 2001
 
-        scene_params: dict[str, Any] = {"target_sim_id": c_sim_id, "radius": 32.0}
-        if actor_sim_id is not None or not sync_active:
-            scene_params["actor_sim_id"] = p_sim_id
-        scene = await self.bridge.call_async(
-            "get_scene_context",
-            scene_params,
-            timeout=6.0,
-        )
+        if prefetched_scene is not None:
+            scene = prefetched_scene
+        else:
+            scene_params: dict[str, Any] = {"target_sim_id": c_sim_id, "radius": 32.0}
+            if actor_sim_id is not None or not sync_active:
+                scene_params["actor_sim_id"] = p_sim_id
+            scene = await self.bridge.call_async(
+                "get_scene_context",
+                scene_params,
+                timeout=6.0,
+            )
         if scene.get("ok") is False or (not scene.get("ok") and "sims" not in scene):
             scene = {"ok": True, "lot": {"name": "Offline Lot"}, "sims": [], "nearby_objects": [], "adapters": []}
 
@@ -2453,6 +2601,8 @@ class RoleplayHarness:
         system_parts.append(
             f"[Current Scene]\n{self._narrative_scene_brief(scene, p_sim_id, c_sim_id, persona, card)}"
         )
+        if game_action_context:
+            system_parts.append(game_action_context)
 
         dialogue_messages: list[dict[str, Any]] = [{"role": "system", "content": "\n\n".join(system_parts)}]
         for t in history:
@@ -2481,10 +2631,17 @@ class RoleplayHarness:
         action_provider = self._resolve_provider(action_tier.provider)
 
         sim_names = self._build_scene_sim_names(scene, p_sim_id, c_sim_id, persona, card)
-        action_gate_skipped = is_decision_protocol(action_provider) and (
-            not decision.needs_action and not decision.needs_state_mutation and not decision.action_cues
-        )
-        if is_decision_protocol(action_provider):
+        if skip_actions:
+            action_gate_skipped = True
+
+            async def _noop_actions() -> tuple[list[dict[str, Any]], list[dict[str, Any]], str, str, dict[str, int], str]:
+                return ([], [], "", "", {"prompt_tokens": 0, "completion_tokens": 0}, "")
+
+            action_coro = _noop_actions()
+        elif is_decision_protocol(action_provider):
+            action_gate_skipped = (
+                not decision.needs_action and not decision.needs_state_mutation and not decision.action_cues
+            )
             action_coro = self._run_jev_action_selector(
                 player_text=player_text,
                 scene=scene,
@@ -2496,13 +2653,27 @@ class RoleplayHarness:
                 card=card,
                 tier_cfg=action_tier,
                 provider_cfg=action_provider,
+                character_only=character_only_actions,
             )
         else:
+            action_gate_skipped = False
+            if character_only_actions:
+                action_messages = list(action_messages) + [
+                    {
+                        "role": "system",
+                        "content": (
+                            f"Constraint: {persona.name} (sim_id={p_sim_id}) is already executing a live "
+                            f"player-initiated in-game action. Do NOT dispatch any execute_sim_actions for "
+                            f"sim_id={p_sim_id}; only optionally react with {card.name} (sim_id={c_sim_id})."
+                        ),
+                    }
+                ]
             action_coro = self._run_action_recognizer(
                 messages=action_messages,
                 tier_cfg=action_tier,
                 provider_cfg=action_provider,
                 sim_names=sim_names,
+                exclude_actor_sim_id=p_sim_id if character_only_actions else None,
             )
 
         (final_text, model_used, provider_used, dlg_usage, dialogue_warning), (
@@ -2521,8 +2692,8 @@ class RoleplayHarness:
             action_coro,
         )
 
-        # Explicit in-chat outfit switch or AI look restyle
-        outfit_req = _detect_outfit_request(player_text)
+        # Explicit in-chat outfit switch or AI look restyle (skip for live in-game actions)
+        outfit_req = None if source == "game_action" else _detect_outfit_request(player_text)
         if outfit_req is not None:
             outfit_target_sid = p_sim_id if outfit_req.get("actor") == "persona" else c_sim_id
             outfit_target_name = persona.name if outfit_target_sid == p_sim_id else card.name
@@ -2631,7 +2802,8 @@ class RoleplayHarness:
         # Ambient nearby chat: when chatting without actions and Sims are within 6m
         # (only triggers when live bridge provided distance_to_actor)
         if (
-            p_sim_id != c_sim_id
+            source != "game_action"
+            and p_sim_id != c_sim_id
             and not actions_dispatched
             and not re.search(r"\b(?:walk\s+away|step\s+back|back\s+away|move\s+away)\b", player_text, re.IGNORECASE)
         ):
@@ -2748,8 +2920,110 @@ class RoleplayHarness:
             action_status=action_status,
             elapsed_ms=elapsed_ms,
             dialogue_warning=dialogue_warning,
+            trigger_source=source,
+            action_label=action_label,
             actions_dispatched=actions_dispatched,
             mutations_applied=mutations_applied,
             worldbook_hits=[e.comment or str(e.uid) for e in wb_entries],
             usage={"prompt_tokens": total_prompt, "completion_tokens": total_completion},
         )
+
+    async def process_game_action(
+        self,
+        action_data: dict[str, Any],
+        *,
+        target_sim_id: int | None = None,
+        card_id: str | None = None,
+        persona_id: str | None = None,
+        suppress_game_reply: bool = False,
+        on_accepted: Callable[[str, str, str], Awaitable[None]] | None = None,
+    ) -> tuple[TurnResult | None, str]:
+        """Process a live Pie Menu ``player_action`` event from the bridge mod.
+
+        Returns ``(TurnResult, "")`` when the Character Sim responds, or
+        ``(None, reason)`` when skipped due to scope, proximity, or missing partner.
+        """
+        base_persona = self._load_persona(persona_id)
+        card = self._load_card(card_id)
+        raw_actor = int(action_data.get("actor_sim_id") or base_persona.sim_id or 0)
+        preferred_target = (
+            int(target_sim_id)
+            if target_sim_id
+            else (
+                self._card_sim_bindings.get(card.card_id)
+                or int(action_data.get("target_sim_id") or 0)
+                or card.sidecar.sim_id
+                or 2001
+            )
+        )
+
+        scene_params: dict[str, Any] = {"target_sim_id": preferred_target, "radius": 32.0}
+        if raw_actor:
+            scene_params["actor_sim_id"] = raw_actor
+        scene = await self.bridge.call_async("get_scene_context", scene_params, timeout=6.0)
+        if scene.get("ok") is False or (not scene.get("ok") and "sims" not in scene):
+            return None, "scene_unavailable"
+
+        scene_sims = scene.get("sims") or []
+        p_sim_id = raw_actor or (int(scene.get("active_sim_id") or 0) or base_persona.sim_id or 1001)
+        explicit_target = int(target_sim_id) if target_sim_id else None
+        if explicit_target is None and not self._card_sim_bindings.get(card.card_id):
+            raw_t = int(action_data.get("target_sim_id") or 0)
+            if raw_t and raw_t != p_sim_id:
+                explicit_target = raw_t
+
+        p_sim_id, c_sim_id = self._resolve_scene_sim_ids(
+            scene_sims,
+            p_sim_id,
+            preferred_target,
+            card,
+            explicit_target_sim_id=explicit_target,
+        )
+        if p_sim_id == c_sim_id:
+            return None, "no_partner"
+
+        sims_by_id = {int(s["sim_id"]): s for s in scene_sims if s.get("sim_id")}
+        c_sim_entry = sims_by_id.get(int(c_sim_id))
+        if c_sim_entry is None or not c_sim_entry.get("instanced", True):
+            return None, "character_not_instanced"
+
+        raw_target_sim_id = int(action_data.get("target_sim_id") or 0)
+        group_ids = [int(x) for x in (action_data.get("social_group_sim_ids") or []) if x]
+        is_direct_to_char = (
+            raw_target_sim_id == int(c_sim_id)
+            or (bool(action_data.get("is_social")) and int(c_sim_id) in group_ids)
+        )
+
+        if not is_direct_to_char:
+            if self.config.ui.game_action_scope == "character_only":
+                return None, "scope_character_only"
+            raw_dist = c_sim_entry.get("distance_to_actor")
+            if raw_dist is not None and float(raw_dist) > 14.0:
+                return None, "character_too_far"
+
+        persona = self._resolve_active_persona(base_persona, scene, p_sim_id)
+        target_char_name = card.name if is_direct_to_char else ""
+        label, bubble_text, prompt_ctx = format_observed_game_action(
+            action_data,
+            actor_name=persona.name,
+            target_char_name=target_char_name,
+        )
+
+        if on_accepted is not None:
+            await on_accepted(persona.name, bubble_text, card.name)
+
+        result = await self.process_turn(
+            bubble_text,
+            actor_sim_id=p_sim_id,
+            target_sim_id=c_sim_id,
+            card_id=card.card_id,
+            persona_id=persona.persona_id,
+            suppress_game_reply=suppress_game_reply,
+            source="game_action",
+            game_action_context=prompt_ctx,
+            action_label=label,
+            skip_actions=is_direct_to_char,
+            character_only_actions=(not is_direct_to_char),
+            prefetched_scene=scene,
+        )
+        return result, ""

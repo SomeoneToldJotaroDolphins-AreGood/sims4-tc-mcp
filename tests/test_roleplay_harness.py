@@ -2191,6 +2191,264 @@ def test_first_time_action_recognition_and_no_social_turn_sitting(tmp_path, monk
     assert 31564 in sit_ids or 31565 in sit_ids
 
 
+def test_format_observed_game_action_and_process_game_action(tmp_path, monkeypatch):
+    from sims4_mcp.roleplay.harness import format_observed_game_action
+    from sims4_mcp.roleplay.llm_client import LLMResponse, ToolCall
+    from sims4_mcp.roleplay.memory import SessionStore
+    from sims4_mcp.tuning import catalog
+
+    # 1. Resolution priority: catalog display_name -> curated baseline -> tuning humanizer
+    monkeypatch.setattr(
+        catalog,
+        "lookup_items_by_ids",
+        lambda ids, kind=None: (
+            {999001: {"id": 999001, "kind": "interaction", "display_name": "Whisper Sweet Nothing"}}
+            if 999001 in ids
+            else {}
+        ),
+    )
+    lbl_cat, bub_cat, ctx_cat = format_observed_game_action(
+        {
+            "affordance_id": 999001,
+            "affordance_name": "mixer_social_Whisper_targeted_romance_alwaysOn",
+            "target_sim_id": 2001,
+            "target_sim_name": "Jane Doe",
+            "pie_category": "Romance",
+            "interaction_kind": "social_mixer",
+        },
+        actor_name="Alex",
+    )
+    assert lbl_cat == "Whisper Sweet Nothing"
+    assert bub_cat == "*[In-Game] Whisper Sweet Nothing → Jane Doe*"
+    assert "[Live Player Action]" in ctx_cat
+    assert "(Romance)" in ctx_cat
+
+    lbl_base, bub_base, _ = format_observed_game_action(
+        {
+            "affordance_id": 25864,
+            "affordance_name": "mixer_social_OfferRose_targeted_romance_emotionSpeficic",
+            "target_sim_id": 2001,
+            "target_sim_name": "Jane Doe",
+            "interaction_kind": "social_mixer",
+        },
+        actor_name="Alex",
+    )
+    assert lbl_base == "Offer Rose"
+    assert bub_base == "*[In-Game] Offer Rose → Jane Doe*"
+
+    lbl_hum, bub_hum, ctx_hum = format_observed_game_action(
+        {
+            "affordance_id": 777777,
+            "affordance_name": "mixer_social_DeepEmbrace_targeted_romance_middleScore",
+            "target_sim_id": 0,
+            "target_object_name": "object_sitSofa_01",
+            "target_object_tags": ["func_sofa"],
+            "interaction_kind": "object_super",
+        },
+        actor_name="Alex",
+    )
+    assert lbl_hum == "Deep Embrace"
+    assert bub_hum == "*[In-Game] Deep Embrace (Sofa)*"
+    assert "Sofa" in ctx_hum
+
+    # 2. Direct social targeting character skips action recognizer (no animation interruption)
+    home = init_workspace(tmp_path / "st_observe")
+    cfg = load_config(home)
+    cfg.active_profile = "dry_run"
+    cfg.ui.reply_ui_mode = "hud"
+
+    captured_sys_prompts: list[str] = []
+    executed_actions: list[list[dict]] = []
+
+    class _FakeBridge:
+        def __init__(self, distance=2.0):
+            self.distance = distance
+
+        async def call_async(self, method, params=None, timeout=6.0):
+            if method == "get_scene_context":
+                return {
+                    "ok": True,
+                    "active_sim_id": 1001,
+                    "lot": {"name": "Cozy Home", "venue": "Residential"},
+                    "sims": [
+                        {"sim_id": 1001, "name": "Alex", "mood": "Flirty", "instanced": True, "is_active": True},
+                        {
+                            "sim_id": 2001,
+                            "name": "Jane Doe",
+                            "mood": "Happy",
+                            "instanced": True,
+                            "is_active": False,
+                            "distance_to_actor": self.distance,
+                        },
+                    ],
+                    "nearby_objects": [
+                        {"object_id": 5003, "name": "Comfy Sofa", "tags": ["func_sofa"], "distance": 1.0},
+                    ],
+                    "adapters": [],
+                }
+            if method == "execute_sim_actions":
+                acts = list((params or {}).get("actions") or [])
+                executed_actions.append(acts)
+                return {"results": [{**a, "status": "queued"} for a in acts]}
+            return {"ok": True}
+
+    class _SpyLLM:
+        def __init__(self, emit_both_actions=False):
+            self.emit_both_actions = emit_both_actions
+            self.tool_calls_sent = False
+
+        async def chat(self, provider, tier, messages, tools=None, response_format=None):
+            if tools and self.emit_both_actions and not self.tool_calls_sent:
+                self.tool_calls_sent = True
+                return LLMResponse(
+                    content="",
+                    model="act-model",
+                    tool_calls=[
+                        ToolCall(
+                            id="tc1",
+                            name="execute_sim_actions",
+                            arguments={
+                                "actions": [
+                                    {"sim_id": 1001, "affordance_id": 13998, "target_sim_id": 2001},
+                                    {"sim_id": 2001, "affordance_id": 25824, "target_sim_id": 1001},
+                                ]
+                            },
+                        )
+                    ],
+                )
+            if not tools and not response_format:
+                captured_sys_prompts.append(messages[0]["content"])
+                return LLMResponse(content="*grins back* \"Well hello to you too.\"", model="dlg-model")
+            return LLMResponse(content="OK", model="act-model")
+
+    accepted_log = []
+
+    async def _on_acc(actor_n, bub, char_n):
+        accepted_log.append((actor_n, bub, char_n))
+
+    h_direct = RoleplayHarness(cfg, _FakeBridge(distance=1.5), home=home, llm=_SpyLLM(emit_both_actions=True))
+    res_dir, skip_dir = asyncio.run(
+        h_direct.process_game_action(
+            {
+                "actor_sim_id": 1001,
+                "actor_name": "Alex",
+                "affordance_id": 28612,
+                "affordance_name": "mixer_social_Kiss_targeted_romance_middleScore",
+                "interaction_kind": "social_mixer",
+                "is_social": True,
+                "target_sim_id": 2001,
+                "target_sim_name": "Jane Doe",
+                "pie_category": "Romance",
+            },
+            target_sim_id=2001,
+            suppress_game_reply=True,
+            on_accepted=_on_acc,
+        )
+    )
+    assert skip_dir == ""
+    assert res_dir is not None
+    assert res_dir.trigger_source == "game_action"
+    assert res_dir.action_gate_skipped is True
+    assert executed_actions == []  # skipped so player's live kiss animation plays uninterrupted
+    assert "[Live Player Action]" in captured_sys_prompts[-1]
+    assert len(accepted_log) == 1
+    assert accepted_log[0][1] == "*[In-Game] Kiss → Jane Doe*"
+    turns = SessionStore("default__jane_doe", home).recent_turns(5)
+    assert turns[-2].content == "*[In-Game] Kiss → Jane Doe*"
+
+    # 3. Nearby object action runs character_only_actions=True and strips player sim_id actions
+    cfg.profiles["dry_run"].action_recognizer = cfg.profiles["dry_run"].action_recognizer.model_copy(
+        update={"provider": "openai_fake"}
+    )
+    cfg.providers["openai_fake"] = cfg.providers["ollama"].model_copy()
+    executed_actions.clear()
+    h_obj = RoleplayHarness(cfg, _FakeBridge(distance=3.0), home=home, llm=_SpyLLM(emit_both_actions=True))
+    res_obj, skip_obj = asyncio.run(
+        h_obj.process_game_action(
+            {
+                "actor_sim_id": 1001,
+                "actor_name": "Alex",
+                "affordance_id": 31564,
+                "affordance_name": "seating_Sit",
+                "interaction_kind": "object_super",
+                "is_social": False,
+                "target_object_id": 5003,
+                "target_object_name": "Comfy Sofa",
+                "target_object_tags": ["func_sofa"],
+            },
+            target_sim_id=2001,
+            suppress_game_reply=True,
+        )
+    )
+    assert skip_obj == ""
+    assert res_obj is not None
+    assert len(executed_actions) == 1
+    assert [a["sim_id"] for a in executed_actions[0]] == [2001]  # 1001 stripped!
+
+    # 4. Proximity & scope filtering
+    accepted_log.clear()
+    h_far = RoleplayHarness(cfg, _FakeBridge(distance=20.0), home=home, llm=_SpyLLM())
+    res_far, skip_far = asyncio.run(
+        h_far.process_game_action(
+            {
+                "actor_sim_id": 1001,
+                "affordance_id": 31564,
+                "affordance_name": "seating_Sit",
+                "interaction_kind": "object_super",
+                "is_social": False,
+                "target_object_id": 5003,
+                "target_object_name": "Comfy Sofa",
+            },
+            target_sim_id=2001,
+            on_accepted=_on_acc,
+        )
+    )
+    assert res_far is None
+    assert skip_far == "character_too_far"
+    assert accepted_log == []
+
+    cfg.ui.game_action_scope = "character_only"
+    res_scope, skip_scope = asyncio.run(
+        h_obj.process_game_action(
+            {
+                "actor_sim_id": 1001,
+                "affordance_id": 31564,
+                "affordance_name": "seating_Sit",
+                "interaction_kind": "object_super",
+                "is_social": False,
+                "target_object_id": 5003,
+                "target_object_name": "Comfy Sofa",
+            },
+            target_sim_id=2001,
+        )
+    )
+    assert res_scope is None
+    assert skip_scope == "scope_character_only"
+
+    # Self-only (no partner in scene)
+    class _SoloBridge:
+        async def call_async(self, method, params=None, timeout=6.0):
+            return {
+                "ok": True,
+                "active_sim_id": 1001,
+                "lot": {"name": "Cozy Home"},
+                "sims": [{"sim_id": 1001, "name": "Alex", "mood": "Fine", "instanced": True, "is_active": True}],
+                "nearby_objects": [],
+                "adapters": [],
+            }
+
+    h_solo = RoleplayHarness(cfg, _SoloBridge(), home=home, llm=_SpyLLM())
+    res_self, skip_self = asyncio.run(
+        h_solo.process_game_action(
+            {"actor_sim_id": 1001, "affordance_id": 28612, "affordance_name": "Kiss"},
+            target_sim_id=1001,
+        )
+    )
+    assert res_self is None
+    assert skip_self == "no_partner"
+
+
+
 
 
 

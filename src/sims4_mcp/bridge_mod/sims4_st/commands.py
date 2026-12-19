@@ -77,12 +77,27 @@ def register_commands():
     def _cmd_reconnect(_connection=None):
         _get_runtime().ipc.reconnect()
 
+    @sims4.commands.Command("st.react", command_type=sims4.commands.CommandType.Live)
+    def _cmd_react(state="toggle", _connection=None):
+        rt = _get_runtime()
+        val = str(state or "toggle").strip().lower()
+        if val in ("on", "true", "1", "enable", "enabled"):
+            enabled = True
+        elif val in ("off", "false", "0", "disable", "disabled"):
+            enabled = False
+        else:
+            enabled = not rt.action_observer.enabled
+        rt.action_observer.set_enabled(enabled)
+        rt.ipc.send_event("set_react_mode", {"enabled": enabled})
+        output = sims4.commands.CheatOutput(_connection)
+        output("Sims 4-ST auto-react={}".format("ON" if enabled else "OFF"))
+
     @sims4.commands.Command("st.status", command_type=sims4.commands.CommandType.Live)
     def _cmd_status(_connection=None):
         rt = _get_runtime()
         output = sims4.commands.CheatOutput(_connection)
-        output("Sims 4-ST connected={} ui_mode={} adapters={}".format(
-            rt.ipc.is_connected, rt.ui.ui_mode, rt.adapters.available_names()
+        output("Sims 4-ST connected={} ui_mode={} react={} adapters={}".format(
+            rt.ipc.is_connected, rt.ui.ui_mode, rt.action_observer.enabled, rt.adapters.available_names()
         ))
 
     return True

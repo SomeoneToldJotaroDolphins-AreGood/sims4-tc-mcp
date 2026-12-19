@@ -16,6 +16,8 @@ DEFAULT_CONFIG = {
     "scene_lock_seconds": 600,
     "freeze_needs_while_locked": True,
     "allow_temp_props": True,
+    "observe_player_actions": True,
+    "observe_cooldown_s": 3.0,
     "log_file": "sims4_st_bridge.log",
 }
 
@@ -38,6 +40,8 @@ class BridgeConfig(object):
         self.scene_lock_seconds = int(merged.get("scene_lock_seconds") or 600)
         self.freeze_needs_while_locked = bool(merged.get("freeze_needs_while_locked", True))
         self.allow_temp_props = bool(merged.get("allow_temp_props", True))
+        self.observe_player_actions = bool(merged.get("observe_player_actions", True))
+        self.observe_cooldown_s = max(0.0, float(merged.get("observe_cooldown_s", 3.0)))
         self.log_file = str(merged.get("log_file") or "sims4_st_bridge.log")
 
 

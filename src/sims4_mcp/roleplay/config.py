@@ -46,6 +46,9 @@ class UIConfig(BaseModel):
     reply_delay_ms: int = 1500
     max_notification_chars: int = 420
     allow_temp_props: bool = True
+    react_to_game_actions: bool = True
+    game_action_scope: Literal["all_nearby", "character_only"] = "all_nearby"
+    game_action_cooldown_s: float = 4.0
 
 
 class BridgeConfig(BaseModel):
@@ -388,6 +391,9 @@ def dump_config_toml(cfg: RoleplayConfig) -> str:
         f"reply_delay_ms = {_toml_value(cfg.ui.reply_delay_ms)}",
         f"max_notification_chars = {_toml_value(cfg.ui.max_notification_chars)}",
         f"allow_temp_props = {_toml_value(cfg.ui.allow_temp_props)}",
+        f"react_to_game_actions = {_toml_value(cfg.ui.react_to_game_actions)}",
+        f"game_action_scope = {_toml_value(cfg.ui.game_action_scope)}",
+        f"game_action_cooldown_s = {_toml_value(cfg.ui.game_action_cooldown_s)}",
         "",
         "[bridge]",
         f"host = {_toml_value(cfg.bridge.host)}",
@@ -472,6 +478,9 @@ reply_ui_mode = "notification"
 reply_delay_ms = 1500
 max_notification_chars = 420
 allow_temp_props = true
+react_to_game_actions = true
+game_action_scope = "all_nearby"
+game_action_cooldown_s = 4.0
 
 [bridge]
 host = "127.0.0.1"

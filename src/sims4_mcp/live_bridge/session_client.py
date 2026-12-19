@@ -77,6 +77,8 @@ class BridgeSessionHub:
         on_event: Callable[[str, dict], Awaitable[None]] | None = None,
         on_control: Callable[[str, dict], Awaitable[dict | None]] | None = None,
         ui_mode: str = "notification",
+        observe_player_actions: bool = True,
+        observe_cooldown_s: float = 3.0,
     ) -> None:
         self.host = host
         self.port = port
@@ -85,6 +87,8 @@ class BridgeSessionHub:
         self.on_event = on_event
         self.on_control = on_control
         self.ui_mode = ui_mode
+        self.observe_player_actions = bool(observe_player_actions)
+        self.observe_cooldown_s = max(0.0, float(observe_cooldown_s))
 
         self._bridge_server: asyncio.AbstractServer | None = None
         self._control_server: asyncio.AbstractServer | None = None
@@ -176,7 +180,13 @@ class BridgeSessionHub:
 
             await self._send_line(
                 writer,
-                {"type": "hello_ack", "ok": True, "ui_mode": self.ui_mode},
+                {
+                    "type": "hello_ack",
+                    "ok": True,
+                    "ui_mode": self.ui_mode,
+                    "observe_player_actions": self.observe_player_actions,
+                    "observe_cooldown_s": self.observe_cooldown_s,
+                },
             )
 
             while True:

@@ -313,6 +313,30 @@ class HUDClient:
             params["sim_id"] = sim_id
         return self._call("daemon.end_scene", params, timeout=5.0)
 
+    def poll_updates(self, after_seq: int = 0) -> dict[str, Any]:
+        return self._call("daemon.poll_updates", {"after_seq": int(after_seq)}, timeout=5.0)
+
+    def set_react_mode(
+        self,
+        *,
+        enabled: bool | None = None,
+        scope: str | None = None,
+        persist: bool = True,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"persist": bool(persist)}
+        if enabled is not None:
+            params["enabled"] = bool(enabled)
+        if scope is not None:
+            params["scope"] = str(scope)
+        return self._call("daemon.set_react_mode", params, timeout=6.0)
+
+    def select_target(self, target_sim_id: int | None) -> dict[str, Any]:
+        return self._call(
+            "daemon.select_target",
+            {"target_sim_id": int(target_sim_id) if target_sim_id else None},
+            timeout=5.0,
+        )
+
 
 def format_auto_look_report(res: dict[str, Any]) -> list[str]:
     """Format a concise per-slot breakdown of an AI-generated look for the HUD."""
@@ -1068,6 +1092,10 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             self._user_picked_target: bool = False
             self._expanded_height = 520
             self._poll_source_id: int | None = None
+            self._events_poll_source_id: int | None = None
+            self._events_polling: bool = False
+            self._last_event_seq: int = 0
+            self._event_seq_initialized: bool = False
             self._thinking_row: Gtk.Widget | None = None
             self._active_file_chooser: Any = None
             self._active_tray_dialog: Any = None
@@ -1143,6 +1171,11 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             self.header_bar.pack_start(self.model_pill)
 
             # Header end controls
+            self.react_btn = Gtk.ToggleButton(icon_name="view-reveal-symbolic")
+            self.react_btn.add_css_class("flat")
+            self.react_btn.set_tooltip_text("Auto-react to in-game Sim actions (ON/OFF)")
+            self.react_btn.set_active(True)
+
             self.tracker_btn = Gtk.ToggleButton(icon_name="utilities-terminal-symbolic")
             self.tracker_btn.add_css_class("flat")
             self.tracker_btn.set_tooltip_text("Toggle Action Status Tracker (Debug)")
@@ -1158,6 +1191,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             self.header_bar.pack_end(self.collapse_btn)
             self.header_bar.pack_end(self.pin_btn)
             self.header_bar.pack_end(self.tracker_btn)
+            self.header_bar.pack_end(self.react_btn)
 
             # ── Top Bar 2: Native Scene Toolbar ──
             self.toolbar_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -1280,6 +1314,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
 
             # Signals
             self.model_popover.connect("show", self._on_model_popover_shown)
+            self.react_btn.connect("toggled", self._on_react_btn_toggled)
             self.tracker_btn.connect("toggled", self._on_tracker_btn_toggled)
             self.pin_btn.connect("toggled", self._on_pin_toggled)
             self.collapse_btn.connect("clicked", lambda _btn: self.toggle_collapsed())
@@ -1293,6 +1328,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             self.connect("close-request", self._on_close_request)
 
             self._poll_source_id = GLib.timeout_add(4000, self._on_poll_tick)
+            self._events_poll_source_id = GLib.timeout_add(1000, self._on_events_poll_tick)
 
             self._load_history()
             self.refresh_scene()
@@ -1879,6 +1915,88 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
         def _spawn_worker(self, fn: Callable[[], None]) -> None:
             threading.Thread(target=fn, daemon=True).start()
 
+        def _on_react_btn_toggled(self, btn: Gtk.ToggleButton) -> None:
+            if self._syncing_ui:
+                return
+            enabled = bool(btn.get_active())
+
+            def _work() -> None:
+                res = self.client.set_react_mode(enabled=enabled, persist=True)
+
+                def _done() -> None:
+                    if not res.get("ok"):
+                        prev_sync = self._syncing_ui
+                        self._syncing_ui = True
+                        try:
+                            self.react_btn.set_active(not enabled)
+                        finally:
+                            self._syncing_ui = prev_sync
+                        self._show_toast(f"Auto-react update failed: {res.get('error', 'unknown')}")
+                        return
+                    self._show_toast(f"Auto-react to in-game actions: {'ON' if enabled else 'OFF'}")
+
+                self._post_ui(_done)
+
+            self._spawn_worker(_work)
+
+        def _on_events_poll_tick(self) -> bool:
+            if self._closed:
+                return GLib.SOURCE_REMOVE
+            self._poll_events()
+            return GLib.SOURCE_CONTINUE
+
+        def _poll_events(self) -> None:
+            if self._events_polling or self._closed:
+                return
+            self._events_polling = True
+            after_seq = self._last_event_seq
+
+            def _work() -> None:
+                try:
+                    res = self.client.poll_updates(after_seq=after_seq)
+                finally:
+                    self._events_polling = False
+                self._post_ui(lambda: self._on_events_polled(res))
+
+            self._spawn_worker(_work)
+
+        def _on_events_polled(self, data: dict[str, Any]) -> None:
+            if not isinstance(data, dict) or not data.get("ok"):
+                return
+            latest_seq = int(data.get("latest_seq") or 0)
+            if not self._event_seq_initialized:
+                self._event_seq_initialized = True
+                if latest_seq > self._last_event_seq:
+                    self._last_event_seq = latest_seq
+                return
+            events = list(data.get("events") or [])
+            for ev in events:
+                seq = int(ev.get("seq") or 0)
+                if seq <= self._last_event_seq:
+                    continue
+                self._last_event_seq = seq
+                etype = str(ev.get("type") or "")
+                edata = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+                if etype == "reaction_started":
+                    actor_name = str(edata.get("actor_name") or "You")
+                    action_text = str(edata.get("action_text") or "").strip()
+                    if action_text:
+                        self._append_turn(actor_name, action_text, is_user=True)
+                    self._show_thinking()
+                    self._set_tracker_status_pill("Reacting…", "accent")
+                elif etype == "reaction_turn":
+                    self._clear_thinking()
+                    turn_payload = edata.get("turn") if isinstance(edata.get("turn"), dict) else None
+                    if turn_payload is not None:
+                        self._render_assistant_turn(turn_payload, str(edata.get("action_text") or ""))
+                    self.refresh_scene()
+                elif etype == "reaction_error":
+                    self._clear_thinking()
+                    self._set_tracker_status_pill("Error", "error")
+                    self._append_system(f"In-game reaction error: {edata.get('error', 'unknown')}")
+            if latest_seq > self._last_event_seq:
+                self._last_event_seq = latest_seq
+
         def _on_poll_tick(self) -> bool:
             if self._closed:
                 return GLib.SOURCE_REMOVE
@@ -1890,6 +2008,9 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             if self._poll_source_id is not None:
                 GLib.source_remove(self._poll_source_id)
                 self._poll_source_id = None
+            if self._events_poll_source_id is not None:
+                GLib.source_remove(self._events_poll_source_id)
+                self._events_poll_source_id = None
             if self._on_close is not None:
                 self._on_close()
             return False
@@ -2163,6 +2284,10 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
         def _on_history(self, data: dict[str, Any]) -> None:
             if not data.get("ok"):
                 return
+            hist_seq = data.get("latest_event_seq")
+            if hist_seq is not None:
+                self._last_event_seq = max(self._last_event_seq, int(hist_seq))
+                self._event_seq_initialized = True
             for turn in data.get("turns") or []:
                 is_user = turn.get("role") == "user"
                 actions = turn.get("actions") or []
@@ -2240,6 +2365,20 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
                 self._set_status("Waiting for Sims 4", "warning")
 
             self._sync_model_state(data)
+
+            if "react_to_game_actions" in data and hasattr(self, "react_btn"):
+                want_react = bool(data["react_to_game_actions"])
+                if bool(self.react_btn.get_active()) != want_react:
+                    prev_sync = self._syncing_ui
+                    self._syncing_ui = True
+                    try:
+                        self.react_btn.set_active(want_react)
+                    finally:
+                        self._syncing_ui = prev_sync
+
+            if not self._event_seq_initialized and data.get("latest_event_seq") is not None:
+                self._last_event_seq = max(self._last_event_seq, int(data["latest_event_seq"]))
+                self._event_seq_initialized = True
 
             cards = list(data.get("characters") or [])
             active_card = str(data.get("active_character") or "")
@@ -2374,18 +2513,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
         def send_chat(self) -> None:
             self._send_chat()
 
-        def _on_chat(self, res: dict[str, Any], _raw_text: str) -> None:
-            self._chat_in_flight = False
-            self._clear_thinking()
-            self.input_box.set_sensitive(True)
-            self.send_btn.set_sensitive(True)
-            self.send_btn.set_icon_name("go-up-symbolic")
-            self.input_box.grab_focus()
-            if not res.get("ok"):
-                self._set_tracker_status_pill("Error", "error")
-                self._append_system(f"Error: {res.get('error', 'unknown')}")
-                self.refresh_scene()
-                return
+        def _render_assistant_turn(self, res: dict[str, Any], raw_text: str) -> None:
             if res.get("action_error"):
                 self._append_system(f"Action recognizer note: {res['action_error']}")
             if res.get("dialogue_warning"):
@@ -2396,7 +2524,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             trace = build_action_trace_entry(
                 turn_index=self._turn_counter,
                 speaker=str(res.get("speaker_name") or "Character"),
-                player_text=_raw_text,
+                player_text=raw_text,
                 actions=actions,
                 mutations=mutations,
                 router_decision=res.get("router_decision") if isinstance(res.get("router_decision"), dict) else None,
@@ -2419,6 +2547,20 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
                 router_tier=str(rdec.get("recommended_tier") or ""),
                 trace=trace,
             )
+
+        def _on_chat(self, res: dict[str, Any], _raw_text: str) -> None:
+            self._chat_in_flight = False
+            self._clear_thinking()
+            self.input_box.set_sensitive(True)
+            self.send_btn.set_sensitive(True)
+            self.send_btn.set_icon_name("go-up-symbolic")
+            self.input_box.grab_focus()
+            if not res.get("ok"):
+                self._set_tracker_status_pill("Error", "error")
+                self._append_system(f"Error: {res.get('error', 'unknown')}")
+                self.refresh_scene()
+                return
+            self._render_assistant_turn(res, _raw_text)
             self.refresh_scene()
 
         def _on_target_changed(self, _dd: Any, _pspec: Any) -> None:
@@ -2429,6 +2571,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
                 self._preferred_target_sim_id = sid
                 self._user_picked_target = True
                 self._refresh_tracker_live()
+                self._spawn_worker(lambda: self.client.select_target(sid))
 
         def _on_card_changed(self, _dd: Any, _pspec: Any) -> None:
             if self._syncing_ui:

@@ -8,6 +8,7 @@ import json
 import os
 import time
 import traceback
+from collections import deque
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -96,6 +97,8 @@ class RoleplayDaemon:
             on_event=self.handle_event,
             on_control=self.handle_control,
             ui_mode=self.config.ui.reply_ui_mode,
+            observe_player_actions=self.config.ui.react_to_game_actions,
+            observe_cooldown_s=min(3.0, self.config.ui.game_action_cooldown_s),
         )
         self.rpc_client = BridgeRPCClient(hub=self.hub, token=self.config.bridge.token)
         self.harness = RoleplayHarness(
@@ -105,6 +108,23 @@ class RoleplayDaemon:
             llm=self.llm,
         )
         self._model_catalog_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        self._turn_lock = asyncio.Lock()
+        self._chat_in_flight: bool = False
+        self._pending_game_action: dict[str, Any] | None = None
+        self._last_game_action_ts: float = 0.0
+        self._selected_target_sim_id: int | None = None
+        self._hud_event_seq: int = 0
+        self._hud_events: deque[dict[str, Any]] = deque(maxlen=64)
+
+    def _emit_hud_event(self, event_type: str, data: dict[str, Any]) -> int:
+        self._hud_event_seq += 1
+        self._hud_events.append({
+            "seq": self._hud_event_seq,
+            "type": event_type,
+            "data": data,
+            "ts": time.time(),
+        })
+        return self._hud_event_seq
 
     def _log(self, message: str) -> None:
         append_daemon_log(self.home, message)
@@ -149,6 +169,11 @@ class RoleplayDaemon:
             "connected": self.hub.is_connected,
             "profile": self.config.active_profile,
             "ui_mode": self.config.ui.reply_ui_mode,
+            "react_to_game_actions": self.config.ui.react_to_game_actions,
+            "game_action_scope": self.config.ui.game_action_scope,
+            "game_action_cooldown_s": self.config.ui.game_action_cooldown_s,
+            "selected_target_sim_id": self._selected_target_sim_id,
+            "latest_event_seq": self._hud_event_seq,
             "active_character": self.config.active_character,
             "active_persona": self.config.active_persona,
             "characters": [c.card_id for c in list_characters(self.home)],
@@ -246,20 +271,24 @@ class RoleplayDaemon:
             text = str(params.get("text") or "").strip()
             if not text:
                 return {"ok": False, "error": "empty_text"}
+            if params.get("target_sim_id"):
+                self._selected_target_sim_id = int(params["target_sim_id"])
             t0 = time.monotonic()
             self._log(
                 f"daemon.chat start len={len(text)} profile={self.config.active_profile} "
                 f"card={params.get('card_id') or self.config.active_character}"
             )
+            self._chat_in_flight = True
             try:
-                result = await self.harness.process_turn(
-                    text,
-                    actor_sim_id=params.get("actor_sim_id"),
-                    target_sim_id=params.get("target_sim_id"),
-                    card_id=params.get("card_id"),
-                    persona_id=params.get("persona_id"),
-                    suppress_game_reply=(self.config.ui.reply_ui_mode == "hud"),
-                )
+                async with self._turn_lock:
+                    result = await self.harness.process_turn(
+                        text,
+                        actor_sim_id=params.get("actor_sim_id"),
+                        target_sim_id=params.get("target_sim_id"),
+                        card_id=params.get("card_id"),
+                        persona_id=params.get("persona_id"),
+                        suppress_game_reply=(self.config.ui.reply_ui_mode == "hud"),
+                    )
                 elapsed_ms = (time.monotonic() - t0) * 1000.0
                 acts = result.actions_dispatched
                 if acts:
@@ -309,6 +338,55 @@ class RoleplayDaemon:
             except Exception as exc:  # noqa: BLE001
                 self._log(f"daemon.chat error: {type(exc).__name__}: {exc}\n{traceback.format_exc()}")
                 return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            finally:
+                self._chat_in_flight = False
+
+        if method == "daemon.poll_updates":
+            after_seq = int(params.get("after_seq") or 0)
+            events = [ev for ev in self._hud_events if ev["seq"] > after_seq]
+            return {
+                "ok": True,
+                "latest_seq": self._hud_event_seq,
+                "events": events,
+            }
+
+        if method == "daemon.select_target":
+            raw_tid = params.get("target_sim_id")
+            self._selected_target_sim_id = int(raw_tid) if raw_tid else None
+            return {
+                "ok": True,
+                "selected_target_sim_id": self._selected_target_sim_id,
+            }
+
+        if method == "daemon.set_react_mode":
+            if "enabled" in params and params.get("enabled") is not None:
+                self.config.ui.react_to_game_actions = bool(params["enabled"])
+            elif params.get("toggle"):
+                self.config.ui.react_to_game_actions = not self.config.ui.react_to_game_actions
+            raw_scope = params.get("scope")
+            if raw_scope in ("all_nearby", "character_only"):
+                self.config.ui.game_action_scope = raw_scope  # type: ignore[assignment]
+            if params.get("cooldown_s") is not None:
+                self.config.ui.game_action_cooldown_s = max(0.0, float(params["cooldown_s"]))
+            self.hub.observe_player_actions = self.config.ui.react_to_game_actions
+            self.hub.observe_cooldown_s = min(3.0, self.config.ui.game_action_cooldown_s)
+            if bool(params.get("persist", False)):
+                save_config(self.config, self.home)
+            if self.hub.is_connected:
+                await self.hub.rpc(
+                    "set_action_observer",
+                    {
+                        "enabled": self.hub.observe_player_actions,
+                        "cooldown_s": self.hub.observe_cooldown_s,
+                    },
+                    timeout=3.0,
+                )
+            self._log(
+                f"daemon.set_react_mode enabled={self.config.ui.react_to_game_actions} "
+                f"scope={self.config.ui.game_action_scope} "
+                f"cooldown_s={self.config.ui.game_action_cooldown_s}"
+            )
+            return self._status_payload()
 
         if method == "daemon.spawn_card":
             cid = str(params.get("card_id") or self.config.active_character)
@@ -788,6 +866,7 @@ class RoleplayDaemon:
                 "turns": [t.model_dump() for t in turns],
                 "character": cid,
                 "persona": pid,
+                "latest_event_seq": self._hud_event_seq,
             }
 
         if method == "daemon.end_scene":
@@ -805,23 +884,155 @@ class RoleplayDaemon:
 
         return {"ok": False, "error": f"unknown control method {method!r}"}
 
+    async def _handle_player_action_event(self, data: dict) -> None:
+        if not self.config.ui.react_to_game_actions:
+            return
+        if self._chat_in_flight:
+            return
+        now = time.monotonic()
+        if (
+            self._last_game_action_ts > 0.0
+            and (now - self._last_game_action_ts) < self.config.ui.game_action_cooldown_s
+        ):
+            return
+        if self._turn_lock.locked():
+            self._pending_game_action = dict(data)
+            return
+
+        current: dict | None = dict(data)
+        coalesced_once = False
+        async with self._turn_lock:
+            while current is not None:
+                if not self.config.ui.react_to_game_actions or self._chat_in_flight:
+                    break
+                cur_data = current
+                current = None
+                accepted_info: dict[str, str] = {"actor_name": "", "action_text": "", "char_name": ""}
+
+                async def _on_accepted(actor_name: str, bubble_text: str, char_name: str) -> None:
+                    accepted_info["actor_name"] = actor_name
+                    accepted_info["action_text"] = bubble_text
+                    accepted_info["char_name"] = char_name
+                    self._emit_hud_event(
+                        "reaction_started",
+                        {
+                            "actor_name": actor_name,
+                            "action_text": bubble_text,
+                            "speaker_name": char_name,
+                        },
+                    )
+                    if self.config.ui.reply_ui_mode != "hud":
+                        await self.hub.rpc("show_thinking", {"speaker_name": char_name})
+
+                t0 = time.monotonic()
+                try:
+                    result, skip_reason = await self.harness.process_game_action(
+                        cur_data,
+                        target_sim_id=self._selected_target_sim_id,
+                        suppress_game_reply=(self.config.ui.reply_ui_mode == "hud"),
+                        on_accepted=_on_accepted,
+                    )
+                    if result is None:
+                        self._log(
+                            f"player_action skipped reason={skip_reason} "
+                            f"aff={cur_data.get('affordance_name')}({cur_data.get('affordance_id')})"
+                        )
+                    else:
+                        self._last_game_action_ts = time.monotonic()
+                        elapsed_ms = (self._last_game_action_ts - t0) * 1000.0
+                        self._log(
+                            f"player_action ok elapsed_ms={elapsed_ms:.0f} "
+                            f"label={result.action_label!r} target={result.speaker_sim_id} "
+                            f"model={result.model_used} reply_len={len(result.reply_text)} "
+                            f"actions={len(result.actions_dispatched)}"
+                        )
+                        self._emit_hud_event(
+                            "reaction_turn",
+                            {
+                                "actor_name": accepted_info["actor_name"],
+                                "action_text": accepted_info["action_text"],
+                                "turn": result.model_dump(),
+                            },
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    err_msg = f"{type(exc).__name__}: {exc}"
+                    self._log(f"player_action error: {err_msg}\n{traceback.format_exc()}")
+                    self._emit_hud_event("reaction_error", {"error": err_msg})
+                    if self.config.ui.reply_ui_mode != "hud":
+                        await self.hub.rpc("show_error", {"error": err_msg})
+
+                if not coalesced_once and self._pending_game_action is not None:
+                    coalesced_once = True
+                    current = self._pending_game_action
+                    self._pending_game_action = None
+                else:
+                    self._pending_game_action = None
+
     async def handle_event(self, event: str, data: dict) -> None:
         try:
             if event == "player_input":
                 text = str(data.get("text") or "").strip()
                 if not text:
                     return
+                if data.get("target_sim_id"):
+                    self._selected_target_sim_id = int(data["target_sim_id"])
+                char_name = str(data.get("character_name") or self.config.active_character)
                 if self.config.ui.reply_ui_mode != "hud":
                     await self.hub.rpc(
                         "show_thinking",
-                        {"speaker_name": data.get("character_name") or self.config.active_character},
+                        {"speaker_name": char_name},
                     )
-                await self.harness.process_turn(
-                    text,
-                    actor_sim_id=data.get("actor_sim_id"),
-                    target_sim_id=data.get("target_sim_id"),
-                    card_id=data.get("card_id"),
-                    persona_id=data.get("persona_id"),
+                self._chat_in_flight = True
+                try:
+                    async with self._turn_lock:
+                        self._emit_hud_event(
+                            "reaction_started",
+                            {
+                                "actor_name": "You",
+                                "action_text": text,
+                                "speaker_name": char_name,
+                            },
+                        )
+                        result = await self.harness.process_turn(
+                            text,
+                            actor_sim_id=data.get("actor_sim_id"),
+                            target_sim_id=data.get("target_sim_id"),
+                            card_id=data.get("card_id"),
+                            persona_id=data.get("persona_id"),
+                            suppress_game_reply=(self.config.ui.reply_ui_mode == "hud"),
+                        )
+                        self._emit_hud_event(
+                            "reaction_turn",
+                            {
+                                "actor_name": "You",
+                                "action_text": text,
+                                "turn": result.model_dump(),
+                            },
+                        )
+                finally:
+                    self._chat_in_flight = False
+            elif event == "player_action":
+                await self._handle_player_action_event(data)
+            elif event == "set_react_mode":
+                if "enabled" in data and data.get("enabled") is not None:
+                    self.config.ui.react_to_game_actions = bool(data["enabled"])
+                elif data.get("toggle", True):
+                    self.config.ui.react_to_game_actions = not self.config.ui.react_to_game_actions
+                self.hub.observe_player_actions = self.config.ui.react_to_game_actions
+                self.hub.observe_cooldown_s = min(3.0, self.config.ui.game_action_cooldown_s)
+                if self.hub.is_connected:
+                    await self.hub.rpc(
+                        "set_action_observer",
+                        {
+                            "enabled": self.hub.observe_player_actions,
+                            "cooldown_s": self.hub.observe_cooldown_s,
+                        },
+                        timeout=3.0,
+                    )
+                state_txt = "ON" if self.config.ui.react_to_game_actions else "OFF"
+                await self.hub.rpc(
+                    "show_notification",
+                    {"title": "Sims 4-ST", "text": f"Auto-react to in-game actions: {state_txt}"},
                 )
             elif event == "switch_profile":
                 prof = str(data.get("profile") or "")

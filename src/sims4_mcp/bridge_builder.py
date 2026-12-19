@@ -58,6 +58,8 @@ def build_all(
         "scene_lock_seconds": 600,
         "freeze_needs_while_locked": True,
         "allow_temp_props": True,
+        "observe_player_actions": True,
+        "observe_cooldown_s": 3.0,
     }
     cfg_path.write_text(json.dumps(cfg_data, indent=2) + "\n", encoding="utf-8")
 
