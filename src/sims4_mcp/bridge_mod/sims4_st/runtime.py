@@ -36,7 +36,7 @@ class BridgeRuntime(object):
             default_seconds=self.config.scene_lock_seconds,
             freeze_needs=self.config.freeze_needs_while_locked,
         )
-        self.pending_mixers = PendingMixerQueue()
+        self.pending_mixers = PendingMixerQueue(on_dispatched=self._on_pending_mixer_dispatched)
         self.action_observer = PlayerActionObserver(
             on_action=self._on_observed_player_action,
             enabled=self.config.observe_player_actions,
@@ -57,7 +57,14 @@ class BridgeRuntime(object):
         self.last_target_name = ""
         self._pending_picker = None
 
+    def _on_pending_mixer_dispatched(self, sim_id, aff_id, requested_aff_id=None):
+        if aff_id:
+            self.action_observer.record_script_action(sim_id, aff_id, ttl_s=8.0)
+        if requested_aff_id:
+            self.action_observer.record_script_action(sim_id, requested_aff_id, ttl_s=8.0)
+
     def _on_tick(self):
+        self.action_observer.ensure_installed()
         self.autonomy_lock.tick()
         self.pending_mixers.tick()
 
@@ -84,6 +91,7 @@ class BridgeRuntime(object):
                 self.action_observer.set_cooldown(float(ack.get("observe_cooldown_s")))
             except (TypeError, ValueError):
                 pass
+        self.action_observer.ensure_installed()
         self.adapters.refresh()
 
     def _on_observed_player_action(self, payload):
@@ -202,6 +210,7 @@ class BridgeRuntime(object):
             return {
                 "enabled": self.action_observer.enabled,
                 "cooldown_s": self.action_observer.cooldown_s,
+                "hooked": self.action_observer.is_installed,
             }
 
         if method == "mutate_game_state":

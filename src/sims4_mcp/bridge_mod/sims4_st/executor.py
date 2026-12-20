@@ -2162,9 +2162,10 @@ def _kiss_sibling_affordances(affordance, inter_mgr):
 class PendingMixerQueue(object):
     """Defers social mixers until sim_Chat is actively running on the Sim."""
 
-    def __init__(self, poll_interval_s=0.25):
+    def __init__(self, poll_interval_s=0.25, on_dispatched=None):
         self._pending = {}  # sim_id -> entry dict
         self._poll_interval_s = float(poll_interval_s)
+        self._on_dispatched = on_dispatched
 
     def enqueue(
         self,
@@ -2356,6 +2357,11 @@ class PendingMixerQueue(object):
                 dispatched += 1
                 disp_gid = int(getattr(actual_aff, "guid64", 0) or entry["affordance_id"])
                 disp_name = str(getattr(actual_aff, "__name__", "") or "")
+                if self._on_dispatched is not None:
+                    try:
+                        self._on_dispatched(entry["sim_id"], disp_gid, entry["affordance_id"])
+                    except Exception:
+                        pass
                 log_info(
                     "pending_mixer_dispatched sim={} target={} aff={}({}) requested={} attempts={}".format(
                         entry["sim_id"],

@@ -14,7 +14,7 @@ import re
 import time
 import weakref
 
-from .config import log_exception, log_info
+from .config import log_exception, log_info, log_warn
 from .context import _object_name, _prioritize_tags, _resolve_tag_name, _safe_name
 
 _IGNORED_AFFORDANCE_IDS = frozenset((
@@ -75,7 +75,43 @@ _PIE_CAT_PREFIX_RE = re.compile(
 _CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 
 _ORIG_OBSERVER_METHODS = {}
+_ORIG_CHOICE_SELECT = {}
 _ACTIVE_OBSERVERS = weakref.WeakSet()
+_RECENT_PIE_TTL_S = 20.0
+_RECENT_PICKER_TTL_S = 25.0
+
+
+def _is_script_user_intent_source(ctx):
+    """Return True strictly for InteractionSource.SCRIPT_WITH_USER_INTENT (10), rejecting bool."""
+    if ctx is None:
+        return False
+    src = getattr(ctx, "source", None)
+    if src is None or isinstance(src, bool):
+        return False
+
+    vals = []
+    try:
+        from interactions.context import InteractionContext
+        val = getattr(InteractionContext, "SOURCE_SCRIPT_WITH_USER_INTENT", None)
+        if val is not None:
+            vals.append(val)
+    except Exception:
+        pass
+    try:
+        from interactions.context import InteractionSource
+        val = getattr(InteractionSource, "SCRIPT_WITH_USER_INTENT", None)
+        if val is not None:
+            vals.append(val)
+    except Exception:
+        pass
+
+    for v in vals:
+        if src == v:
+            return True
+    try:
+        return int(src) == 10
+    except (TypeError, ValueError):
+        return False
 
 
 def _is_pie_menu_source(ctx):
@@ -198,9 +234,19 @@ class PlayerActionObserver(object):
         self.cooldown_s = max(0.0, float(cooldown_s))
         self._seen_inst_ids = collections.deque(maxlen=64)
         self._recent_script_actions = {}  # (sim_id, aff_id) -> expiry_ts
+        self._recent_pie_clicks = {}  # (sim_id, aff_id) -> expiry_ts
+        self._recent_pie_pickers = {}  # sim_id -> expiry_ts
         self._recent_emitted = {}  # (sim_id, aff_id, target_key) -> emit_ts
         self._last_emit_ts = 0.0
         self._hooked_classes = set()
+        self._installed = False
+        self._choice_hooked = False
+        self._last_install_try_ts = 0.0
+        self._last_install_err = ""
+
+    @property
+    def is_installed(self):
+        return bool(self._installed or self._hooked_classes)
 
     def set_enabled(self, enabled):
         self.enabled = bool(enabled)
@@ -212,6 +258,30 @@ class PlayerActionObserver(object):
         expired = [k for k, exp in self._recent_script_actions.items() if now >= exp]
         for k in expired:
             self._recent_script_actions.pop(k, None)
+
+    def _prune_pie_clicks(self, now):
+        expired_clicks = [k for k, exp in self._recent_pie_clicks.items() if now >= exp]
+        for k in expired_clicks:
+            self._recent_pie_clicks.pop(k, None)
+        expired_pickers = [k for k, exp in self._recent_pie_pickers.items() if now >= exp]
+        for k in expired_pickers:
+            self._recent_pie_pickers.pop(k, None)
+
+    def record_pie_click(self, sim_id, affordance_id, aff_name=""):
+        """Track a recent Pie Menu choice so picker continuations can be observed safely."""
+        try:
+            sid = int(sim_id or 0)
+            aid = int(affordance_id or 0)
+        except (TypeError, ValueError):
+            return
+        if not sid:
+            return
+        now = time.monotonic()
+        self._prune_pie_clicks(now)
+        if aid:
+            self._recent_pie_clicks[(sid, aid)] = now + _RECENT_PIE_TTL_S
+        if "picker" in str(aff_name or "").lower():
+            self._recent_pie_pickers[sid] = now + _RECENT_PICKER_TTL_S
 
     def record_script_action(self, sim_id, affordance_id, ttl_s=6.0):
         """Record an AI/script-dispatched action as defense-in-depth against loops."""
@@ -246,7 +316,9 @@ class PlayerActionObserver(object):
         if not self.enabled or interaction is None:
             return None
         ctx = getattr(interaction, "context", None)
-        if not _is_pie_menu_source(ctx):
+        is_pie = _is_pie_menu_source(ctx)
+        is_script_user = False if is_pie else _is_script_user_intent_source(ctx)
+        if not is_pie and not is_script_user:
             return None
 
         sim = getattr(interaction, "sim", None)
@@ -281,6 +353,13 @@ class PlayerActionObserver(object):
         if aff_id and (actor_sim_id, aff_id) in self._recent_script_actions:
             return None
 
+        if is_script_user:
+            self._prune_pie_clicks(now)
+            click_hit = bool(aff_id and (actor_sim_id, aff_id) in self._recent_pie_clicks)
+            picker_hit = actor_sim_id in self._recent_pie_pickers
+            if not click_hit and not picker_hit:
+                return None
+
         target = getattr(interaction, "target", None)
         if _should_ignore_interaction(interaction, affordance, aff_id, aff_name, target):
             return None
@@ -308,6 +387,23 @@ class PlayerActionObserver(object):
                 t_info = getattr(target, "sim_info", None)
                 target_sim_name = _safe_name(t_info if t_info is not None else target, "")
                 is_social = True
+
+        if not target_sim_id and hasattr(interaction, "get_participant"):
+            try:
+                from interactions import ParticipantType
+                part_target = interaction.get_participant(ParticipantType.TargetSim)
+            except Exception:
+                part_target = None
+            if part_target is not None:
+                try:
+                    cand_tid = int(getattr(part_target, "sim_id", 0) or 0)
+                except (TypeError, ValueError):
+                    cand_tid = 0
+                if cand_tid and cand_tid != actor_sim_id:
+                    target_sim_id = cand_tid
+                    p_info = getattr(part_target, "sim_info", None)
+                    target_sim_name = _safe_name(p_info if p_info is not None else part_target, "")
+                    is_social = True
 
         sg = getattr(interaction, "social_group", None)
         if is_social and sg is not None:
@@ -388,23 +484,98 @@ class PlayerActionObserver(object):
             "category_tags": _extract_category_tags(affordance, limit=6),
             "timestamp": time.time(),
         }
+        log_info(
+            "player_action_emitted sim={} aff={}({}) kind={} target_sim={} target_obj={}".format(
+                actor_sim_id,
+                aff_name,
+                aff_id,
+                interaction_kind,
+                target_sim_id or 0,
+                target_object_id or 0,
+            )
+        )
         if self._on_action is not None:
             self._on_action(payload)
         return payload
 
+    def _install_choice_menu_hook(self):
+        try:
+            from interactions.choices import ChoiceMenu
+        except Exception:
+            return False
+        if ChoiceMenu in _ORIG_CHOICE_SELECT:
+            self._choice_hooked = True
+            return True
+        original_select = getattr(ChoiceMenu, "select", None)
+        if original_select is None:
+            return False
+
+        def _wrapped_select(choice_self, choice_id, *args, **kwargs):
+            sim_id = 0
+            aff_id = 0
+            aff_name = ""
+            try:
+                menu_items = getattr(choice_self, "menu_items", None)
+                menu_item = menu_items.get(choice_id) if hasattr(menu_items, "get") else None
+                if menu_item is not None:
+                    aop = getattr(menu_item, "aop", None)
+                    aff = getattr(aop, "affordance", None) if aop is not None else None
+                    ctx = getattr(menu_item, "context", None)
+                    sim = getattr(ctx, "sim", None) if ctx is not None else None
+                    if sim is not None:
+                        sim_id = int(getattr(sim, "sim_id", 0) or 0)
+                    if aff is not None:
+                        aff_id = int(getattr(aff, "guid64", 0) or 0)
+                        aff_name = _safe_name(aff, "")
+            except Exception:
+                pass
+            result = original_select(choice_self, choice_id, *args, **kwargs)
+            if sim_id and result:
+                for obs in list(_ACTIVE_OBSERVERS):
+                    try:
+                        obs.record_pie_click(sim_id, aff_id, aff_name)
+                    except Exception:
+                        pass
+            return result
+
+        _ORIG_CHOICE_SELECT[ChoiceMenu] = original_select
+        setattr(ChoiceMenu, "select", _wrapped_select)
+        self._choice_hooked = True
+        log_info("Installed ChoiceMenu.select Pie Menu tracker hook")
+        return True
+
+    def ensure_installed(self, retry_interval_s=2.0):
+        """Retry hook installation after early mod-import deferrals."""
+        if self._installed:
+            return True
+        now = time.monotonic()
+        if self._last_install_try_ts > 0.0 and (now - self._last_install_try_ts) < float(retry_interval_s):
+            return False
+        self._last_install_try_ts = now
+        return self.install()
+
     def install(self, interaction_cls=None):
         """Idempotently wrap Interaction._trigger_interaction_start_event."""
+        use_live_choice_hook = interaction_cls is None
         if interaction_cls is None:
             try:
                 from interactions.base.interaction import Interaction
                 interaction_cls = Interaction
-            except ImportError:
+            except Exception as exc:
+                err_txt = "{}: {}".format(type(exc).__name__, exc)
+                if err_txt != self._last_install_err:
+                    self._last_install_err = err_txt
+                    log_warn("PlayerActionObserver install deferred: {}".format(err_txt))
                 return False
 
         _ACTIVE_OBSERVERS.add(self)
         self._hooked_classes.add(interaction_cls)
 
         if interaction_cls in _ORIG_OBSERVER_METHODS:
+            self._installed = True
+            self._last_install_err = ""
+            if use_live_choice_hook:
+                self._install_choice_menu_hook()
             return True
 
         original = getattr(interaction_cls, "_trigger_interaction_start_event", None)
@@ -422,12 +593,17 @@ class PlayerActionObserver(object):
 
         _ORIG_OBSERVER_METHODS[interaction_cls] = original
         setattr(interaction_cls, "_trigger_interaction_start_event", _wrapped_trigger_start)
+        self._installed = True
+        self._last_install_err = ""
         log_info("Installed Interaction._trigger_interaction_start_event observer hook")
+        if use_live_choice_hook:
+            self._install_choice_menu_hook()
         return True
 
     def uninstall(self, interaction_cls=None):
         """Detach this observer and restore original method if no observers remain."""
         _ACTIVE_OBSERVERS.discard(self)
+        self._installed = False
         targets = [interaction_cls] if interaction_cls is not None else list(self._hooked_classes)
         for cls in targets:
             self._hooked_classes.discard(cls)
@@ -440,3 +616,12 @@ class PlayerActionObserver(object):
                     setattr(cls, "_trigger_interaction_start_event", orig)
                 except Exception:
                     pass
+        if not _ACTIVE_OBSERVERS:
+            for choice_cls in list(_ORIG_CHOICE_SELECT.keys()):
+                orig_sel = _ORIG_CHOICE_SELECT.pop(choice_cls, None)
+                if orig_sel is not None:
+                    try:
+                        setattr(choice_cls, "select", orig_sel)
+                    except Exception:
+                        pass
+            self._choice_hooked = False

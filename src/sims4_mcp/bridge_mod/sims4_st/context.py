@@ -406,17 +406,69 @@ _VISIBLE_BODY_TYPE_NAMES = {
     10: "earrings",
     11: "glasses",
     12: "necklace",
+    13: "gloves",
+    14: "wrist_left",
+    15: "wrist_right",
     28: "facial_hair",
     29: "lipstick",
+    30: "eyeshadow",
+    31: "eyeliner",
+    32: "blush",
     34: "eyebrows",
     35: "eyes",
+    36: "socks",
 }
 
 
-def _extract_current_outfit_parts(sim_info, outfit_cat_val=None, outfit_idx=0):
+def _extract_outfit_part_names(parts_by_slot):
+    """Best-effort engine debug names for visible CASP IDs (Python 3.7 safe)."""
+    if not parts_by_slot:
+        return {}
+    get_name_fn = None
+    try:
+        from sims.outfits.outfit_utils import get_cas_part_name
+        get_name_fn = get_cas_part_name
+    except Exception:
+        get_name_fn = None
+    fallback_fns = None
+    if get_name_fn is None:
+        try:
+            from sims4.hash_util import KEYNAMEMAPTYPE_OBJECTINSTANCES
+            from sims4.resources import Types, get_debug_name, get_resource_key
+            fallback_fns = (get_debug_name, get_resource_key, Types.CASPART, KEYNAMEMAPTYPE_OBJECTINSTANCES)
+        except Exception:
+            return {}
+    names = {}
+    for slot, raw_pid in parts_by_slot.items():
+        try:
+            pid = int(raw_pid or 0)
+        except (TypeError, ValueError):
+            continue
+        if pid <= 0:
+            continue
+        raw_name = ""
+        try:
+            if get_name_fn is not None:
+                raw_name = str(get_name_fn(pid) or "").strip()
+            elif fallback_fns is not None:
+                get_dbg, get_rk, cas_type, tbl = fallback_fns
+                raw_name = str(get_dbg(get_rk(pid, cas_type), table_type=tbl) or "").strip()
+        except Exception:
+            raw_name = ""
+        if not raw_name:
+            continue
+        low = raw_name.lower()
+        if raw_name.isdigit() or low.startswith("0x") or low == "unknown":
+            continue
+        names[str(slot)] = raw_name
+    return names
+
+
+def _extract_current_outfit_parts(sim_info, outfit_cat_val=None, outfit_idx=0, outfit_cat_name=""):
     """Extract visible CAS part IDs for a Sim's currently worn outfit (Python 3.7 safe)."""
     if sim_info is None:
         return {}
+    cat_upper = str(outfit_cat_name or getattr(outfit_cat_val, "name", "") or "").strip().upper()
     # Path 1: direct sim_info.get_outfit(cat, idx)
     get_outfit_fn = getattr(sim_info, "get_outfit", None)
     if callable(get_outfit_fn) and outfit_cat_val is not None:
@@ -425,6 +477,18 @@ def _extract_current_outfit_parts(sim_info, outfit_cat_val=None, outfit_idx=0):
             if outfit_data is not None:
                 part_ids = list(getattr(outfit_data, "part_ids", None) or ())
                 body_types = list(getattr(outfit_data, "body_types", None) or ())
+                if part_ids and not body_types:
+                    try:
+                        from cas.cas import get_caspart_bodytype
+                        resolved_bts = []
+                        for pid in part_ids:
+                            try:
+                                resolved_bts.append(int(get_caspart_bodytype(int(pid))))
+                            except Exception:
+                                resolved_bts.append(-1)
+                        body_types = resolved_bts
+                    except Exception:
+                        body_types = []
                 if part_ids and body_types:
                     parts = {}
                     for pid, bt in zip(part_ids, body_types):
@@ -441,10 +505,14 @@ def _extract_current_outfit_parts(sim_info, outfit_cat_val=None, outfit_idx=0):
         except Exception:
             pass
 
-    # Path 2: fallback to parsing sim_info._base.outfits protobuf
+    # Path 2: fallback to parsing sim_info._base.outfits (or save_outfits()) protobuf
     try:
         base = getattr(sim_info, "_base", None)
         raw_outfits = getattr(base, "outfits", None) if base is not None else None
+        if not raw_outfits and hasattr(sim_info, "save_outfits"):
+            saved_msg = sim_info.save_outfits()
+            if saved_msg is not None and hasattr(saved_msg, "SerializeToString"):
+                raw_outfits = saved_msg.SerializeToString()
         if not raw_outfits:
             return {}
         from protocolbuffers import Outfits_pb2
@@ -466,6 +534,8 @@ def _extract_current_outfit_parts(sim_info, outfit_cat_val=None, outfit_idx=0):
             except Exception:
                 target_outfit = None
         if target_outfit is None:
+            if outfit_cat_val is not None and cat_upper and cat_upper != "EVERYDAY":
+                return {}
             target_outfit = all_outfits[0]
 
         parts = {}
@@ -533,7 +603,10 @@ def _serialize_sim(sim_info, actor_info=None, autonomy_lock=None, adapters=None,
         outfit_cat = str(getattr(outfit_cat_val, "name", outfit_cat_val))
     except Exception:
         pass
-    current_outfit_parts = _extract_current_outfit_parts(sim_info, outfit_cat_val, outfit_idx)
+    current_outfit_parts = _extract_current_outfit_parts(
+        sim_info, outfit_cat_val, outfit_idx, outfit_cat_name=outfit_cat
+    )
+    current_outfit_part_names = _extract_outfit_part_names(current_outfit_parts)
 
     traits, trait_names = _sim_traits_and_names(sim_info)
 
@@ -572,6 +645,8 @@ def _serialize_sim(sim_info, actor_info=None, autonomy_lock=None, adapters=None,
         "autonomy_held": bool(autonomy_lock.is_locked(sim_id)) if autonomy_lock is not None else False,
         "instanced": bool(sim is not None),
     }
+    if current_outfit_part_names:
+        entry["current_outfit_part_names"] = current_outfit_part_names
     if actor_info is not None and sim is not None and sim_id != int(getattr(actor_info, "sim_id", 0) or 0):
         actor_sim = actor_info.get_sim_instance() if hasattr(actor_info, "get_sim_instance") else None
         apos = getattr(actor_sim, "position", None) if actor_sim is not None else None

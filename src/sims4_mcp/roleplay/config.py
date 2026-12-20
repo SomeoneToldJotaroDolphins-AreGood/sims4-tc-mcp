@@ -513,12 +513,16 @@ traits = ["Outgoing", "Good"]
 sim_id = 1001
 """
 
+_LEGACY_STARTER_JANE_DESCRIPTIONS = (
+    "Jane is a warm, perceptive coffee-shop regular with long wavy dark brown hair, hazel-green eyes, and a cozy cream cardigan over denim jeans.",
+)
+
 _STARTER_CHARACTER_JSON = {
     "spec": "chara_card_v2",
     "spec_version": "2.0",
     "data": {
         "name": "Jane Doe",
-        "description": "Jane is a warm, perceptive coffee-shop regular with long wavy dark brown hair, hazel-green eyes, and a cozy cream cardigan over denim jeans.",
+        "description": "Jane is a warm, perceptive coffee-shop regular. Current appearance: {{char_appearance}}.",
         "personality": "Cheerful, witty, slightly romantic when comfortable, deeply attentive to small gestures.",
         "scenario": "A relaxed afternoon in Willow Creek.",
         "first_mes": "Hey there — I thought I saw you walk in. Grab a seat if you want some company.",
@@ -733,6 +737,18 @@ def init_workspace(home: Path | str | None = None) -> Path:
         current_dir = director_path.read_text(encoding="utf-8").strip()
         if any(current_dir == old.strip() for old in _LEGACY_STARTER_DIRECTOR_TOMLS):
             director_path.write_text(_STARTER_DIRECTOR_TOML, encoding="utf-8")
+
+    jane_path = root / "characters" / "jane_doe.json"
+    if jane_path.is_file():
+        try:
+            jane_data = json.loads(jane_path.read_text(encoding="utf-8"))
+            if isinstance(jane_data, dict) and isinstance(jane_data.get("data"), dict):
+                cur_desc = str(jane_data["data"].get("description") or "").strip()
+                if cur_desc in _LEGACY_STARTER_JANE_DESCRIPTIONS:
+                    jane_data["data"]["description"] = _STARTER_CHARACTER_JSON["data"]["description"]
+                    jane_path.write_text(json.dumps(jane_data, indent=2), encoding="utf-8")
+        except (OSError, ValueError, TypeError):
+            pass
 
     if cfg_existed:
         cfg = load_config(root)

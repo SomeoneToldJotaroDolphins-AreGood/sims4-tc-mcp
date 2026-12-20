@@ -28,6 +28,37 @@ _FEATURE_SLOTS: tuple[str, ...] = ("hair", "eyes", "facial_hair")
 _CLOTHING_SLOTS: tuple[str, ...] = (
     "full_body", "top", "bottom", "shoes", "hat", "glasses", "necklace", "earrings", "lipstick",
 )
+_NUDE_SENTINEL = "__NUDE__"
+_CATEGORY_FALLBACK_OUTFIT: dict[str, str] = {
+    "BATHING": "undressed (bathing / in a towel)",
+    "SWIMWEAR": "swimwear",
+    "SLEEP": "sleepwear",
+    "FORMAL": "formal attire",
+    "ATHLETIC": "athletic wear",
+    "PARTY": "party outfit",
+    "HOTWEATHER": "warm-weather outfit",
+    "COLDWEATHER": "cold-weather outfit",
+    "SITUATION": "special outfit",
+    "CAREER": "work uniform",
+}
+_COLOR_WORDS: frozenset[str] = frozenset({
+    "black", "white", "cream", "ivory", "offwhite", "oatmeal", "ecru", "taupe",
+    "blue", "navy", "red", "crimson", "burgundy", "wine", "green", "olive",
+    "emerald", "brown", "tan", "camel", "saddle", "beige", "khaki", "gray",
+    "grey", "charcoal", "silver", "gold", "yellow", "orange", "rust", "pink",
+    "rose", "purple", "lilac", "violet", "indigo", "teal", "turquoise",
+    "coral", "peach", "auburn", "blonde", "blond", "brunette", "chestnut",
+    "ginger", "dark", "light",
+})
+
+
+def _is_nude_part(hit: dict[str, Any] | None) -> bool:
+    if not hit:
+        return False
+    raw = str(hit.get("display_name") or hit.get("name") or "").strip().lower()
+    if not raw:
+        return False
+    return bool(re.search(r"(?:^|[_\-\s])nude(?:$|[_\-\s])", raw))
 
 
 def humanize_casp_part(slot: str, hit: dict[str, Any] | None, part_id: int) -> str:
@@ -59,6 +90,15 @@ def humanize_casp_part(slot: str, hit: dict[str, Any] | None, part_id: int) -> s
             continue
         tokens.append(low)
 
+    slot_low = str(slot or "").lower()
+    if "nude" in tokens and slot_low in _CLOTHING_SLOTS:
+        return _NUDE_SENTINEL
+
+    # Move trailing color word to the front (e.g. "cardigan black" -> "black cardigan")
+    if len(tokens) >= 2 and tokens[-1] in _COLOR_WORDS and tokens[0] not in _COLOR_WORDS:
+        color_tok = tokens.pop()
+        tokens.insert(0, color_tok)
+
     phrase = " ".join(tokens).strip()
     if not phrase:
         return ""
@@ -70,7 +110,6 @@ def humanize_casp_part(slot: str, hit: dict[str, Any] | None, part_id: int) -> s
         if primary_color not in phrase.split() and primary_color not in phrase:
             phrase = f"{primary_color} {phrase}"
 
-    slot_low = str(slot or "").lower()
     if slot_low == "hair" and "hair" not in phrase:
         phrase = f"{phrase} hair"
     elif slot_low == "eyes" and "eye" not in phrase:
@@ -86,6 +125,7 @@ def appearance_fingerprint(
     *,
     style_note: str = "",
     physique: str = "",
+    part_names: dict[str, str] | None = None,
 ) -> str:
     """Return a stable short hash representing a Sim's visible appearance state."""
     norm_parts: list[list[Any]] = []
@@ -96,12 +136,20 @@ def appearance_fingerprint(
             continue
         if pid > 0:
             norm_parts.append([str(slot).strip().lower(), pid])
-    payload = {
+    payload: dict[str, Any] = {
         "cat": str(outfit_category or "EVERYDAY").strip().upper(),
         "parts": norm_parts,
         "style": str(style_note or "").strip().lower(),
         "phys": str(physique or "").strip(),
     }
+    if part_names:
+        norm_names = sorted(
+            [str(k).strip().lower(), str(v).strip()]
+            for k, v in part_names.items()
+            if str(k).strip() and str(v).strip()
+        )
+        if norm_names:
+            payload["pnames"] = norm_names
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha1(blob).hexdigest()[:16]
 
@@ -118,6 +166,25 @@ def _normalize_parts_map(parts_by_slot: dict[str, Any] | None) -> dict[str, int]
     return out
 
 
+def _resolve_slot_phrase(
+    slot: str,
+    pid: int,
+    lookup: dict[int, dict[str, Any]],
+    norm_part_names: dict[str, str],
+) -> str:
+    desc = humanize_casp_part(slot, lookup.get(pid), pid)
+    if desc:
+        return desc
+    raw_name = norm_part_names.get(slot, "")
+    if raw_name:
+        return humanize_casp_part(
+            slot,
+            {"name": raw_name, "display_name": raw_name, "meta": {}},
+            pid,
+        )
+    return ""
+
+
 def format_appearance_deterministic(
     outfit_category: str,
     parts_by_slot: dict[str, Any] | None,
@@ -125,9 +192,16 @@ def format_appearance_deterministic(
     catalog_lookup: dict[int, dict[str, Any]] | None = None,
     style_note: str = "",
     physique: str = "",
+    part_names: dict[str, str] | None = None,
 ) -> tuple[str, str]:
     """Return ``(full_appearance, outfit_only)`` concisely with zero LLM cost."""
+    norm_cat = str(outfit_category or "EVERYDAY").strip().upper()
     norm_parts = _normalize_parts_map(parts_by_slot)
+    norm_part_names = {
+        str(k).strip().lower(): str(v).strip()
+        for k, v in (part_names or {}).items()
+        if str(k).strip() and str(v).strip()
+    }
     if catalog_lookup is None and norm_parts:
         try:
             catalog_lookup = catalog.lookup_items_by_ids(norm_parts.values(), kind="casp")
@@ -140,34 +214,48 @@ def format_appearance_deterministic(
         pid = norm_parts.get(slot)
         if not pid:
             continue
-        desc = humanize_casp_part(slot, lookup.get(pid), pid)
-        if desc:
+        desc = _resolve_slot_phrase(slot, pid, lookup, norm_part_names)
+        if desc and desc != _NUDE_SENTINEL:
             feature_bits.append(desc)
 
     clothing_bits: list[str] = []
-    has_full_body = "full_body" in norm_parts and bool(
-        humanize_casp_part("full_body", lookup.get(norm_parts["full_body"]), norm_parts["full_body"])
+    saw_nude = False
+    full_body_desc = (
+        _resolve_slot_phrase("full_body", norm_parts["full_body"], lookup, norm_part_names)
+        if "full_body" in norm_parts
+        else ""
     )
+    has_full_body = bool(full_body_desc and full_body_desc != _NUDE_SENTINEL)
     for slot in _CLOTHING_SLOTS:
         if has_full_body and slot in ("top", "bottom"):
             continue
         pid = norm_parts.get(slot)
         if not pid:
             continue
-        desc = humanize_casp_part(slot, lookup.get(pid), pid)
+        desc = _resolve_slot_phrase(slot, pid, lookup, norm_part_names)
+        if desc == _NUDE_SENTINEL:
+            saw_nude = True
+            continue
         if desc:
             clothing_bits.append(desc)
 
     style_clean = str(style_note or "").strip()
     outfit_only = ", ".join(clothing_bits)
-    if not outfit_only and style_clean:
+    if norm_cat == "BATHING" or (saw_nude and not clothing_bits):
+        outfit_only = _CATEGORY_FALLBACK_OUTFIT["BATHING"]
+    elif not outfit_only and style_clean:
         outfit_only = style_clean
+    elif not outfit_only and norm_cat in _CATEGORY_FALLBACK_OUTFIT:
+        outfit_only = _CATEGORY_FALLBACK_OUTFIT[norm_cat]
 
     full_parts: list[str] = []
     if feature_bits:
         full_parts.append(", ".join(feature_bits))
     if outfit_only:
-        full_parts.append(f"wearing {outfit_only}")
+        if outfit_only.startswith("undressed"):
+            full_parts.append(outfit_only)
+        else:
+            full_parts.append(f"wearing {outfit_only}")
     if style_clean and outfit_only and style_clean.lower() not in outfit_only.lower():
         full_parts.append(f"({style_clean} style)")
 
@@ -212,11 +300,23 @@ async def describe_sim_appearance(
     cache: dict[str, dict[str, str]],
     style_note: str = "",
     physique: str = "",
+    part_names: dict[str, str] | None = None,
 ) -> tuple[str, str, str]:
     """Summarize a Sim's live appearance using fingerprint cache + optional cheap LLM."""
     norm_cat = str(outfit_category or "EVERYDAY").strip().upper()
     norm_parts = _normalize_parts_map(parts_by_slot)
-    fp = appearance_fingerprint(norm_cat, norm_parts, style_note=style_note, physique=physique)
+    norm_part_names = {
+        str(k).strip().lower(): str(v).strip()
+        for k, v in (part_names or {}).items()
+        if str(k).strip() and str(v).strip()
+    }
+    fp = appearance_fingerprint(
+        norm_cat,
+        norm_parts,
+        style_note=style_note,
+        physique=physique,
+        part_names=norm_part_names or None,
+    )
 
     cached = cache.get(fp)
     if isinstance(cached, dict) and (cached.get("appearance") or cached.get("outfit")):
@@ -239,6 +339,7 @@ async def describe_sim_appearance(
         catalog_lookup=lookup,
         style_note=style_note,
         physique=physique,
+        part_names=norm_part_names or None,
     )
     if not det_full and not det_outfit:
         return fp, "", ""
@@ -258,12 +359,15 @@ async def describe_sim_appearance(
                 pid = norm_parts.get(slot)
                 if not pid:
                     continue
-                desc = humanize_casp_part(slot, lookup.get(pid), pid)
-                if desc:
+                desc = _resolve_slot_phrase(slot, pid, lookup, norm_part_names)
+                if desc and desc != _NUDE_SENTINEL:
                     slot_lines.append(f"- {slot}: {desc}")
-            if slot_lines:
+            if slot_lines and not (norm_cat == "BATHING" and len([s for s in slot_lines if not s.startswith(("- hair:", "- eyes:", "- facial_hair:"))]) == 0):
+                from .llm_client import is_reasoning_model_id
+
+                tok_cap = 320 if is_reasoning_model_id(tier.model) else 256
                 cheap_tier = tier.model_copy(
-                    update={"max_tokens": min(int(tier.max_tokens or 120), 120), "temperature": 0.2}
+                    update={"max_tokens": min(int(tier.max_tokens or tok_cap), tok_cap), "temperature": 0.2}
                 )
                 style_line = f"Style hint: {style_note.strip()}\n" if style_note.strip() else ""
                 try:

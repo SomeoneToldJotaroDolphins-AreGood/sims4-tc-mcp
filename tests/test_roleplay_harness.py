@@ -2448,6 +2448,248 @@ def test_format_observed_game_action_and_process_game_action(tmp_path, monkeypat
     assert skip_self == "no_partner"
 
 
+def test_dynamic_appearance_bathing_color_order_and_part_names():
+    from sims4_mcp.roleplay.appearance import format_appearance_deterministic, humanize_casp_part
+
+    # Trailing color word moves to the front
+    assert humanize_casp_part(
+        "top",
+        {"name": "yfTop_Cardigan_Black", "display_name": "yfTop_Cardigan_Black", "meta": {}},
+        14570,
+    ) == "black cardigan"
+
+    # BATHING / nude parts produce clean undressed summary instead of "wearing nude, nude"
+    full_b, outfit_b = format_appearance_deterministic(
+        "BATHING",
+        {"hair": 100, "top": 200, "bottom": 201},
+        catalog_lookup={
+            100: {"name": "yfHair_Wavy_Brown", "display_name": "yfHair_Wavy_Brown", "meta": {}},
+            200: {"name": "yfTop_Nude", "display_name": "yfTop_Nude", "meta": {}},
+            201: {"name": "yfBottom_Nude", "display_name": "yfBottom_Nude", "meta": {}},
+        },
+    )
+    assert "nude" not in full_b.lower()
+    assert "undressed" in outfit_b.lower()
+
+    # Engine part_names fallback when catalog misses CASP IDs
+    full_p, outfit_p = format_appearance_deterministic(
+        "FORMAL",
+        {"hair": 9001, "full_body": 9002},
+        catalog_lookup={},
+        part_names={"hair": "yfHair_Updo_Black", "full_body": "yfBody_DressGown_Red"},
+    )
+    assert "black updo hair" in full_p
+    assert "red dress gown" in outfit_p
+
+    # Non-EVERYDAY category fallback when parts are completely missing
+    _, outfit_fb = format_appearance_deterministic("SWIMWEAR", {}, catalog_lookup={})
+    assert outfit_fb == "swimwear"
+
+
+def test_init_workspace_starter_jane_uses_macro_and_upgrades_legacy_only(tmp_path):
+    import json
+
+    from sims4_mcp.roleplay.config import init_workspace
+
+    # Fresh workspace uses {{char_appearance}}
+    home_new = init_workspace(tmp_path / "ws_new")
+    new_data = json.loads((home_new / "characters" / "jane_doe.json").read_text(encoding="utf-8"))
+    assert "{{char_appearance}}" in new_data["data"]["description"]
+    assert "cream cardigan" not in new_data["data"]["description"].lower()
+
+    # Untouched legacy starter description is upgraded automatically
+    legacy_home = tmp_path / "ws_legacy"
+    (legacy_home / "characters").mkdir(parents=True)
+    (legacy_home / "characters" / "jane_doe.json").write_text(
+        json.dumps({
+            "spec": "chara_card_v2",
+            "data": {
+                "name": "Jane Doe",
+                "description": (
+                    "Jane is a warm, perceptive coffee-shop regular with long wavy dark brown hair, "
+                    "hazel-green eyes, and a cozy cream cardigan over denim jeans."
+                ),
+            },
+        }),
+        encoding="utf-8",
+    )
+    init_workspace(legacy_home)
+    upgraded = json.loads((legacy_home / "characters" / "jane_doe.json").read_text(encoding="utf-8"))
+    assert "{{char_appearance}}" in upgraded["data"]["description"]
+
+    # Custom user-edited description is preserved untouched
+    custom_home = tmp_path / "ws_custom"
+    (custom_home / "characters").mkdir(parents=True)
+    custom_desc = "Jane wears her custom leather jacket every day."
+    (custom_home / "characters" / "jane_doe.json").write_text(
+        json.dumps({"spec": "chara_card_v2", "data": {"name": "Jane Doe", "description": custom_desc}}),
+        encoding="utf-8",
+    )
+    init_workspace(custom_home)
+    kept = json.loads((custom_home / "characters" / "jane_doe.json").read_text(encoding="utf-8"))
+    assert kept["data"]["description"] == custom_desc
+
+
+def test_router_plain_action_cues_and_actor_inference():
+    from sims4_mcp.roleplay.router import heuristic_classify
+
+    d_kiss = heuristic_classify("kiss me right now")
+    assert d_kiss.needs_action is True
+    assert any(c.actor == "character" and "kiss" in c.intent.lower() for c in d_kiss.action_cues)
+
+    d_shower = heuristic_classify("take a shower")
+    assert d_shower.needs_action is True
+    assert any(c.actor == "character" and "shower" in c.intent.lower() for c in d_shower.action_cues)
+
+    d_both = heuristic_classify("let's sit on the bench")
+    assert d_both.needs_action is True
+    assert any(c.actor == "both" for c in d_both.action_cues)
+
+    d_self = heuristic_classify("I sit down on the sofa")
+    assert d_self.needs_action is True
+    assert any(c.actor == "persona" for c in d_self.action_cues)
+
+
+def test_jev_distinct_live_objects_character_only_and_scene_outfits(tmp_path, monkeypatch):
+    import asyncio
+    import json
+
+    from sims4_mcp.roleplay.config import init_workspace, load_config
+    from sims4_mcp.roleplay.harness import RoleplayHarness
+    from sims4_mcp.roleplay.llm_client import LLMResponse
+    from sims4_mcp.roleplay.router import heuristic_classify
+    from sims4_mcp.tuning import catalog
+
+    home = init_workspace(tmp_path / "st_debug_fixes")
+    cfg = load_config(home)
+    cfg.active_profile = "dry_run"
+    cfg.profiles["dry_run"].cheap.provider = "openrouter"
+    cfg.profiles["dry_run"].cheap.model = "writer"
+    cfg.profiles["dry_run"].standard.provider = "openrouter"
+    cfg.profiles["dry_run"].standard.model = "writer"
+    cfg.profiles["dry_run"].summarizer.provider = "dry_run"
+
+    casp_db = {
+        100: {"id": 100, "kind": "casp", "name": "yfHair_Long_Brown", "display_name": "yfHair_Long_Brown", "meta": {"colors": ["brown"]}},
+        200: {"id": 200, "kind": "casp", "name": "yfBody_Sundress_Red", "display_name": "yfBody_Sundress_Red", "meta": {"colors": ["red"]}},
+    }
+    monkeypatch.setattr(catalog, "lookup_items_by_ids", lambda ids, kind=None: {int(i): casp_db[int(i)] for i in ids if int(i) in casp_db})
+
+    scene = {
+        "ok": True,
+        "active_sim_id": 1001,
+        "lot": {"name": "Park", "venue": "Park"},
+        "sims": [
+            {
+                "sim_id": 1001,
+                "name": "Nova Curious",
+                "mood": "Mood_Fine",
+                "posture": "Standing",
+                "is_active": True,
+                "instanced": True,
+                "outfit_category": "EVERYDAY",
+                "current_outfit_parts": {"hair": 100},
+            },
+            {
+                "sim_id": 2001,
+                "name": "Jane Doe",
+                "mood": "Mood_Happy",
+                "posture": "Standing",
+                "is_active": False,
+                "instanced": True,
+                "distance_to_actor": 2.0,
+                "outfit_category": "HOTWEATHER",
+                "current_outfit_parts": {"hair": 100, "full_body": 200},
+            },
+            {
+                "sim_id": 3003,
+                "name": "Bob Bystander",
+                "mood": "Mood_Fine",
+                "posture": "Standing",
+                "is_active": False,
+                "instanced": True,
+                "distance_to_actor": 3.0,
+            },
+        ],
+        "nearby_objects": [
+            {
+                "object_id": 501,
+                "name": "object_sitSofa_01",
+                "tags": ["func_sofa"],
+                "distance": 1.5,
+                "affordances": [{"id": 31564, "name": "seating_Sit"}],
+            },
+            {
+                "object_id": 502,
+                "name": "object_sitBench_01",
+                "tags": ["func_bench"],
+                "distance": 2.0,
+                "affordances": [{"id": 31564, "name": "seating_Sit"}],
+            },
+        ],
+        "adapters": [],
+    }
+
+    captured_prompts = []
+
+    class _FakeBridge:
+        async def call_async(self, method, params=None, timeout=6.0):
+            if method == "get_scene_context":
+                return scene
+            return {"ok": True}
+
+    class _SpyLLM:
+        async def chat(self, *, provider, tier, messages, tools=None, response_format=None):
+            captured_prompts.append(messages[0]["content"])
+            return LLMResponse(content="*Waves.* \"Hey!\"", model="writer")
+
+    h = RoleplayHarness(cfg, _FakeBridge(), home=home, llm=_SpyLLM())
+
+    # 1) Distinct objects sharing seating_Sit both appear in Jev candidates
+    inter_cands, _ = h._gather_jev_action_candidates(
+        player_text="sit on the bench or sofa",
+        scene=scene,
+        decision=heuristic_classify("sit on the bench or sofa"),
+        has_partner=True,
+        character_only=False,
+    )
+    sit_objs = {int(c["_target_object_id"]) for c in inter_cands if int(c["id"]) == 31564 and c.get("_target_object_id")}
+    assert sit_objs == {501, 502}
+
+    # 2) character_only suppresses solo object candidates
+    solo_cands, _ = h._gather_jev_action_candidates(
+        player_text="*[In-Game] Take a Shower (Shower)*",
+        scene=scene,
+        decision=heuristic_classify("take a shower"),
+        has_partner=True,
+        character_only=True,
+    )
+    assert all(c.get("source") != "live_scene" for c in solo_cands)
+
+    # 3) [Current Scene] includes Jane's live outfit
+    asyncio.run(h.process_turn("what are you wearing?", target_sim_id=2001, suppress_game_reply=True))
+    assert any("wearing red sundress (hotweather)" in p for p in captured_prompts)
+
+    # 4) process_game_action keeps Jane Doe when player clicks Bob Bystander with no binding
+    res_bystander, skip_b = asyncio.run(
+        h.process_game_action(
+            {
+                "actor_sim_id": 1001,
+                "affordance_id": 25670,
+                "affordance_name": "mixer_socials_TellJoke",
+                "interaction_kind": "social_mixer",
+                "is_social": True,
+                "target_sim_id": 3003,
+                "target_sim_name": "Bob Bystander",
+            },
+            suppress_game_reply=True,
+        )
+    )
+    assert skip_b == ""
+    assert res_bystander is not None
+    assert res_bystander.speaker_sim_id == 2001
+
+
 
 
 

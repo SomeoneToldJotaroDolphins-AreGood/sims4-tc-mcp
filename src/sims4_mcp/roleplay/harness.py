@@ -215,6 +215,9 @@ _WALK_TO_OBJ_CUES = frozenset({
 })
 _OBJECT_POSTURE_VERBS = frozenset({
     "sit", "sleep", "nap", "relax", "lie", "lay", "shower", "cook", "eat", "drink",
+    "bath", "bathe", "wash", "toilet", "read", "watch", "play", "paint", "swim",
+    "workout", "exercise", "dance", "browse", "write", "brew", "pour", "grab",
+    "clean", "listen", "garden", "harvest",
 })
 
 
@@ -679,6 +682,9 @@ class TurnResult(BaseModel):
     mutations_applied: list[dict[str, Any]] = Field(default_factory=list)
     worldbook_hits: list[str] = Field(default_factory=list)
     usage: dict[str, int] = Field(default_factory=dict)
+    char_look_summary: str = ""
+    char_outfit_category: str = ""
+    char_live_parts_count: int = 0
 
 
 class RoleplayHarness:
@@ -880,6 +886,8 @@ class RoleplayHarness:
         c_sim_id: int,
         persona: PersonaProfile,
         card: CharacterCard,
+        *,
+        sim_outfits: dict[int, tuple[str, str]] | None = None,
     ) -> str:
         lot = scene.get("lot") or {}
         venue_raw = str(lot.get("venue") or "Residential")
@@ -927,6 +935,15 @@ class RoleplayHarness:
                     low_motives.append(adj)
             if low_motives:
                 details.append("looks " + "/".join(low_motives[:2]))
+            if sim_outfits and sid in sim_outfits:
+                o_cat, o_phrase = sim_outfits[sid]
+                o_phrase_clean = str(o_phrase or "").strip()
+                if o_phrase_clean:
+                    if o_phrase_clean.lower().startswith(("undressed", "wearing ")):
+                        details.append(o_phrase_clean)
+                    else:
+                        cat_low = str(o_cat or "everyday").lower()
+                        details.append(f"wearing {o_phrase_clean} ({cat_low})")
             friendship = float(s.get("friendship") or 0.0)
             romance = float(s.get("romance") or 0.0)
             has_met = bool(s.get("has_met"))
@@ -1531,6 +1548,7 @@ class RoleplayHarness:
         decision: RouterDecision,
         actor_age: str = "YOUNGADULT",
         has_partner: bool = True,
+        character_only: bool = False,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         interactions: list[dict[str, Any]] = []
         seen_inter: set[tuple[int, int | None]] = set()
@@ -1550,10 +1568,10 @@ class RoleplayHarness:
             return (matched, float(obj.get("distance") or 99.0))
 
         nearby_sorted = sorted(list(scene.get("nearby_objects") or []), key=_obj_sort_key)
-        has_obj_cue = any(bool(c.requires_object) for c in decision.action_cues)
-        if not has_obj_cue and (q_words & _OBJECT_POSTURE_VERBS):
+        has_obj_cue = False if character_only else any(bool(c.requires_object) for c in decision.action_cues)
+        if not character_only and not has_obj_cue and (q_words & _OBJECT_POSTURE_VERBS):
             has_obj_cue = True
-        if not has_obj_cue:
+        if not character_only and not has_obj_cue:
             for obj in nearby_sorted:
                 obj_blob = " ".join([str(obj.get("name") or "")] + [str(t) for t in (obj.get("tags") or [])]).lower()
                 if any(tok in obj_blob for tok in q_words if tok not in _GENERIC_OBJ_MATCH_STOP_WORDS):
@@ -1564,7 +1582,7 @@ class RoleplayHarness:
         objs_with_live_affs: set[int] = set()
 
         # Synthesize walk_to_object candidates when the turn mentions walking/going to a scene object/plant
-        if q_words & _WALK_TO_OBJ_CUES:
+        if not character_only and (q_words & _WALK_TO_OBJ_CUES):
             sim_name_tokens: set[str] = set()
             for s in scene.get("sims") or []:
                 sname = str(s.get("name") or "").strip().lower()
@@ -1662,14 +1680,16 @@ class RoleplayHarness:
                     if any(tok in low_a and tok not in player_text.lower() for tok in _LIVE_AFF_SKIP_TOKENS):
                         continue
                     key = (aid, int(obj_id))
-                    if key in seen_inter or aid in seen_inter_ids:
+                    if key in seen_inter:
                         continue
+                    choice_key = f"id_{aid}" if aid not in seen_inter_ids else f"obj_{int(obj_id)}_aff_{aid}"
                     seen_inter.add(key)
                     seen_inter_ids.add(aid)
                     objs_with_live_affs.add(int(obj_id))
                     human_aff = _humanize_affordance_name(aname)
                     interactions.append({
                         "id": aid,
+                        "_choice_key": choice_key,
                         "kind": "interaction",
                         "name": aname,
                         "display_name": f"{human_aff} on {human_obj}",
@@ -1977,6 +1997,7 @@ class RoleplayHarness:
                 decision=decision,
                 actor_age=actor_age,
                 has_partner=has_partner,
+                character_only=character_only,
             )
             interactions = (await self._filter_live_valid_interactions(interactions))[:25]
             inter_by_key: dict[str, dict[str, Any]] = {}
@@ -1989,14 +2010,32 @@ class RoleplayHarness:
                 inter_options[ckey] = f"{h['display_name']} ({h['name']}, target={h['target_type']})"
             buff_by_key = {f"id_{int(b['id'])}": b for b in buffs}
 
-            persona_state: dict[str, Any] = {"name": persona.name, "sim_id": p_sim_id}
+            sims_by_id = {int(s["sim_id"]): s for s in (scene.get("sims") or []) if s.get("sim_id")}
+            p_entry = sims_by_id.get(int(p_sim_id)) or {}
+            c_entry = sims_by_id.get(int(c_sim_id)) or {}
+            persona_state: dict[str, Any] = {
+                "name": persona.name,
+                "sim_id": p_sim_id,
+                "mood": p_entry.get("mood"),
+                "posture": p_entry.get("posture"),
+                "in_social_group": bool(p_entry.get("in_social_group_with")),
+            }
             if persona.pronouns:
                 persona_state["pronouns"] = persona.pronouns
             if persona.gender:
                 persona_state["gender"] = persona.gender
+            character_state: dict[str, Any] = {
+                "name": card.name,
+                "sim_id": c_sim_id,
+                "mood": c_entry.get("mood"),
+                "posture": c_entry.get("posture"),
+                "in_social_group": bool(c_entry.get("in_social_group_with")),
+            }
+            if c_entry.get("distance_to_actor") is not None:
+                character_state["distance_to_actor"] = c_entry.get("distance_to_actor")
             state = {
                 "persona": persona_state,
-                "character": {"name": card.name, "sim_id": c_sim_id},
+                "character": character_state,
                 "player_input": player_text,
                 "recent_turns": [f"{t.speaker}: {t.content}" for t in history[-4:]],
                 "lot": (scene.get("lot") or {}).get("name", "Lot"),
@@ -2026,12 +2065,16 @@ class RoleplayHarness:
             p_primary_instr = (
                 (
                     f"Pick the FIRST physical Sims 4 interaction for {persona.name} in the sequence requested "
-                    "(do NOT substitute an unrelated gesture such as Offer Rose for Kiss), or none if no option matches."
+                    "(do NOT substitute an unrelated gesture such as Offer Rose for Kiss). "
+                    "Only pick an action if the player/persona is initiating or sharing the action; "
+                    f"pick none if the player is only asking {card.name} to act."
                 )
                 if is_multi_action
                 else (
                     f"Pick the exact physical Sims 4 interaction for {persona.name} matching the requested "
-                    "action (do NOT substitute an unrelated gesture such as Offer Rose for Kiss), or none if no option matches."
+                    "action (do NOT substitute an unrelated gesture such as Offer Rose for Kiss). "
+                    "Only pick an action if the player/persona is initiating or sharing the action; "
+                    f"pick none if the player is only asking {card.name} to act."
                 )
             )
             questions: dict[str, dict[str, Any]] = {
@@ -2082,25 +2125,38 @@ class RoleplayHarness:
                     },
                 }
             if has_partner:
+                if character_only:
+                    c_primary_instr = (
+                        f"{persona.name} is already performing an in-game action. ONLY pick a visible "
+                        f"social/reaction gesture for {card.name} if they should physically react "
+                        "(e.g. wave, laugh, walk closer, hug, comfort); do NOT copy "
+                        f"{persona.name}'s solo action. Pick none if a verbal reaction is enough."
+                    )
+                elif is_multi_action:
+                    c_primary_instr = (
+                        f"Pick the FIRST physical Sims 4 interaction for {card.name} in the sequence requested "
+                        "(do NOT substitute an unrelated gesture such as Offer Rose for Kiss). "
+                        f"Only pick an action for {card.name} if the player asked {card.name} to act, "
+                        "proposed a shared action, or warrants a distinct physical reaction; pick none if "
+                        f"{persona.name} is already initiating a paired social interaction with {card.name}."
+                    )
+                else:
+                    c_primary_instr = (
+                        f"Pick the exact physical Sims 4 interaction for {card.name} matching the requested "
+                        "action (do NOT substitute an unrelated gesture such as Offer Rose for Kiss). "
+                        f"Only pick an action for {card.name} if the player asked {card.name} to act, "
+                        "proposed a shared action, or warrants a distinct physical reaction; pick none if "
+                        f"{persona.name} is already initiating a paired social interaction with {card.name}."
+                    )
                 questions["character_action"] = {
                     "type": "choice",
-                    "instructions": (
-                        (
-                            f"Pick the FIRST physical Sims 4 interaction for {card.name} in the sequence requested "
-                            "(do NOT substitute an unrelated gesture such as Offer Rose for Kiss), or none if no option matches."
-                        )
-                        if is_multi_action
-                        else (
-                            f"Pick the exact physical Sims 4 interaction for {card.name} matching the requested "
-                            "action (do NOT substitute an unrelated gesture such as Offer Rose for Kiss), or none if no option matches."
-                        )
-                    ),
+                    "instructions": c_primary_instr,
                     "criteria": {
                         "none": "No physical action for the character Sim",
                         **inter_options,
                     },
                 }
-                if is_multi_action:
+                if is_multi_action and not character_only:
                     questions["character_followup_action"] = {
                         "type": "choice",
                         "instructions": (
@@ -2495,6 +2551,7 @@ class RoleplayHarness:
             cache=mem.appearance_cache,
             style_note=c_style_note,
             physique=str(saved_look.get("physique") or ""),
+            part_names=c_sim_entry.get("current_outfit_part_names"),
         )
         if not c_appearance and not c_outfit and c_outfit_cat == "EVERYDAY" and not c_live_parts:
             c_appearance = str(saved_look.get("appearance_summary") or "")
@@ -2509,6 +2566,7 @@ class RoleplayHarness:
             config=self.config,
             llm=self.llm,
             cache=mem.appearance_cache,
+            part_names=p_sim_entry.get("current_outfit_part_names"),
         )
 
         lot_info = scene.get("lot") or {}
@@ -2546,6 +2604,10 @@ class RoleplayHarness:
         user_has_look_macro = bool(
             re.search(r"\{\{(?:user_appearance|user_outfit)\}\}", persona.description or "", re.IGNORECASE)
         )
+        if not c_appearance and not c_outfit and char_has_look_macro and card.sidecar.appearance_tags:
+            c_appearance = ", ".join(t for t in card.sidecar.appearance_tags if str(t).strip())
+            extra_macros["char_appearance"] = c_appearance
+            extra_macros["appearance"] = c_appearance
 
         preset = load_director_preset(self.config.director_preset, self.home)
         director_block = format_director_block(
@@ -2572,7 +2634,8 @@ class RoleplayHarness:
         if (c_appearance or c_outfit) and not char_has_look_macro:
             char_block_lines.append(
                 f"Current Live Look ({c_outfit_cat.lower()}): {c_appearance or c_outfit} "
-                "(supersedes any outdated clothing in static bio)"
+                "(supersedes any outdated clothing in static bio — ALWAYS describe yourself "
+                "wearing this live outfit, never outdated clothing from Description)"
             )
         char_block_lines.append(f"Personality: {c_pers}")
         char_block_lines.append(f"Scenario: {c_scen}")
@@ -2599,7 +2662,7 @@ class RoleplayHarness:
         if mem.rolling_summary:
             system_parts.append(f"[Memory Summary]\n{mem.rolling_summary}")
         system_parts.append(
-            f"[Current Scene]\n{self._narrative_scene_brief(scene, p_sim_id, c_sim_id, persona, card)}"
+            f"[Current Scene]\n{self._narrative_scene_brief(scene, p_sim_id, c_sim_id, persona, card, sim_outfits={int(c_sim_id): (c_outfit_cat, c_outfit or c_appearance), int(p_sim_id): (p_outfit_cat, p_outfit or p_appearance)})}"
         )
         if game_action_context:
             system_parts.append(game_action_context)
@@ -2926,6 +2989,9 @@ class RoleplayHarness:
             mutations_applied=mutations_applied,
             worldbook_hits=[e.comment or str(e.uid) for e in wb_entries],
             usage={"prompt_tokens": total_prompt, "completion_tokens": total_completion},
+            char_look_summary=c_outfit or c_appearance,
+            char_outfit_category=c_outfit_cat,
+            char_live_parts_count=len(c_live_parts),
         )
 
     async def process_game_action(
@@ -2951,8 +3017,8 @@ class RoleplayHarness:
             if target_sim_id
             else (
                 self._card_sim_bindings.get(card.card_id)
-                or int(action_data.get("target_sim_id") or 0)
                 or card.sidecar.sim_id
+                or int(action_data.get("target_sim_id") or 0)
                 or 2001
             )
         )
@@ -2970,7 +3036,15 @@ class RoleplayHarness:
         if explicit_target is None and not self._card_sim_bindings.get(card.card_id):
             raw_t = int(action_data.get("target_sim_id") or 0)
             if raw_t and raw_t != p_sim_id:
-                explicit_target = raw_t
+                card_name_low = str(card.name or "").strip().lower()
+                has_matching_card_sim = bool(card_name_low) and any(
+                    int(s.get("sim_id") or 0) != p_sim_id
+                    and s.get("instanced", True)
+                    and str(s.get("name") or "").strip().lower() == card_name_low
+                    for s in scene_sims
+                )
+                if not has_matching_card_sim:
+                    explicit_target = raw_t
 
         p_sim_id, c_sim_id = self._resolve_scene_sim_ids(
             scene_sims,

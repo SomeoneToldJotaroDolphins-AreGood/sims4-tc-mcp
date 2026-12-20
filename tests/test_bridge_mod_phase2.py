@@ -4755,7 +4755,7 @@ def test_player_action_observer_and_runtime_integration(monkeypatch, tmp_path):
     rt = BridgeRuntime(config=BridgeConfig({"observe_player_actions": True, "observe_cooldown_s": 2.0}))
     assert rt.action_observer.enabled is True
     rpc_out = rt.handle_rpc("set_action_observer", {"enabled": False, "cooldown_s": 5.5})
-    assert rpc_out == {"enabled": False, "cooldown_s": 5.5}
+    assert rpc_out == {"enabled": False, "cooldown_s": 5.5, "hooked": False}
     assert rt.action_observer.enabled is False
     assert rt.action_observer.cooldown_s == 5.5
 
@@ -4766,6 +4766,219 @@ def test_player_action_observer_and_runtime_integration(monkeypatch, tmp_path):
     rt.handle_rpc("execute_sim_actions", {"actions": []})
     assert (1001, 25864) in rt.action_observer._recent_script_actions
     assert (1001, 26162) in rt.action_observer._recent_script_actions
+
+
+def test_observer_retry_picker_and_target_participant(monkeypatch):
+    import sys
+    import types
+
+    from sims4_mcp.bridge_mod.sims4_st import observer as obs_mod
+    from sims4_mcp.bridge_mod.sims4_st.executor import PendingMixerQueue
+
+    class FakeSource:
+        PIE_MENU = 0
+        AUTONOMY = 1
+        SCRIPT = 4
+        SCRIPT_WITH_USER_INTENT = 10
+
+    class FakeContext:
+        SOURCE_PIE_MENU = FakeSource.PIE_MENU
+        SOURCE_SCRIPT_WITH_USER_INTENT = FakeSource.SCRIPT_WITH_USER_INTENT
+
+    class FakeParticipantType:
+        TargetSim = 2
+
+    fake_ctx_mod = types.ModuleType("interactions.context")
+    fake_ctx_mod.InteractionSource = FakeSource
+    fake_ctx_mod.InteractionContext = FakeContext
+    fake_inter_mod = types.ModuleType("interactions")
+    fake_inter_mod.ParticipantType = FakeParticipantType
+    monkeypatch.setitem(sys.modules, "interactions", fake_inter_mod)
+    monkeypatch.setitem(sys.modules, "interactions.context", fake_ctx_mod)
+
+    emitted = []
+    obs = obs_mod.PlayerActionObserver(on_action=emitted.append, enabled=True, cooldown_s=0.0)
+
+    # First ensure_installed fails silently when interactions.base.interaction isn't importable
+    monkeypatch.setitem(sys.modules, "interactions.base", types.ModuleType("interactions.base"))
+    monkeypatch.delitem(sys.modules, "interactions.base.interaction", raising=False)
+    assert obs.ensure_installed(retry_interval_s=0.0) is False
+    assert obs.is_installed is False
+
+    # Once module becomes available, ensure_installed retries and installs hook
+    class FakeInteraction:
+        def _trigger_interaction_start_event(self):
+            return "started"
+
+    fake_bi = types.ModuleType("interactions.base.interaction")
+    fake_bi.Interaction = FakeInteraction
+    monkeypatch.setitem(sys.modules, "interactions.base.interaction", fake_bi)
+    assert obs.ensure_installed(retry_interval_s=0.0) is True
+    assert obs.is_installed is True
+
+    try:
+        actor_sim = types.SimpleNamespace(
+            sim_id=1001,
+            first_name="Nova",
+            last_name="Curious",
+            full_name="Nova Curious",
+            is_sim=True,
+            sim_info=types.SimpleNamespace(sim_id=1001, is_selectable=True, full_name="Nova Curious"),
+        )
+        target_sim = types.SimpleNamespace(
+            sim_id=2001,
+            first_name="Jane",
+            last_name="Doe",
+            full_name="Jane Doe",
+            is_sim=True,
+            sim_info=types.SimpleNamespace(sim_id=2001, is_selectable=False, full_name="Jane Doe"),
+        )
+
+        # SCRIPT_WITH_USER_INTENT rejected without recent Pie Menu click
+        def _make_si(iid, aid, aname, source=FakeSource.SCRIPT_WITH_USER_INTENT, target=None, part_target=None):
+            aff = types.SimpleNamespace(
+                guid64=aid,
+                __name__=aname,
+                is_social=True,
+                is_super=False,
+                cheat=False,
+                debug=False,
+                visible=True,
+                immediate=False,
+                category=None,
+                interaction_category_tags=(),
+            )
+            si = types.SimpleNamespace(
+                id=iid,
+                sim=actor_sim,
+                target=target,
+                affordance=aff,
+                context=types.SimpleNamespace(source=source),
+                is_social=True,
+                is_super=False,
+                visible=True,
+                immediate=False,
+                social_group=None,
+                get_participant=lambda p: part_target if p == FakeParticipantType.TargetSim else None,
+            )
+            return si
+
+        assert obs.observe_interaction(_make_si(201, 28612, "mixer_social_Kiss")) is None
+
+        # Allowed once backed by record_pie_click, and resolves target via get_participant(TargetSim)
+        obs.record_pie_click(1001, 28612, "mixer_social_Kiss")
+        ev = obs.observe_interaction(_make_si(202, 28612, "mixer_social_Kiss", target=None, part_target=target_sim))
+        assert ev is not None
+        assert ev["target_sim_id"] == 2001
+        assert ev["target_sim_name"] == "Jane Doe"
+
+        # Picker click allows subsequent SCRIPT_WITH_USER_INTENT continuation
+        obs.record_pie_click(1001, 90001, "fridge_Cook_Picker")
+        ev2 = obs.observe_interaction(
+            _make_si(203, 90002, "fridge_Cook_GrilledCheese", source=FakeSource.SCRIPT_WITH_USER_INTENT)
+        )
+        assert ev2 is not None
+        assert ev2["affordance_id"] == 90002
+
+        # AI-recorded script action STILL suppressed even if Pie Menu click exists
+        obs.record_pie_click(1001, 26162, "mixer_social_Flirt")
+        obs.record_script_action(1001, 26162, ttl_s=10.0)
+        assert obs.observe_interaction(_make_si(204, 26162, "mixer_social_Flirt")) is None
+
+        # AUTONOMY is always rejected
+        assert obs.observe_interaction(_make_si(205, 90003, "auton_act", source=FakeSource.AUTONOMY)) is None
+    finally:
+        obs.uninstall()
+
+    # PendingMixerQueue invokes on_dispatched callback
+    recorded = []
+    pmq = PendingMixerQueue(poll_interval_s=0.0, on_dispatched=lambda sid, aid, req: recorded.append((sid, aid, req)))
+    pmq.enqueue(1001, 2001, 28612, intent="kiss")
+
+    fake_aff = types.SimpleNamespace(guid64=28612, __name__="mixer_social_Kiss", is_super=False)
+    fake_host = types.SimpleNamespace(affordance=types.SimpleNamespace(guid64=13998, __name__="sim_Chat"))
+    fake_sim_inst = types.SimpleNamespace(sim_id=1001, get_all_running_and_queued_interactions=lambda: [fake_host])
+    fake_tgt_inst = types.SimpleNamespace(sim_id=2001)
+    fake_services = types.ModuleType("services")
+    fake_services.sim_info_manager = lambda: {
+        1001: types.SimpleNamespace(get_sim_instance=lambda: fake_sim_inst),
+        2001: types.SimpleNamespace(get_sim_instance=lambda: fake_tgt_inst),
+    }
+    fake_services.get_instance_manager = lambda _t: {28612: fake_aff}
+    fake_res = types.ModuleType("sims4.resources")
+    fake_res.Types = types.SimpleNamespace(INTERACTION=1)
+    fake_prio = types.ModuleType("interactions.priority")
+    fake_prio.Priority = types.SimpleNamespace(Low=0, High=1, Critical=2)
+    fake_ctx_mod.QueueInsertStrategy = types.SimpleNamespace(NEXT=0, FIRST=1, LAST=2)
+
+    class _FakeExecCtx:
+        SOURCE_SCRIPT = 4
+        SOURCE_SCRIPT_WITH_USER_INTENT = 10
+
+        def __init__(self, *args, **kwargs):
+            self.source = 10
+
+    fake_ctx_mod.InteractionContext = _FakeExecCtx
+    monkeypatch.setitem(sys.modules, "services", fake_services)
+    monkeypatch.setitem(sys.modules, "sims4.resources", fake_res)
+    monkeypatch.setitem(sys.modules, "interactions.priority", fake_prio)
+    monkeypatch.setattr("sims4_mcp.bridge_mod.sims4_st.executor._find_host_social_si", lambda *_a, **_kw: fake_host)
+    monkeypatch.setattr("sims4_mcp.bridge_mod.sims4_st.executor._push_mixer_on_host", lambda *_a, **_kw: (True, None))
+
+    import time
+
+    assert pmq.tick(now=time.monotonic() + 1.0) == 1
+    assert recorded == [(1001, 28612, 28612)]
+
+
+def test_context_outfit_bathing_no_everyday_fallback_and_part_names(monkeypatch):
+    import sys
+    import types
+
+    from sims4_mcp.bridge_mod.sims4_st import context as ctx_mod
+
+    class _FakeOutfit:
+        def __init__(self, category, pids, bts):
+            self.category = category
+            self.parts = types.SimpleNamespace(ids=pids)
+            self.body_types_list = types.SimpleNamespace(body_types=bts)
+
+    class _FakeOutfitList:
+        def __init__(self):
+            self.outfits = []
+
+        def ParseFromString(self, blob):
+            self.outfits = list(blob)
+
+    fake_pb = types.ModuleType("protocolbuffers")
+    fake_outfits_pb2 = types.SimpleNamespace(OutfitList=_FakeOutfitList)
+    fake_pb.Outfits_pb2 = fake_outfits_pb2
+    monkeypatch.setitem(sys.modules, "protocolbuffers", fake_pb)
+    monkeypatch.setitem(sys.modules, "protocolbuffers.Outfits_pb2", fake_outfits_pb2)
+
+    everyday_outfit = _FakeOutfit(0, [111, 222], [2, 6])
+    saved_info = types.SimpleNamespace(
+        _base=types.SimpleNamespace(outfits=None),
+        save_outfits=lambda: types.SimpleNamespace(SerializeToString=lambda: [everyday_outfit]),
+        get_outfit=None,
+    )
+
+    # BATHING (category 5) must NOT silently fall back to EVERYDAY (category 0)
+    assert ctx_mod._extract_current_outfit_parts(saved_info, 5, 0, outfit_cat_name="BATHING") == {}
+    # EVERYDAY falls back cleanly via save_outfits() when _base.outfits is empty
+    assert ctx_mod._extract_current_outfit_parts(saved_info, 0, 0, outfit_cat_name="EVERYDAY") == {
+        "hair": 111,
+        "top": 222,
+    }
+
+    # Engine debug part names extracted safely, ignoring raw hex/numeric names
+    fake_ou = types.ModuleType("sims.outfits.outfit_utils")
+    part_name_map = {111: "yfHair_LongWavy_Brown", 222: "0x0000DE", 333: "333"}
+    fake_ou.get_cas_part_name = lambda pid: part_name_map.get(int(pid), "")
+    monkeypatch.setitem(sys.modules, "sims.outfits.outfit_utils", fake_ou)
+    assert ctx_mod._extract_outfit_part_names({"hair": 111, "top": 222, "bottom": 333}) == {
+        "hair": "yfHair_LongWavy_Brown",
+    }
 
 
 

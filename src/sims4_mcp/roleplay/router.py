@@ -83,11 +83,14 @@ _MOOD_TRIGGER_RE = re.compile(
 _PLAIN_ACTION_RE = re.compile(
     r"\b(?:(?:i|let'?s|we)\s+(?:(?:try|tries|tried|want|wants|lean|leans|go|going|gonna|start|starts|started)\s+(?:in\s+)?to\s+|give\s+(?:her|him|them|you)\s+a\s+)?)"
     r"(hug|kiss|embrace|cuddle|snuggle|flirt|wave|sit|nap|sleep|drink|eat|slap|dance|hold\s+hands?|high\s*five|comfort|apologize|compliment|tell\s+a\s+joke|caress"
-    r"|woohoo(?:s|ed|ing)?|make\s+out|making\s+out|makeout|smooch(?:es|ed|ing)?|lie\s+down|lay\s+down|relax(?:es|ed|ing)?|get\s+in(?:to)?\s+(?:the\s+)?bed"
+    r"|woohoo(?:s|ed|ing)?|make\s+out|making\s+out|makeout|smooch(?:es|ed|ing)?|lie\s+down|lay\s+down|relax(?:es|ed|ing)?|get\s+in(?:to)?\s+(?:the\s+)?(?:bed|shower|tub)"
+    r"|take\s+a\s+(?:shower|bath|nap)|go\s+(?:shower|to\s+bed|to\s+sleep)|grab\s+a\s+drink|get\s+water|make\s+coffee|cook|read\s+a\s+book|watch\s+tv|use\s+the\s+computer|play\s+(?:guitar|piano)|paint|swim"
     r"|(?:offer|give|hand)\s+(?:(?:her|him|them|you)\s+)?a?\s*(?:rose|flower)"
     r"|(?:walk|go|head|stroll|come|lead|take|bring|pull)\s+(?:(?:with\s+me|us(?:\s+both)?|her|him|them|you|over|up)\s+)*to\s+(?:the\s+)?[a-z]{3,}"
     r"|walk\s+(?:over(?:\s+to)?|up(?:\s+to)?|towards?|closer(?:\s+to)?|to|away)|approach|come\s+(?:over|closer|here)|step\s+(?:closer|back)|back\s+away|move\s+(?:closer|away)|stand\s+up|get\s+up|laugh|giggle|chuckle)\b"
-    r"|\b(hug|kiss|embrace|cuddle|snuggle|slap|comfort|caress|approach)\s+(?:her|him|them|you)\b"
+    r"|\b(hug|kiss|embrace|cuddle|snuggle|slap|comfort|caress|approach|flirt\s+with|dance\s+with|wave\s+at|sit\s+next\s+to|come\s+to)\s+(?:her|him|them|you|me)\b"
+    r"|\b(give\s+me\s+a\s+(?:hug|kiss|high\s*five)|hold\s+my\s+hand|blow\s+me\s+a\s+kiss|tell\s+me\s+a\s+joke|come\s+here|come\s+closer)\b"
+    r"|\b(sit\s+down|stand\s+up|get\s+up|lie\s+down|lay\s+down|take\s+a\s+(?:shower|bath|nap)|go\s+(?:shower|to\s+bed|to\s+sleep)|grab\s+a\s+drink|get\s+water|make\s+coffee|read\s+a\s+book|watch\s+tv|use\s+the\s+computer|play\s+(?:guitar|piano))\b"
     r"|\b((?:come|walk|go|head|stroll)\s+(?:(?:with\s+me|us(?:\s+both)?|her|him|them|you|over|up)\s+)*to\s+(?:the\s+)?[a-z]{3,})\b"
     r"|\b(woohoo(?:ing|ed|s)?|make\s+out|making\s+out|makeout)\b",
     re.IGNORECASE,
@@ -120,24 +123,88 @@ _CLAUSE_VERB_RE = re.compile(
     r"\b(?:walk|walks|walked|walking|go|goes|going|head|heads|stroll|strolls|approach|approaches|"
     r"come|comes|coming|lead|leads|leading|take|takes|bring|brings|pull|pulls|"
     r"sit|sits|sitting|stand|stands|standing|lie|lying|lay|relax|relaxing|"
-    r"hug|hugs|kiss|kisses|offer|offers|give|gives|hand|hands|"
+    r"hug|hugs|kiss|kisses|offer|offers|give|gives|hand|hands|hold|holds|"
     r"woohoo|woohooing|woohooed|make\s+out|making\s+out|makeout|smooch|snuggle|"
     r"flirt|flirts|laugh|laughs|giggle|giggles|chuckle|chuckles|wave|waves|dance|dances|nap|naps|"
-    r"sleep|sleeps|drink|drinks|eat|eats|cuddle|cuddles|embrace|embraces|caress|caresses|chat|talk|slap)\b",
+    r"sleep|sleeps|drink|drinks|eat|eats|cuddle|cuddles|embrace|embraces|caress|caresses|chat|talk|slap|"
+    r"shower|showers|bath|bathe|cook|cooks|read|reads|watch|watches|play|plays|paint|paints|"
+    r"swim|swims|wash|washes|grab|grabs|brew|brews|pour|pours|comfort|comforts|apologize|compliment|blow)\b",
     re.IGNORECASE,
 )
+_MUTUAL_CUE_RE = re.compile(
+    r"\b(?:let'?s|we\s+(?:can|could|should|will|'?ll|'?re|go|walk|sit|head|stroll|dance|kiss|hug|cuddle|make\s+out|woohoo)|"
+    r"together|each\s+other|both\s+of\s+us)\b"
+    r"|\b(?:come|walk|go|head|stroll|sit|dance)\s+with\s+me\b",
+    re.IGNORECASE,
+)
+_CHAR_TARGET_ME_RE = re.compile(
+    r"\b(?:kiss|hug|embrace|cuddle|snuggle|comfort|caress|slap|flirt\s+with|dance\s+with|wave\s+at|"
+    r"sit\s+next\s+to|come\s+to)\s+me\b"
+    r"|\b(?:give\s+me\s+a\s+(?:hug|kiss|high\s*five)|hold\s+my\s+hand|blow\s+me\s+a\s+kiss|"
+    r"tell\s+me\s+a\s+joke|come\s+(?:here|closer))\b",
+    re.IGNORECASE,
+)
+_SECOND_PERSON_REQ_RE = re.compile(
+    r"\b(?:can\s+you|could\s+you|would\s+you|will\s+you|you\s+should|please|go\s+ahead\s+and)\b",
+    re.IGNORECASE,
+)
+_FIRST_PERSON_SUBJ_RE = re.compile(
+    r"\b(?:i|i'm|i'll|i'd|i\s+am|i\s+will|i\s+want\s+to|i\s+try\s+to)\b",
+    re.IGNORECASE,
+)
+_IMPERATIVE_ONLY_RE = re.compile(
+    r"^(?:sit\s+down|stand\s+up|get\s+up|lie\s+down|lay\s+down|take\s+a\s+(?:shower|bath|nap)|"
+    r"go\s+(?:shower|to\s+bed|to\s+sleep)|grab\s+a\s+drink|get\s+water|make\s+coffee|"
+    r"read\s+a\s+book|watch\s+tv|use\s+the\s+computer|play\s+(?:guitar|piano)|come\s+here|come\s+closer)\b",
+    re.IGNORECASE,
+)
+
+
+def _infer_cue_actor(
+    text_span: str,
+    full_text: str,
+    *,
+    is_asterisk: bool = False,
+) -> Literal["persona", "character", "both"]:
+    span = (text_span or "").strip()
+    full = (full_text or "").strip()
+    if is_asterisk:
+        if re.match(r"^(?:we|both)\b", span, re.IGNORECASE) or re.search(r"\b(?:together|each\s+other)\b", span, re.IGNORECASE):
+            return "both"
+        return "persona"
+    if _MUTUAL_CUE_RE.search(span) or (
+        re.search(r"^(?:let'?s|we\b)", full, re.IGNORECASE)
+        and not _FIRST_PERSON_SUBJ_RE.search(span)
+    ):
+        return "both"
+    if _CHAR_TARGET_ME_RE.search(span) or _CHAR_TARGET_ME_RE.search(full):
+        # Respect explicit first-person subject in span (e.g. "I hug her")
+        if not re.match(r"^(?:i|i'm|i'll)\b", span, re.IGNORECASE):
+            return "character"
+    if _SECOND_PERSON_REQ_RE.search(full) and not _FIRST_PERSON_SUBJ_RE.search(span):
+        return "character"
+    if _IMPERATIVE_ONLY_RE.search(full) and not _FIRST_PERSON_SUBJ_RE.search(full):
+        return "character"
+    return "persona"
 
 
 def _extract_plain_action_cues(player_text: str) -> list[ActionCue]:
     cues: list[ActionCue] = []
     seen: set[str] = set()
     for match in _PLAIN_ACTION_RE.finditer(player_text):
-        span = (match.group(1) or match.group(2) or match.group(3) or match.group(4) or match.group(0)).strip()
+        full_match = match.group(0).strip()
+        span = next((g for g in match.groups() if g), full_match).strip()
         key = span.lower()
         if not span or key in seen:
             continue
         seen.add(key)
-        cues.append(ActionCue(actor="persona", intent=span, requires_object=_infer_object_hint(span)))
+        cues.append(
+            ActionCue(
+                actor=_infer_cue_actor(full_match, player_text, is_asterisk=False),
+                intent=span,
+                requires_object=_infer_object_hint(span),
+            )
+        )
         if len(cues) >= 3:
             break
     if len(cues) <= 1 and re.search(r"\band\b|\bthen\b", player_text, re.IGNORECASE):
@@ -145,7 +212,11 @@ def _extract_plain_action_cues(player_text: str) -> list[ActionCue]:
         verb_clauses = [c for c in clauses if _CLAUSE_VERB_RE.search(c)]
         if len(verb_clauses) >= 2:
             cues = [
-                ActionCue(actor="persona", intent=c, requires_object=_infer_object_hint(c))
+                ActionCue(
+                    actor=_infer_cue_actor(c, player_text, is_asterisk=False),
+                    intent=c,
+                    requires_object=_infer_object_hint(c),
+                )
                 for c in verb_clauses[:3]
             ]
     return cues
@@ -178,9 +249,21 @@ def extract_action_cues(player_text: str) -> list[ActionCue]:
         if len(clauses) >= 2 and sum(1 for c in clauses if _CLAUSE_VERB_RE.search(c)) >= 2:
             for c in clauses[:3]:
                 if _CLAUSE_VERB_RE.search(c):
-                    cues.append(ActionCue(actor="persona", intent=c, requires_object=_infer_object_hint(c)))
+                    cues.append(
+                        ActionCue(
+                            actor=_infer_cue_actor(c, raw_clean, is_asterisk=True),
+                            intent=c,
+                            requires_object=_infer_object_hint(c),
+                        )
+                    )
         else:
-            cues.append(ActionCue(actor="persona", intent=raw_clean, requires_object=_infer_object_hint(raw_clean)))
+            cues.append(
+                ActionCue(
+                    actor=_infer_cue_actor(raw_clean, raw_clean, is_asterisk=True),
+                    intent=raw_clean,
+                    requires_object=_infer_object_hint(raw_clean),
+                )
+            )
     return cues
 
 

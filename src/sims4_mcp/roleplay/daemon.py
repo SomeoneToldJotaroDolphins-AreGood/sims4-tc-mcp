@@ -301,7 +301,8 @@ class RoleplayDaemon:
                     if fail_reasons:
                         acts_summary = f"{len(acts)}(ok:{ok_count},fail:{len(fail_reasons)}:{fail_reasons[0]})"
                     else:
-                        acts_summary = f"{len(acts)}(ok:{ok_count})"
+                        first_act_lbl = str(acts[0].get("affordance") or acts[0].get("affordance_display_name") or acts[0].get("intent") or "").strip()
+                        acts_summary = f"{len(acts)}(ok:{ok_count}:{first_act_lbl})" if first_act_lbl else f"{len(acts)}(ok:{ok_count})"
                 else:
                     acts_summary = "0"
                 muts = result.mutations_applied
@@ -323,14 +324,19 @@ class RoleplayDaemon:
                     muts_summary = f"{len(muts)}(" + ";".join(m_parts) + ")" if m_parts else str(len(muts))
                 else:
                     muts_summary = "0"
+                rdec = result.router_decision
+                look_cat = (result.char_outfit_category or "everyday").lower()
+                look_txt = (result.char_look_summary or "none")[:48].replace("\n", " ")
                 self._log(
                     f"daemon.chat ok elapsed_ms={elapsed_ms:.0f} "
                     f"target={result.speaker_sim_id} "
+                    f"router={rdec.interaction_type}/{rdec.recommended_tier}/act={rdec.needs_action}/cues={len(rdec.action_cues)} "
                     f"model={result.model_used} action_model={result.action_model_used} "
                     f"reply_len={len(result.reply_text)} "
                     f"tokens={result.usage.get('prompt_tokens', 0)}/{result.usage.get('completion_tokens', 0)} "
                     f"actions={acts_summary} "
                     f"mutations={muts_summary} "
+                    f"look={look_cat}:{result.char_live_parts_count}p:{look_txt} "
                     f"dialogue_warning={result.dialogue_warning or 'none'} "
                     f"action_error={result.action_error or 'none'}"
                 )
@@ -886,14 +892,26 @@ class RoleplayDaemon:
 
     async def _handle_player_action_event(self, data: dict) -> None:
         if not self.config.ui.react_to_game_actions:
+            self._log(
+                f"player_action dropped reason=disabled "
+                f"aff={data.get('affordance_name')}({data.get('affordance_id')})"
+            )
             return
         if self._chat_in_flight:
+            self._log(
+                f"player_action dropped reason=chat_in_flight "
+                f"aff={data.get('affordance_name')}({data.get('affordance_id')})"
+            )
             return
         now = time.monotonic()
         if (
             self._last_game_action_ts > 0.0
             and (now - self._last_game_action_ts) < self.config.ui.game_action_cooldown_s
         ):
+            self._log(
+                f"player_action dropped reason=cooldown "
+                f"aff={data.get('affordance_name')}({data.get('affordance_id')})"
+            )
             return
         if self._turn_lock.locked():
             self._pending_game_action = dict(data)
