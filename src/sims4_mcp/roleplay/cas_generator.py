@@ -1218,17 +1218,35 @@ def _validate_and_normalize_selection(
     for req_slot in ("hair", "eyes", "shoes"):
         if req_slot not in everyday and req_slot in fb_everyday:
             everyday[req_slot] = fb_everyday[req_slot]
-    if "full_body" not in everyday and not ("top" in everyday or "bottom" in everyday):
-        for fallback_slot in ("full_body", "top", "bottom"):
-            if fallback_slot in fb_everyday:
-                everyday[fallback_slot] = fb_everyday[fallback_slot]
+    if "full_body" not in everyday and not ("top" in everyday and "bottom" in everyday):
+        if "top" not in everyday and "bottom" not in everyday:
+            for fallback_slot in ("full_body", "top", "bottom"):
+                if fallback_slot in fb_everyday:
+                    everyday[fallback_slot] = fb_everyday[fallback_slot]
+        else:
+            for fallback_slot in ("top", "bottom"):
+                if fallback_slot not in everyday and fallback_slot in fb_everyday:
+                    everyday[fallback_slot] = fb_everyday[fallback_slot]
     if everyday:
         outfits["EVERYDAY"] = dict(everyday)
 
-    # Backfill any missing outfit categories from heuristic fallback so all 8 categories stay populated
+    # Backfill any missing outfit categories or half-dressed outfits from heuristic fallback
     for cat, smap in fb_outfits.items():
         if cat not in outfits and smap:
             outfits[cat] = dict(smap)
+        elif cat in outfits and cat != "EVERYDAY":
+            cur_smap = outfits[cat]
+            if "full_body" not in cur_smap and not ("top" in cur_smap and "bottom" in cur_smap):
+                if "full_body" in smap and "top" not in cur_smap and "bottom" not in cur_smap:
+                    cur_smap["full_body"] = smap["full_body"]
+                else:
+                    for req_cl in ("top", "bottom"):
+                        if req_cl not in cur_smap and req_cl in smap:
+                            cur_smap[req_cl] = smap[req_cl]
+                if "full_body" not in cur_smap and not ("top" in cur_smap and "bottom" in cur_smap) and "full_body" in smap:
+                    cur_smap.pop("top", None)
+                    cur_smap.pop("bottom", None)
+                    cur_smap["full_body"] = smap["full_body"]
 
     # Propagate shared head slots across every populated outfit category
     for cat, slot_map in outfits.items():
@@ -1270,7 +1288,42 @@ def _format_candidates_prompt(candidates_by_slot: dict[str, list[dict[str, Any]]
     lines: list[str] = []
     for slot, items in candidates_by_slot.items():
         lines.append(f"[{slot}]")
-        for hit in items[:20]:
+        if slot in _CLOTHING_SLOTS and len(items) > 20:
+            selected: list[dict[str, Any]] = []
+            seen_ids: set[int] = set()
+            # Reserve slots for distinct non-everyday category items so all 8 categories remain visible
+            cat_picks: list[dict[str, Any]] = []
+            for cat in _NON_EVERYDAY_CATEGORIES:
+                cat_low = cat.lower()
+                cat_kws = _CATEGORY_FALLBACK_KEYWORDS.get(cat, {}).get(slot, ())
+                picked_for_cat = 0
+                for hit in items:
+                    hid = int(hit["id"])
+                    if hid in seen_ids:
+                        continue
+                    meta = hit.get("meta") or {}
+                    cats = {str(o).lower() for o in (meta.get("outfit_categories") or [])}
+                    blob = f"{hit.get('name') or ''} {hit.get('display_name') or ''}".lower()
+                    if cat_low in cats or any(kw in blob for kw in cat_kws):
+                        cat_picks.append(hit)
+                        seen_ids.add(hid)
+                        picked_for_cat += 1
+                        if picked_for_cat >= 1:
+                            break
+            everyday_budget = max(8, 20 - len(cat_picks))
+            for hit in items:
+                if len(selected) >= everyday_budget:
+                    break
+                hid = int(hit["id"])
+                if hid in seen_ids:
+                    continue
+                selected.append(hit)
+                seen_ids.add(hid)
+            selected.extend(cat_picks[: max(0, 20 - len(selected))])
+            prompt_items = selected[:20]
+        else:
+            prompt_items = items[:20]
+        for hit in prompt_items:
             meta = hit.get("meta") or {}
             details: list[str] = []
             if meta.get("colors"):
@@ -1285,12 +1338,19 @@ def _format_candidates_prompt(candidates_by_slot: dict[str, list[dict[str, Any]]
 
 
 def _resolve_stylist_tier(config: RoleplayConfig) -> tuple[ProviderConfig, Any]:
+    from .systemone import is_decision_protocol
+
     profile = config.current_profile()
     tier = profile.standard
-    if tier.provider == "dry_run" and profile.action_recognizer.provider != "dry_run":
-        tier = profile.action_recognizer
-    prov = config.providers.get(tier.provider) or ProviderConfig(base_url="http://localhost")
-    return prov, tier
+    prov = config.providers.get(tier.provider)
+    if tier.provider == "dry_run" or is_decision_protocol(prov):
+        for cand in (profile.cheap, profile.premium, profile.action_recognizer):
+            cand_prov = config.providers.get(cand.provider)
+            if cand.provider != "dry_run" and not is_decision_protocol(cand_prov):
+                tier = cand
+                prov = cand_prov
+                break
+    return prov or ProviderConfig(base_url="http://localhost"), tier
 
 
 def _build_picked_details(
@@ -1569,6 +1629,7 @@ async def auto_generate_card_look(
         outfit_summary=det_outfit,
         style_note=style_prompt.strip(),
         replace=replace,
+        preserve_identity=True,
         home=home,
     )
 

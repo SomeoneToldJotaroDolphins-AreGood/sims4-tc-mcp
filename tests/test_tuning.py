@@ -116,3 +116,73 @@ def test_unsigned_64bit_instance_roundtrip(tmp_path, monkeypatch):
         "0x9000000000000002",
         "0xFFFFFFFFFFFFFFFE",
     }
+
+
+def test_indexer_skips_enum_tags_and_quotes_fts_keywords(tmp_path, monkeypatch):
+    root = tmp_path / "tuning_enum"
+    root.mkdir()
+    (root / "doc.xml").write_text(
+        '<I c="Buff" i="buff" n="buff_enum_check" s="12345">'
+        '<E n="enum_val">SOME_VALUE</E>'
+        '<T n="flag">true</T></I>'
+    )
+    monkeypatch.setenv("SIMS4_EXTRACTED_TUNING_DIR", str(root))
+
+    res = indexer.build_index(force=True)
+    assert res["tunings_indexed"] == 1
+    assert indexer.search("OR") == []
+    assert indexer.search("NOT") == []
+    assert len(indexer.search("buff_enum_check")) == 1
+
+
+def test_catalog_signed_i64_lookup_and_sql_color_pushdown(tmp_path, monkeypatch):
+    from sims4_mcp.tuning import catalog
+
+    monkeypatch.setenv("SIMS4_CACHE_DIR", str(tmp_path / "cache"))
+    high_u64 = 0x9000000000000010
+    high_i64 = high_u64 - 0x10000000000000000
+
+    records = [
+        {
+            "record": "casp",
+            "instance": 1000 + i,
+            "name": f"yfTop_Basic_{i}",
+            "display_name": f"Basic Blue Top {i}",
+            "body_type": 6,
+            "body_type_name": "top",
+            "age_gender": 0x2078,
+            "colors": ["blue"],
+            "outfit_categories": ["everyday"],
+            "tag_labels": ["top", "blue", "everyday"],
+            "source": "test",
+        }
+        for i in range(150)
+    ]
+    records.append({
+        "record": "casp",
+        "instance": high_u64,
+        "name": "yfTop_Gala_Crimson",
+        "display_name": "Crimson Gala Top",
+        "body_type": 6,
+        "body_type_name": "top",
+        "age_gender": 0x2078,
+        "colors": ["crimson"],
+        "outfit_categories": ["formal"],
+        "tag_labels": ["top", "crimson", "formal"],
+        "source": "test",
+    })
+    catalog.upsert_records(records)
+
+    looked = catalog.lookup_items_by_ids([high_i64], kind="casp")
+    assert high_u64 in looked
+    assert looked[high_u64]["name"] == "yfTop_Gala_Crimson"
+
+    hits = catalog.search_catalog(
+        "top",
+        kind="casp",
+        body_type=6,
+        color="crimson",
+        outfit_category="formal",
+        limit=4,
+    )
+    assert any(int(item["id"]) == high_u64 for item in hits["results"])

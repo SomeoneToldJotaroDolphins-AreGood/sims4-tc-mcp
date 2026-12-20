@@ -37,20 +37,38 @@ def _normalize_entries(raw_entries: Any) -> list[WorldbookEntry]:
     for idx, item in enumerate(items):
         if not isinstance(item, dict):
             continue
-        keys = item.get("key") if "key" in item else item.get("keys", [])
-        sec = item.get("keysecondary") if "keysecondary" in item else item.get("secondary_keys", [])
-        enabled = item.get("enabled", not item.get("disable", False))
+        raw_keys = item.get("key") if "key" in item else item.get("keys", [])
+        raw_sec = item.get("keysecondary") if "keysecondary" in item else item.get("secondary_keys", [])
+        if isinstance(raw_keys, str):
+            keys = [k.strip() for k in raw_keys.split(",") if k.strip()]
+        else:
+            keys = [str(k) for k in (raw_keys or []) if k]
+        if isinstance(raw_sec, str):
+            sec = [k.strip() for k in raw_sec.split(",") if k.strip()]
+        else:
+            sec = [str(k) for k in (raw_sec or []) if k]
+        enabled_raw = item.get("enabled")
+        enabled = (not bool(item.get("disable", False))) if enabled_raw is None else bool(enabled_raw)
+        uid_raw = item.get("uid")
+        uid_val: str | int = idx if uid_raw is None else uid_raw
+        order_raw = item.get("order")
+        if order_raw is None:
+            order_raw = item.get("insertion_order")
+        try:
+            order_val = 100 if order_raw is None else int(order_raw)
+        except (TypeError, ValueError):
+            order_val = 100
         out.append(
             WorldbookEntry(
-                uid=item.get("uid", idx),
-                keys=[str(k) for k in (keys or []) if k],
-                secondary_keys=[str(k) for k in (sec or []) if k],
+                uid=uid_val,
+                keys=keys,
+                secondary_keys=sec,
                 comment=str(item.get("comment") or ""),
                 content=str(item.get("content") or ""),
                 constant=bool(item.get("constant", False)),
                 selective=bool(item.get("selective", False)),
-                order=int(item.get("order", item.get("insertion_order", 100))),
-                enabled=bool(enabled),
+                order=order_val,
+                enabled=enabled,
                 case_sensitive=bool(item.get("case_sensitive", False)),
             )
         )
@@ -84,7 +102,15 @@ def list_worldbooks(home: Path | str | None = None) -> list[Worldbook]:
     root = resolve_home(home) / "worldbooks"
     if not root.is_dir():
         return []
-    return [load_worldbook(p) for p in sorted(root.glob("*.json")) if p.is_file()]
+    out: list[Worldbook] = []
+    for p in sorted(root.glob("*.json")):
+        if not p.is_file():
+            continue
+        try:
+            out.append(load_worldbook(p))
+        except (ValueError, KeyError, OSError, json.JSONDecodeError):
+            continue
+    return out
 
 
 def _key_matches(key: str, haystack: str, case_sensitive: bool) -> bool:

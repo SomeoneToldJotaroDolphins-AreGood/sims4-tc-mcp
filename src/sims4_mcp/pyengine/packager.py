@@ -63,7 +63,7 @@ def collect_sources(source_dir: str) -> list[Path]:
         raise FileNotFoundError(f"source_dir is not a directory: {source_dir}")
     files = []
     for p in root.rglob("*.py"):
-        if any(part in _SKIP_DIRS for part in p.parts):
+        if any(part in _SKIP_DIRS for part in p.relative_to(root).parts):
             continue
         files.append(p)
     return sorted(files)
@@ -76,7 +76,7 @@ def validate_sources(source_dir: str) -> list[FileCheck]:
         result = check_source(p.read_text(encoding="utf-8", errors="replace"),
                               filename=str(p))
         checks.append(FileCheck(
-            path=str(p.relative_to(root)),
+            path=p.relative_to(root).as_posix(),
             compatible=result.compatible,
             issues=result.as_dict()["issues"]))
     return checks
@@ -118,12 +118,16 @@ def build_ts4script(source_dir: str, output_path: str,
     buf = io.BytesIO()
     written = 0
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        has_mod_version = False
         for p in collect_sources(source_dir):
-            rel = p.relative_to(root)
-            zf.writestr(str(rel), p.read_bytes())
+            arcname = p.relative_to(root).as_posix()
+            if arcname == "mod_version.py":
+                has_mod_version = True
+            zf.writestr(arcname, p.read_bytes())
             written += 1
-        zf.writestr("mod_version.py", _mod_version_source(module_name))
-        written += 1
+        if not has_mod_version:
+            zf.writestr("mod_version.py", _mod_version_source(module_name))
+            written += 1
         if emit_py37_loader:
             loader_name = f"{module_name}_loader.pyc"
             zf.writestr(loader_name, build_py37_import_stub_pyc(module_name))

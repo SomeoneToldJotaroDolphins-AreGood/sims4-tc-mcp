@@ -185,8 +185,15 @@ class BridgeRuntime(object):
             )
 
         if method == "execute_sim_actions":
+            raw_actions = params.get("actions") or []
+            for act in raw_actions:
+                if isinstance(act, dict) and act.get("sim_id") and act.get("affordance_id"):
+                    try:
+                        self.action_observer.record_script_action(act.get("sim_id"), act.get("affordance_id"))
+                    except Exception:
+                        pass
             res = execute_sim_actions(
-                params.get("actions") or [],
+                raw_actions,
                 config=self.config,
                 autonomy_lock=self.autonomy_lock,
                 pending_mixers=self.pending_mixers,
@@ -200,6 +207,8 @@ class BridgeRuntime(object):
                         self.action_observer.record_script_action(sid, item.get("affordance_id"))
                     if item.get("requested_affordance_id"):
                         self.action_observer.record_script_action(sid, item.get("requested_affordance_id"))
+                    if item.get("fallback_affordance_id"):
+                        self.action_observer.record_script_action(sid, item.get("fallback_affordance_id"))
             return res
 
         if method == "set_action_observer":

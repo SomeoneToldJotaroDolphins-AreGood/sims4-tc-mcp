@@ -670,7 +670,13 @@ def build_catalog_index(
                 "status": "extractor_not_found",
                 "hint": "Install ts4-extract or set TS4_EXTRACT_DIR",
             }
-        out_jsonl = config.cache_dir() / "mods_catalog.jsonl"
+        import os
+        import tempfile
+        final_jsonl = config.cache_dir() / "mods_catalog.jsonl"
+        final_jsonl.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix="mods_catalog.", suffix=".jsonl.tmp", dir=str(final_jsonl.parent))
+        os.close(fd)
+        out_jsonl = Path(tmp_name)
         full_cmd = list(cmd)
         if resolved_mods and resolved_mods.is_dir():
             full_cmd += ["--mods-dir", str(resolved_mods)]
@@ -681,13 +687,22 @@ def build_catalog_index(
                 full_cmd.append("--include-vanilla")
         full_cmd += ["--export-catalog", str(out_jsonl), "--json"]
         _emit({"phase": "running_extractor"})
-        proc = subprocess.run(full_cmd, capture_output=True, text=True, check=False)
-        if proc.returncode not in (0, 1):
-            return {
-                "status": "extractor_failed",
-                "returncode": proc.returncode,
-                "stderr": proc.stderr[-500:],
-            }
+        try:
+            proc = subprocess.run(full_cmd, capture_output=True, text=True, check=False)
+            if proc.returncode not in (0, 1):
+                return {
+                    "status": "extractor_failed",
+                    "returncode": proc.returncode,
+                    "stderr": proc.stderr[-500:],
+                }
+            if out_jsonl.exists():
+                os.replace(out_jsonl, final_jsonl)
+        finally:
+            if out_jsonl.exists():
+                try:
+                    out_jsonl.unlink()
+                except OSError:
+                    pass
         stats["extractor_ran"] = True
         try:
             ext_out = json.loads((proc.stdout or "").strip())
@@ -705,7 +720,7 @@ def build_catalog_index(
             "phase": "extractor_done",
             **({"extractor_summary": stats["extractor_summary"]} if "extractor_summary" in stats else {}),
         })
-        catalog_jsonl = out_jsonl
+        catalog_jsonl = final_jsonl
 
     if catalog_jsonl is not None:
         jp = Path(catalog_jsonl)
@@ -815,6 +830,8 @@ def _casp_sql_filters(
     alias: str,
     *,
     age_gender: int | None = None,
+    outfit_category: str | None = None,
+    color: str | None = None,
     human_only: bool = False,
     ui_only: bool = False,
 ) -> tuple[str, list]:
@@ -843,6 +860,24 @@ def _casp_sql_filters(
             params.append(req_age)
         if ag_parts:
             clauses.append(f"({ag_expr} = 0 OR ({' AND '.join(ag_parts)}))")
+    if outfit_category:
+        oc_pat = f'%"{outfit_category.strip().lower()}"%'
+        clauses.append(
+            f"(LOWER(COALESCE(json_extract({prefix}meta_json, '$.outfit_categories'), '')) LIKE ?"
+            f" OR LOWER({prefix}tags_json) LIKE ?)"
+        )
+        params.extend([oc_pat, oc_pat])
+    if color:
+        col_low = color.strip().lower().replace(" ", "_")
+        col_json_pat = f'%"{col_low}"%'
+        col_sub_pat = f"%{col_low}%"
+        clauses.append(
+            f"(LOWER(COALESCE(json_extract({prefix}meta_json, '$.colors'), '')) LIKE ?"
+            f" OR LOWER({prefix}tags_json) LIKE ?"
+            f" OR LOWER({prefix}name) LIKE ?"
+            f" OR LOWER({prefix}display_name) LIKE ?)"
+        )
+        params.extend([col_json_pat, col_json_pat, col_sub_pat, col_sub_pat])
     if not clauses:
         return "", []
     return " AND " + " AND ".join(clauses), params
@@ -856,6 +891,8 @@ def _build_fts_sql(
     source: str | None = None,
     body_type: int | None = None,
     age_gender: int | None = None,
+    outfit_category: str | None = None,
+    color: str | None = None,
     human_only: bool = False,
     ui_only: bool = False,
     exclude_seed: bool = False,
@@ -893,6 +930,8 @@ def _build_fts_sql(
     extra_sql, extra_params = _casp_sql_filters(
         "c",
         age_gender=age_gender,
+        outfit_category=outfit_category,
+        color=color,
         human_only=human_only,
         ui_only=ui_only,
     )
@@ -991,6 +1030,8 @@ def search_catalog(
                 source=source,
                 body_type=body_type,
                 age_gender=age_gender,
+                outfit_category=outfit_category,
+                color=color,
                 human_only=human_only,
                 ui_only=ui_only,
                 exclude_seed=exclude_seed,
@@ -1057,6 +1098,8 @@ def search_catalog(
             extra_like_sql, extra_like_params = _casp_sql_filters(
                 "",
                 age_gender=age_gender,
+                outfit_category=outfit_category,
+                color=color,
                 human_only=human_only,
                 ui_only=ui_only,
             )
@@ -1096,6 +1139,8 @@ def search_catalog(
             extra_fb_sql, extra_fb_params = _casp_sql_filters(
                 "",
                 age_gender=age_gender,
+                outfit_category=outfit_category,
+                color=color,
                 human_only=human_only,
                 ui_only=ui_only,
             )
@@ -1139,8 +1184,8 @@ def lookup_items_by_ids(
             val = int(raw)
         except (TypeError, ValueError):
             continue
-        if val > 0:
-            ids_set.add(val)
+        if val != 0:
+            ids_set.add(_to_u64(val))
     if not ids_set:
         return {}
     ids = sorted(ids_set)

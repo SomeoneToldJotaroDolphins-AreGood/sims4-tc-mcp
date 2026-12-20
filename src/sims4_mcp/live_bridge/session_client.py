@@ -93,10 +93,12 @@ class BridgeSessionHub:
         self._bridge_server: asyncio.AbstractServer | None = None
         self._control_server: asyncio.AbstractServer | None = None
         self._writer: asyncio.StreamWriter | None = None
-        self._pending: dict[str, asyncio.Future] = {}
+        self._pending: dict[str, tuple[asyncio.Future, asyncio.StreamWriter]] = {}
         self._adapters: list[str] = []
         self._game_version: str = "unknown"
         self._lock = asyncio.Lock()
+        self._write_lock = asyncio.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
 
     @property
     def is_connected(self) -> bool:
@@ -121,16 +123,25 @@ class BridgeSessionHub:
     async def start(self) -> None:
         if self.host not in ("127.0.0.1", "localhost", "::1"):
             raise ValueError("BridgeSessionHub must bind loopback only")
+        self._loop = asyncio.get_running_loop()
+        max_line = 16 * 1024 * 1024
         self._bridge_server = await asyncio.start_server(
-            self._handle_bridge_conn, self.host, self.port
+            self._handle_bridge_conn, self.host, self.port, limit=max_line
         )
         if self.control_port is not None:
             self._control_server = await asyncio.start_server(
-                self._handle_control_conn, self.host, self.control_port
+                self._handle_control_conn, self.host, self.control_port, limit=max_line
             )
 
+    def _fail_pending_for_writer(self, writer: asyncio.StreamWriter, reason: str) -> None:
+        for req_id, (fut, owner) in list(self._pending.items()):
+            if owner is writer:
+                if not fut.done():
+                    fut.set_exception(ConnectionError(reason))
+                self._pending.pop(req_id, None)
+
     async def stop(self) -> None:
-        for fut in self._pending.values():
+        for fut, _owner in list(self._pending.values()):
             if not fut.done():
                 fut.set_exception(ConnectionError("hub stopping"))
         self._pending.clear()
@@ -172,22 +183,26 @@ class BridgeSessionHub:
                 return
 
             async with self._lock:
-                if self._writer is not None and not self._writer.is_closing():
-                    self._writer.close()
+                old_writer = self._writer
+                if old_writer is not None and old_writer is not writer:
+                    self._fail_pending_for_writer(old_writer, "bridge replaced by new connection")
+                    if not old_writer.is_closing():
+                        old_writer.close()
                 self._writer = writer
                 self._adapters = list(hello.get("adapters") or [])
                 self._game_version = str(hello.get("game_version") or "unknown")
 
-            await self._send_line(
-                writer,
-                {
-                    "type": "hello_ack",
-                    "ok": True,
-                    "ui_mode": self.ui_mode,
-                    "observe_player_actions": self.observe_player_actions,
-                    "observe_cooldown_s": self.observe_cooldown_s,
-                },
-            )
+            async with self._write_lock:
+                await self._send_line(
+                    writer,
+                    {
+                        "type": "hello_ack",
+                        "ok": True,
+                        "ui_mode": self.ui_mode,
+                        "observe_player_actions": self.observe_player_actions,
+                        "observe_cooldown_s": self.observe_cooldown_s,
+                    },
+                )
 
             while True:
                 line = await reader.readline()
@@ -199,9 +214,11 @@ class BridgeSessionHub:
                 mtype = msg.get("type")
                 if mtype == "rpc_result":
                     req_id = msg.get("id")
-                    fut = self._pending.pop(req_id, None)
-                    if fut is not None and not fut.done():
-                        fut.set_result(msg)
+                    entry = self._pending.pop(req_id, None)
+                    if entry is not None:
+                        fut, _owner = entry
+                        if not fut.done():
+                            fut.set_result(msg)
                 elif mtype == "event" and self.on_event is not None:
                     asyncio.create_task(
                         self.on_event(str(msg.get("event", "")), msg.get("data") or {})
@@ -211,10 +228,7 @@ class BridgeSessionHub:
         finally:
             if self._writer is writer:
                 self._writer = None
-            for req_id, fut in list(self._pending.items()):
-                if not fut.done():
-                    fut.set_exception(ConnectionError("bridge disconnected"))
-                self._pending.pop(req_id, None)
+                self._fail_pending_for_writer(writer, "bridge disconnected")
             writer.close()
 
     async def _handle_control_conn(
@@ -238,7 +252,10 @@ class BridgeSessionHub:
             res = await self.rpc(method, params, timeout=float(req.get("timeout", 15.0)))
             await self._send_line(writer, res)
         except Exception as exc:  # noqa: BLE001
-            await self._send_line(writer, {"ok": False, "error": str(exc)})
+            try:
+                await self._send_line(writer, {"ok": False, "error": str(exc)})
+            except Exception:  # noqa: BLE001
+                pass
         finally:
             writer.close()
 
@@ -254,22 +271,23 @@ class BridgeSessionHub:
         req_id = uuid.uuid4().hex
         loop = asyncio.get_running_loop()
         fut: asyncio.Future = loop.create_future()
-        self._pending[req_id] = fut
+        self._pending[req_id] = (fut, writer)
         try:
-            await self._send_line(
-                writer,
-                {"type": "rpc", "id": req_id, "method": method, "params": params or {}},
-            )
+            async with self._write_lock:
+                await self._send_line(
+                    writer,
+                    {"type": "rpc", "id": req_id, "method": method, "params": params or {}},
+                )
             msg = await asyncio.wait_for(fut, timeout=timeout)
             if msg.get("ok"):
                 return {"ok": True, **(msg.get("result") or {})}
             return {"ok": False, "error": msg.get("error") or "rpc_failed", **(msg.get("result") or {})}
         except asyncio.TimeoutError:
-            self._pending.pop(req_id, None)
             return {"ok": False, "error": "bridge_timeout", "method": method}
         except ConnectionError as exc:
-            self._pending.pop(req_id, None)
             return {"ok": False, "error": str(exc), "method": method}
+        finally:
+            self._pending.pop(req_id, None)
 
 
 class BridgeRPCClient:
@@ -311,7 +329,18 @@ class BridgeRPCClient:
                 return asyncio.run(res)
             return res
         if self._hub is not None:
-            # If called from sync code while hub is running on another loop or idle
+            hub_loop = self._hub._loop
+            if hub_loop is not None and hub_loop.is_running():
+                try:
+                    running_loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    running_loop = None
+                if running_loop is hub_loop:
+                    raise RuntimeError("call_sync() cannot block on the active hub event loop; use call_async()")
+                return asyncio.run_coroutine_threadsafe(
+                    self._hub.rpc(method, params or {}, timeout=timeout),
+                    hub_loop,
+                ).result(timeout=timeout + 1.0)
             return asyncio.run(self._hub.rpc(method, params or {}, timeout=timeout))
         payload = json.dumps(
             {"token": self.token, "method": method, "params": params or {}, "timeout": timeout}
@@ -359,7 +388,7 @@ def send_control_request(
         return json.loads(line.decode("utf-8"))
     except TimeoutError:
         return {"ok": False, "error": "control_timeout"}
-    except OSError as exc:
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         return {"ok": False, "error": "daemon_not_running", "detail": str(exc)}
 
 

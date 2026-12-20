@@ -109,12 +109,23 @@ class RoleplayDaemon:
         )
         self._model_catalog_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self._turn_lock = asyncio.Lock()
-        self._chat_in_flight: bool = False
+        self._chat_in_flight_count: int = 0
         self._pending_game_action: dict[str, Any] | None = None
         self._last_game_action_ts: float = 0.0
         self._selected_target_sim_id: int | None = None
         self._hud_event_seq: int = 0
         self._hud_events: deque[dict[str, Any]] = deque(maxlen=64)
+
+    @property
+    def _chat_in_flight(self) -> bool:
+        return self._chat_in_flight_count > 0
+
+    @_chat_in_flight.setter
+    def _chat_in_flight(self, value: bool) -> None:
+        if value:
+            self._chat_in_flight_count += 1
+        elif self._chat_in_flight_count > 0:
+            self._chat_in_flight_count -= 1
 
     def _emit_hud_event(self, event_type: str, data: dict[str, Any]) -> int:
         self._hud_event_seq += 1
@@ -278,6 +289,7 @@ class RoleplayDaemon:
                 f"daemon.chat start len={len(text)} profile={self.config.active_profile} "
                 f"card={params.get('card_id') or self.config.active_character}"
             )
+            self._pending_game_action = None
             self._chat_in_flight = True
             try:
                 async with self._turn_lock:
@@ -408,7 +420,7 @@ class RoleplayDaemon:
                 return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
             res = await self.hub.rpc("generate_sim_from_card", bp)
             if isinstance(res, dict) and res.get("sim_id"):
-                self.harness.bind_card_sim(cid, int(res["sim_id"]))
+                self.harness.bind_card_sim(card.card_id, int(res["sim_id"]))
             return res
 
         if method == "daemon.save_look":
@@ -703,11 +715,11 @@ class RoleplayDaemon:
         if method == "daemon.assign_card":
             cid = str(params.get("card_id") or "")
             try:
-                find_character_card(cid, self.home)
+                card = find_character_card(cid, self.home)
             except FileNotFoundError as exc:
                 return {"ok": False, "error": str(exc)}
-            self.config.active_character = cid
-            return {"ok": True, "active_character": cid}
+            self.config.active_character = card.card_id
+            return {"ok": True, "active_character": card.card_id}
 
         if method == "daemon.import_card":
             raw_path = str(params.get("path") or "").strip()
@@ -1000,6 +1012,7 @@ class RoleplayDaemon:
                         "show_thinking",
                         {"speaker_name": char_name},
                     )
+                self._pending_game_action = None
                 self._chat_in_flight = True
                 try:
                     async with self._turn_lock:
@@ -1011,14 +1024,18 @@ class RoleplayDaemon:
                                 "speaker_name": char_name,
                             },
                         )
-                        result = await self.harness.process_turn(
-                            text,
-                            actor_sim_id=data.get("actor_sim_id"),
-                            target_sim_id=data.get("target_sim_id"),
-                            card_id=data.get("card_id"),
-                            persona_id=data.get("persona_id"),
-                            suppress_game_reply=(self.config.ui.reply_ui_mode == "hud"),
-                        )
+                        try:
+                            result = await self.harness.process_turn(
+                                text,
+                                actor_sim_id=data.get("actor_sim_id"),
+                                target_sim_id=data.get("target_sim_id"),
+                                card_id=data.get("card_id"),
+                                persona_id=data.get("persona_id"),
+                                suppress_game_reply=(self.config.ui.reply_ui_mode == "hud"),
+                            )
+                        except Exception as exc:
+                            self._emit_hud_event("reaction_error", {"error": f"{type(exc).__name__}: {exc}"})
+                            raise
                         self._emit_hud_event(
                             "reaction_turn",
                             {
@@ -1066,8 +1083,8 @@ class RoleplayDaemon:
                     await self.hub.rpc("set_ui_mode", {"ui_mode": mode})
             elif event == "assign_card":
                 cid = str(data.get("card_id") or "")
-                find_character_card(cid, self.home)
-                self.config.active_character = cid
+                card = find_character_card(cid, self.home)
+                self.config.active_character = card.card_id
             elif event == "select_persona":
                 self.config.active_persona = str(data.get("persona_id") or "default")
             elif event == "toggle_worldbook":
@@ -1092,7 +1109,7 @@ class RoleplayDaemon:
                 bp = build_cas_blueprint(card, mode=str(data.get("mode") or "spawn"), home=self.home)
                 res = await self.hub.rpc("generate_sim_from_card", bp)
                 if isinstance(res, dict) and res.get("sim_id"):
-                    self.harness.bind_card_sim(cid, int(res["sim_id"]))
+                    self.harness.bind_card_sim(card.card_id, int(res["sim_id"]))
             elif event == "save_look":
                 cid = str(data.get("card_id") or self.config.active_character)
                 sim_id = int(data.get("sim_id") or 0)

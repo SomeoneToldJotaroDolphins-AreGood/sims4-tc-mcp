@@ -11,8 +11,9 @@ RESPONSE_END_SCENE = 1004
 
 
 def escape_scaleform_text(text):
-    """Escape characters that break TS4 Scaleform HTML text widgets."""
+    """Escape characters that break TS4 Scaleform HTML text widgets (idempotent)."""
     s = str(text or "")
+    s = s.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 

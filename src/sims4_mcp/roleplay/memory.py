@@ -91,9 +91,9 @@ def format_director_block(
         f"- {length_hint}"
     )
     if char_name:
-        block = re.sub(r"\{\{char\}\}", char_name, block, flags=re.IGNORECASE)
+        block = re.sub(r"\{\{char\}\}", lambda _m: char_name, block, flags=re.IGNORECASE)
     if user_name:
-        block = re.sub(r"\{\{user\}\}", user_name, block, flags=re.IGNORECASE)
+        block = re.sub(r"\{\{user\}\}", lambda _m: user_name, block, flags=re.IGNORECASE)
     if extra_macros:
         for key, val in extra_macros.items():
             if not key:
@@ -129,7 +129,7 @@ class SessionStore:
             fh.write(turn.model_dump_json() + "\n")
 
     def recent_turns(self, limit: int = 14) -> list[TurnRecord]:
-        if not self.history_path.is_file():
+        if limit <= 0 or not self.history_path.is_file():
             return []
         lines = [ln for ln in self.history_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
         return [TurnRecord.model_validate(json.loads(ln)) for ln in lines[-limit:]]

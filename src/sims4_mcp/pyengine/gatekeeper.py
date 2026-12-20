@@ -18,6 +18,8 @@ Blocked constructs:
 from __future__ import annotations
 
 import ast
+import io
+import tokenize
 from dataclasses import dataclass, field
 
 
@@ -122,13 +124,57 @@ class _GateVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_FunctionDef(self, node):
-        for a in node.args.args + node.args.kwonlyargs:
+        all_args = list(node.args.args) + list(node.args.kwonlyargs) + list(getattr(node.args, "posonlyargs", ()))
+        if node.args.vararg is not None:
+            all_args.append(node.args.vararg)
+        if node.args.kwarg is not None:
+            all_args.append(node.args.kwarg)
+        for a in all_args:
             self._check_annotation(a.annotation)
+        if getattr(node, "type_params", None):
+            self._add(node, "type params (PEP 695)",
+                      "Type parameter syntax requires Python 3.12",
+                      min_python="3.12")
         self._check_annotation(node.returns)
         self._check_fstring_defaults(node)
         self.generic_visit(node)
 
     visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_ClassDef(self, node):
+        if getattr(node, "type_params", None):
+            self._add(node, "type params (PEP 695)",
+                      "Type parameter syntax requires Python 3.12",
+                      min_python="3.12")
+        self.generic_visit(node)
+
+    def visit_TryStar(self, node):
+        self._add(node, "except*",
+                  "Exception groups (except*) require Python 3.11",
+                  min_python="3.11")
+        self.generic_visit(node)
+
+    def visit_TypeAlias(self, node):
+        self._add(node, "type alias statement",
+                  "PEP 695 type alias statements require Python 3.12",
+                  min_python="3.12")
+        self.generic_visit(node)
+
+    def visit_Try(self, node):
+        def _walk_finally(stmts):
+            for st in stmts:
+                if isinstance(st, ast.Continue):
+                    self._add(st, "continue in finally",
+                              "'continue' inside a finally block requires Python 3.8",
+                              min_python="3.8")
+                elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.For, ast.AsyncFor, ast.While)):
+                    continue
+                else:
+                    for child in ast.iter_child_nodes(st):
+                        if isinstance(child, ast.stmt):
+                            _walk_finally([child])
+        _walk_finally(node.finalbody)
+        self.generic_visit(node)
 
     def visit_AnnAssign(self, node):
         self._check_annotation(node.annotation)
@@ -195,6 +241,19 @@ class _GateVisitor(ast.NodeVisitor):
             self._add(node, "asyncio.to_thread",
                       "asyncio.to_thread requires Python 3.9",
                       min_python="3.9")
+        elif (node.attr in _TYPING_POST_37
+              and isinstance(node.value, ast.Name)
+              and node.value.id == "typing"):
+            min_py = _TYPING_POST_37[node.attr]
+            self._add(node, f"typing.{node.attr}",
+                      f"typing.{node.attr} requires Python {min_py}",
+                      min_python=min_py)
+        elif (node.attr in ("cached_property", "singledispatchmethod")
+              and isinstance(node.value, ast.Name)
+              and node.value.id == "functools"):
+            self._add(node, f"functools.{node.attr}",
+                      f"functools.{node.attr} requires Python 3.8",
+                      min_python="3.8")
         self.generic_visit(node)
 
 
@@ -232,12 +291,55 @@ def _is_dict_like(node: ast.expr | ast.stmt) -> bool:
 
 def _is_type_union(node: ast.BinOp) -> bool:
     def side(n) -> bool:
-        return (isinstance(n, ast.Name)
+        return (isinstance(n, (ast.Name, ast.Attribute))
                 or (isinstance(n, ast.Constant) and n.value is None)
                 or (isinstance(n, ast.Subscript)
-                    and isinstance(n.value, ast.Name))
+                    and isinstance(n.value, (ast.Name, ast.Attribute)))
                 or (isinstance(n, ast.BinOp) and isinstance(n.op, ast.BitOr)))
     return side(node.left) and side(node.right)
+
+
+def _find_fstring_equals_in_source(source: str) -> list[tuple[int, int]]:
+    """Find ``(line, col)`` of all ``f"{x=}"`` self-documenting f-string specs."""
+    hits: list[tuple[int, int]] = []
+    if hasattr(tokenize, "FSTRING_START"):
+        # Python 3.12+ emits structured f-string tokens (handles fr/rf, spaces, multiline, format specs)
+        stack: list[list[int]] = []  # per active f-string: [brace_depth, paren_depth]
+        try:
+            for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+                ttype = tok.type
+                if ttype == tokenize.FSTRING_START:
+                    stack.append([0, 0])
+                elif ttype == tokenize.FSTRING_END:
+                    if stack:
+                        stack.pop()
+                elif stack and ttype == tokenize.OP:
+                    state = stack[-1]
+                    val = tok.string
+                    if val == "{":
+                        state[0] += 1
+                    elif val == "}":
+                        if state[0] > 0:
+                            state[0] -= 1
+                    elif val in ("(", "["):
+                        state[1] += 1
+                    elif val in (")", "]"):
+                        if state[1] > 0:
+                            state[1] -= 1
+                    elif val == "=" and state[0] == 1 and state[1] == 0:
+                        hits.append((tok.start[0], tok.start[1]))
+        except tokenize.TokenError:
+            pass
+        return hits
+
+    for i, line in enumerate(source.splitlines(), 1):
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
+            continue
+        col = _find_fstring_equals(line)
+        if col is not None:
+            hits.append((i, col))
+    return hits
 
 
 def _find_fstring_equals(line: str) -> int | None:
@@ -245,16 +347,20 @@ def _find_fstring_equals(line: str) -> int | None:
     i = 0
     n = len(line)
     while i < n:
-        if line[i] in "fF" and i + 1 < n and line[i + 1] in "\"'":
-            quote = line[i + 1]
-            triple = line[i + 2:i + 4] == quote * 2
-            start = i + 4 if triple else i + 2
+        if line[i] in "fF" and i + 1 < n and (
+            line[i + 1] in "\"'"
+            or (line[i + 1] in "rR" and i + 2 < n and line[i + 2] in "\"'")
+        ):
+            q_idx = i + 1 if line[i + 1] in "\"'" else i + 2
+            quote = line[q_idx]
+            triple = line[q_idx + 1:q_idx + 3] == quote * 2
+            start = q_idx + 3 if triple else q_idx + 1
             j = start
             depth = 0
+            in_fmt = False
             while j < n:
                 ch = line[j]
                 if depth == 0 and ch == quote:
-                    # crude end-of-string (may be escaped; good enough)
                     if not triple or line[j:j + 3] == quote * 3:
                         break
                 if ch == "{":
@@ -262,9 +368,14 @@ def _find_fstring_equals(line: str) -> int | None:
                         j += 2
                         continue
                     depth += 1
+                    in_fmt = False
                 elif ch == "}":
                     depth = max(0, depth - 1)
-                elif ch == "=" and depth == 1 and j + 1 < n and line[j + 1] in "}>!:":
+                    if depth == 0:
+                        in_fmt = False
+                elif depth == 1 and ch == ":" and not in_fmt:
+                    in_fmt = True
+                elif ch == "=" and depth == 1 and not in_fmt and j + 1 < n and line[j + 1] in "}>!: \t":
                     return i
                 j += 1
             i = j + 1
@@ -292,16 +403,11 @@ def check_source(source: str, filename: str = "<string>") -> GateResult:
     v.visit(tree)
 
     # raw-source scan for f-string '=' specifier
-    for i, line in enumerate(source.splitlines(), 1):
-        stripped = line.lstrip()
-        if stripped.startswith("#"):
-            continue
-        col = _find_fstring_equals(line)
-        if col is not None:
-            v.issues.append(CompatIssue(
-                line=i, col=col, construct="f'{x=}'",
-                message="Self-documenting f-strings require Python 3.8",
-                min_python="3.8"))
+    for line_no, col in _find_fstring_equals_in_source(source):
+        v.issues.append(CompatIssue(
+            line=line_no, col=col, construct="f'{x=}'",
+            message="Self-documenting f-strings require Python 3.8",
+            min_python="3.8"))
 
     return GateResult(compatible=not v.issues, issues=v.issues)
 

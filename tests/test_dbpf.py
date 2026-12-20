@@ -84,3 +84,50 @@ def test_64bit_instance_preserved():
               instance=0xA4FBFA885D2A931D)
     pkg = parse_package(build_package([_mk(i=tgi.instance)]))
     assert pkg.entries[0].tgi.instance == tgi.instance
+
+
+def test_retail_dbpf_roundtrip_and_stbl_v5_header(tmp_path):
+    from sims4_mcp.dbpf.retail import (
+        RetailPackageError,
+        RetailResource,
+        build_retail_package,
+        build_retail_stbl_v5,
+        parse_retail_stbl_v5,
+        read_retail_index,
+        read_retail_package,
+    )
+
+    stbl_blob = build_retail_stbl_v5({0x12345678: "Hello Sims 4"})
+    magic, version, compressed, count, _reserved, _str_len = struct.unpack_from(
+        "<4sHBQ2sI", stbl_blob, 0
+    )
+    assert magic == b"STBL"
+    assert version == 5
+    assert compressed == 0
+    assert count == 1
+    assert parse_retail_stbl_v5(stbl_blob) == {0x12345678: "Hello Sims 4"}
+
+    resources = [
+        RetailResource(type=0x220557DA, group=0x80000000, instance=0x10, data=stbl_blob),
+        RetailResource(type=0x03B33DDF, group=0x00000000, instance=0x8000000000000001, data=XML),
+        RetailResource(type=0x545AC67A, group=0x00000000, instance=0x20, data=b"tiny"),
+    ]
+    pkg_path = tmp_path / "retail.package"
+    blob = build_retail_package(resources)
+    pkg_path.write_bytes(blob)
+
+    idx = read_retail_index(pkg_path)
+    assert len(idx) == 3
+    index_pos = struct.unpack_from("<Q", blob, 64)[0]
+    # flags(4) + 3 * 32-byte extended records
+    assert len(blob) - index_pos == 4 + 3 * 32
+
+    got = {r.tgi: r.data for r in read_retail_package(pkg_path)}
+    for orig in resources:
+        assert got[orig.tgi] == orig.data
+
+    # Truncated index raises RetailPackageError instead of struct.error
+    bad_path = tmp_path / "bad_retail.package"
+    bad_path.write_bytes(blob[:index_pos + 10])
+    with pytest.raises(RetailPackageError):
+        read_retail_index(bad_path)

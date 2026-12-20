@@ -274,7 +274,11 @@ class MockWorldState:
         if method == "generate_sim_from_card":
             mode = params.get("mode", "spawn")
             target_id = params.get("target_sim_id")
-            trait_ids = [int(t["id"]) for t in (params.get("traits") or [])]
+            trait_ids = [
+                int(t["id"]) if isinstance(t, dict) else int(t)
+                for t in (params.get("traits") or [])
+                if (isinstance(t, dict) and t.get("id") is not None) or (not isinstance(t, dict) and t is not None)
+            ]
             if mode == "edit_existing" and target_id in self.sims:
                 sim = self.sims[int(target_id)]
                 sim.name = params.get("full_name") or sim.name
@@ -389,9 +393,13 @@ class MockBridgeClient:
         self._writer: asyncio.StreamWriter | None = None
         self._rx_task: asyncio.Task | None = None
         self._reply_event = asyncio.Event()
+        self._write_lock = asyncio.Lock()
+        self._connected = False
 
     async def connect(self) -> dict[str, Any]:
-        self._reader, self._writer = await asyncio.open_connection(self.host, self.port)
+        self._reader, self._writer = await asyncio.open_connection(
+            self.host, self.port, limit=16 * 1024 * 1024
+        )
         hello = {
             "type": "hello",
             "token": self.token,
@@ -404,6 +412,7 @@ class MockBridgeClient:
         if not ack.get("ok"):
             raise ConnectionError(f"Bridge handshake rejected: {ack}")
         self.world.ui_mode = str(ack.get("ui_mode") or self.world.ui_mode)
+        self._connected = True
         self._rx_task = asyncio.create_task(self._recv_loop())
         return ack
 
@@ -425,8 +434,9 @@ class MockBridgeClient:
 
     async def _send(self, payload: dict[str, Any]) -> None:
         assert self._writer is not None
-        self._writer.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
-        await self._writer.drain()
+        async with self._write_lock:
+            self._writer.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+            await self._writer.drain()
 
     async def send_event(self, event: str, data: dict[str, Any] | None = None) -> None:
         await self._send({"type": "event", "event": event, "data": data or {}})
@@ -434,32 +444,39 @@ class MockBridgeClient:
     async def send_turn_and_wait(self, text: str, timeout: float = 30.0) -> dict[str, Any]:
         self._reply_event.clear()
         prev_errors = len(self.world.errors)
+        prev_replies = len(self.world.rendered_replies)
         await self.send_event("player_input", {"text": text})
         await asyncio.wait_for(self._reply_event.wait(), timeout=timeout)
         if len(self.world.errors) > prev_errors:
             return {"ok": False, "error": self.world.errors[-1]}
+        if len(self.world.rendered_replies) <= prev_replies:
+            return {"ok": False, "error": "bridge_disconnected"}
         return {"ok": True, "reply": self.world.rendered_replies[-1]}
 
     async def _recv_loop(self) -> None:
         assert self._reader is not None
-        while True:
-            line = await self._reader.readline()
-            if not line:
-                break
-            if not line.strip():
-                continue
-            msg = json.loads(line.decode("utf-8"))
-            if msg.get("type") == "rpc":
-                req_id = msg.get("id")
-                method = str(msg.get("method") or "")
-                params = msg.get("params") or {}
-                try:
-                    result = self.world.handle_rpc(method, params)
-                    await self._send({"type": "rpc_result", "id": req_id, "ok": True, "result": result})
-                except Exception as exc:  # noqa: BLE001
-                    await self._send({"type": "rpc_result", "id": req_id, "ok": False, "error": str(exc)})
-                if method in ("show_reply", "show_error"):
-                    self._reply_event.set()
+        try:
+            while True:
+                line = await self._reader.readline()
+                if not line:
+                    break
+                if not line.strip():
+                    continue
+                msg = json.loads(line.decode("utf-8"))
+                if msg.get("type") == "rpc":
+                    req_id = msg.get("id")
+                    method = str(msg.get("method") or "")
+                    params = msg.get("params") or {}
+                    try:
+                        result = self.world.handle_rpc(method, params)
+                        await self._send({"type": "rpc_result", "id": req_id, "ok": True, "result": result})
+                    except Exception as exc:  # noqa: BLE001
+                        await self._send({"type": "rpc_result", "id": req_id, "ok": False, "error": str(exc)})
+                    if method in ("show_reply", "show_error"):
+                        self._reply_event.set()
+        finally:
+            self._connected = False
+            self._reply_event.set()
 
 
 def _render_turn_result(console: Console, world: MockWorldState, reply_payload: dict[str, Any],

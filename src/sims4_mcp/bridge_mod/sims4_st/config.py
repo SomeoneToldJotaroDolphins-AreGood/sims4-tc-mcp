@@ -4,6 +4,7 @@
 import json
 import os
 import sys
+import threading
 import time
 import traceback
 
@@ -22,6 +23,8 @@ DEFAULT_CONFIG = {
 }
 
 _MAX_LOG_BYTES = 262144
+_LOG_LOCK = threading.Lock()
+_CUSTOM_LOG_FILE = "sims4_st_bridge.log"
 
 
 class BridgeConfig(object):
@@ -36,8 +39,10 @@ class BridgeConfig(object):
         self.token = str(merged.get("token") or "")
         mode = str(merged.get("reply_ui_mode") or "notification")
         self.reply_ui_mode = mode if mode in ("hud", "notification", "modal") else "notification"
-        self.reply_delay_ms = int(merged.get("reply_delay_ms") or 1500)
-        self.scene_lock_seconds = int(merged.get("scene_lock_seconds") or 600)
+        raw_delay = merged.get("reply_delay_ms")
+        self.reply_delay_ms = int(raw_delay) if raw_delay is not None else 1500
+        raw_lock = merged.get("scene_lock_seconds")
+        self.scene_lock_seconds = int(raw_lock) if raw_lock is not None else 600
         self.freeze_needs_while_locked = bool(merged.get("freeze_needs_while_locked", True))
         self.allow_temp_props = bool(merged.get("allow_temp_props", True))
         self.observe_player_actions = bool(merged.get("observe_player_actions", True))
@@ -64,18 +69,23 @@ def _candidate_dirs():
 
 def load_bridge_config(config_path=None):
     """Locate and parse sims4_st_bridge.json, falling back to defaults."""
+    global _CUSTOM_LOG_FILE
     if config_path and os.path.isfile(config_path):
         try:
-            with open(config_path, "r") as fh:
-                return BridgeConfig(json.load(fh))
+            with open(config_path, "r", encoding="utf-8") as fh:
+                cfg = BridgeConfig(json.load(fh))
+                _CUSTOM_LOG_FILE = cfg.log_file
+                return cfg
         except Exception:
             pass
     for directory in _candidate_dirs():
         candidate = os.path.join(directory, "sims4_st_bridge.json")
         if os.path.isfile(candidate):
             try:
-                with open(candidate, "r") as fh:
-                    return BridgeConfig(json.load(fh))
+                with open(candidate, "r", encoding="utf-8") as fh:
+                    cfg = BridgeConfig(json.load(fh))
+                    _CUSTOM_LOG_FILE = cfg.log_file
+                    return cfg
             except Exception:
                 pass
     return BridgeConfig()
@@ -84,6 +94,9 @@ def load_bridge_config(config_path=None):
 def _resolve_log_path():
     if "sims4" not in sys.modules:
         return None
+    log_name = _CUSTOM_LOG_FILE or "sims4_st_bridge.log"
+    if os.path.isabs(log_name):
+        return log_name
     fallback_dir = None
     for directory in _candidate_dirs():
         if not os.path.isdir(directory):
@@ -94,9 +107,9 @@ def _resolve_log_path():
             os.path.isfile(os.path.join(directory, "sims4_st_bridge.json"))
             or os.path.isfile(os.path.join(directory, "Sims4ST_Bridge.ts4script"))
         ):
-            return os.path.join(directory, "sims4_st_bridge.log")
+            return os.path.join(directory, log_name)
     if fallback_dir is not None:
-        return os.path.join(fallback_dir, "sims4_st_bridge.log")
+        return os.path.join(fallback_dir, log_name)
     return None
 
 
@@ -104,19 +117,22 @@ def _append_log_file(level, text):
     path = _resolve_log_path()
     if not path:
         return
-    try:
-        if os.path.isfile(path) and os.path.getsize(path) > _MAX_LOG_BYTES:
-            mode = "w"
-        else:
-            mode = "a"
-        ts = time.strftime("%Y-%m-%d %H:%M:%S")
-        with open(path, mode) as fh:
-            fh.write("[{}] [{}] {}\n".format(ts, level, text))
-    except Exception:
-        pass
+    with _LOG_LOCK:
+        try:
+            if os.path.isfile(path) and os.path.getsize(path) > _MAX_LOG_BYTES:
+                mode = "w"
+            else:
+                mode = "a"
+            ts = time.strftime("%Y-%m-%d %H:%M:%S")
+            with open(path, mode, encoding="utf-8", errors="replace") as fh:
+                fh.write("[{}] [{}] {}\n".format(ts, level, text))
+        except Exception:
+            pass
 
 
 def _ts4_logger():
+    if threading.current_thread().name == "Sims4ST-IPC":
+        return None
     try:
         import sims4.log
         return sims4.log.Logger("Sims4ST")

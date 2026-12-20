@@ -2690,6 +2690,122 @@ def test_jev_distinct_live_objects_character_only_and_scene_outfits(tmp_path, mo
     assert res_bystander.speaker_sim_id == 2001
 
 
+def test_roleplay_engine_regression_fixes(tmp_path):
+    from sims4_mcp.roleplay.appearance import describe_sim_appearance
+    from sims4_mcp.roleplay.config import TierModelConfig
+    from sims4_mcp.roleplay.harness import _detect_outfit_request
+    from sims4_mcp.roleplay.llm_client import DryRunLLMClient
+    from sims4_mcp.roleplay.memory import DirectorPreset, SessionStore, format_director_block
+    from sims4_mcp.roleplay.model_selector import apply_model_to_tier
+    from sims4_mcp.roleplay.router import _infer_object_hint
+    from sims4_mcp.roleplay.worldbook import parse_worldbook_dict
+
+    # 1. Word-boundary object hint ignores "bed" inside "embedded"
+    assert _infer_object_hint("the script is embedded in the archive") is None
+    assert _infer_object_hint("lie down on the bed") == "bed"
+
+    # 2. Passive compliment does not trigger outfit change request
+    assert _detect_outfit_request("You look gorgeous wearing that dress") is None
+
+    # 3. SessionStore.recent_turns(0) returns empty list & format_director_block handles backslashes
+    home = init_workspace(tmp_path / "rp_reg")
+    store = SessionStore("test_session", home)
+    assert store.recent_turns(0) == []
+    preset = DirectorPreset(
+        name="Test",
+        system_preamble="Say hi to {{char}}.",
+        pacing_rules="Keep it brisk.",
+        style_rules="Natural tone.",
+    )
+    rendered = format_director_block(preset, char_name=r"Jane \ Doe")
+    assert r"Jane \ Doe" in rendered
+
+    # 4. Appearance cache keys include sim name and skip LLM when undressed
+    cfg = load_config(home)
+    cfg.active_profile = "openrouter_balanced"
+    cache: dict = {}
+    calls = []
+
+    class _CountingLLM:
+        async def chat(self, **_kw):
+            calls.append(1)
+            return type("Resp", (), {"content": '{"appearance":"x","outfit":"y"}'})()
+
+    async def _run_app():
+        fp1, _a1, _o1 = await describe_sim_appearance(
+            sim_name="Alice",
+            outfit_category="EVERYDAY",
+            parts_by_slot={"top": 123},
+            part_names={"top": "yfTop_Blouse_Red"},
+            config=cfg,
+            llm=DryRunLLMClient(),
+            cache=cache,
+        )
+        fp2, _a2, _o2 = await describe_sim_appearance(
+            sim_name="Bob",
+            outfit_category="EVERYDAY",
+            parts_by_slot={"top": 123},
+            part_names={"top": "yfTop_Blouse_Red"},
+            config=cfg,
+            llm=DryRunLLMClient(),
+            cache=cache,
+        )
+        assert fp1 == fp2
+        assert any(k.startswith("alice:") for k in cache)
+        assert any(k.startswith("bob:") for k in cache)
+
+        await describe_sim_appearance(
+            sim_name="Alice",
+            outfit_category="BATHING",
+            parts_by_slot={"top": 123},
+            part_names={"top": "yfTop_Blouse_Red"},
+            config=cfg,
+            llm=_CountingLLM(),
+            cache={},
+        )
+
+    asyncio.run(_run_app())
+    assert calls == []
+
+    # 5. Worldbook handles uid=None, order=None, and comma-separated key strings
+    wb = parse_worldbook_dict({
+        "name": "TestWB",
+        "entries": [{
+            "uid": None,
+            "order": None,
+            "key": "alpha, beta",
+            "keysecondary": "gamma, delta",
+            "content": "Lore text",
+        }],
+    })
+    assert len(wb.entries) == 1
+    assert wb.entries[0].uid == 0
+    assert wb.entries[0].order == 100
+    assert wb.entries[0].keys == ["alpha", "beta"]
+    assert wb.entries[0].secondary_keys == ["gamma", "delta"]
+
+    # 6. Leaving decision model restores sensible defaults and clears reasoning_effort
+    tier = TierModelConfig(
+        provider="nanogpt",
+        model="gpt-4o-mini",
+        max_tokens=1,
+        temperature=0.0,
+        timeout_s=10.0,
+        reasoning_effort="low",
+    )
+    apply_model_to_tier(
+        tier,
+        provider="nanogpt",
+        model="gpt-4o-mini",
+        tier_key="standard",
+        reasoning=False,
+        protocol="openai",
+    )
+    assert tier.max_tokens >= 64
+    assert tier.temperature > 0.0
+    assert tier.reasoning_effort == ""
+
+
 
 
 

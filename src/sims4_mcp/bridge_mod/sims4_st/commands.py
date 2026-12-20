@@ -20,7 +20,7 @@ def register_commands():
         rt = _get_runtime()
         active = services.active_sim_info()
         actor_id = int(active.sim_id) if active is not None else 0
-        target_id = rt.last_target_sim_id or actor_id
+        target_id = rt.last_target_sim_id
         rt.open_conversation(actor_id, target_id, rt.last_target_name or "Character")
 
     @sims4.commands.Command("st.ui", command_type=sims4.commands.CommandType.Live)

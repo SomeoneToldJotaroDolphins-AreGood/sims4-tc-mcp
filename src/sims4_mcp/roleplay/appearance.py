@@ -318,7 +318,8 @@ async def describe_sim_appearance(
         part_names=norm_part_names or None,
     )
 
-    cached = cache.get(fp)
+    cache_key = f"{sim_name.strip().lower()}:{fp}" if sim_name.strip() else fp
+    cached = cache.get(cache_key)
     if isinstance(cached, dict) and (cached.get("appearance") or cached.get("outfit")):
         return fp, str(cached.get("appearance") or ""), str(cached.get("outfit") or "")
 
@@ -362,7 +363,7 @@ async def describe_sim_appearance(
                 desc = _resolve_slot_phrase(slot, pid, lookup, norm_part_names)
                 if desc and desc != _NUDE_SENTINEL:
                     slot_lines.append(f"- {slot}: {desc}")
-            if slot_lines and not (norm_cat == "BATHING" and len([s for s in slot_lines if not s.startswith(("- hair:", "- eyes:", "- facial_hair:"))]) == 0):
+            if slot_lines and not det_outfit.startswith("undressed"):
                 from .llm_client import is_reasoning_model_id
 
                 tok_cap = 320 if is_reasoning_model_id(tier.model) else 256
@@ -404,7 +405,7 @@ async def describe_sim_appearance(
                 except Exception:  # noqa: BLE001 - deterministic summary keeps turns reliable
                     pass
 
-    cache[fp] = {
+    cache[cache_key] = {
         "appearance": full_summary,
         "outfit": outfit_summary,
         "outfit_category": norm_cat,

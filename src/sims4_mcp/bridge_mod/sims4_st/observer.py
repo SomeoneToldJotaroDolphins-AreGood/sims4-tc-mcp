@@ -529,11 +529,20 @@ class PlayerActionObserver(object):
                         aff_name = _safe_name(aff, "")
             except Exception:
                 pass
-            result = original_select(choice_self, choice_id, *args, **kwargs)
-            if sim_id and result:
+            if sim_id:
                 for obs in list(_ACTIVE_OBSERVERS):
                     try:
                         obs.record_pie_click(sim_id, aff_id, aff_name)
+                    except Exception:
+                        pass
+            result = original_select(choice_self, choice_id, *args, **kwargs)
+            if sim_id and not result:
+                for obs in list(_ACTIVE_OBSERVERS):
+                    try:
+                        if aff_id:
+                            obs._recent_pie_clicks.pop((sim_id, aff_id), None)
+                        if "picker" in str(aff_name or "").lower():
+                            obs._recent_pie_pickers.pop(sim_id, None)
                     except Exception:
                         pass
             return result
@@ -568,10 +577,9 @@ class PlayerActionObserver(object):
                     log_warn("PlayerActionObserver install deferred: {}".format(err_txt))
                 return False
 
-        _ACTIVE_OBSERVERS.add(self)
-        self._hooked_classes.add(interaction_cls)
-
         if interaction_cls in _ORIG_OBSERVER_METHODS:
+            _ACTIVE_OBSERVERS.add(self)
+            self._hooked_classes.add(interaction_cls)
             self._installed = True
             self._last_install_err = ""
             if use_live_choice_hook:
@@ -581,6 +589,9 @@ class PlayerActionObserver(object):
         original = getattr(interaction_cls, "_trigger_interaction_start_event", None)
         if original is None:
             return False
+
+        _ACTIVE_OBSERVERS.add(self)
+        self._hooked_classes.add(interaction_cls)
 
         def _wrapped_trigger_start(interaction_self, *args, **kwargs):
             result = original(interaction_self, *args, **kwargs)

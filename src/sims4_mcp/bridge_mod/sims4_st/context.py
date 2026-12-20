@@ -204,22 +204,42 @@ def _sim_aspiration_name(sim_info):
 def _sim_occult_name(sim_info):
     try:
         tracker = getattr(sim_info, "occult_tracker", None)
-        if tracker is None:
-            return ""
-        raw_types = None
-        if hasattr(tracker, "get_current_occult_types"):
+        # Prefer sim_info.occult_types bitmask / tracker.has_occult_type so occult Sims
+        # in human form (current_occult_types == HUMAN) are still recognized.
+        raw_mask = getattr(sim_info, "occult_types", None)
+        if raw_mask is None and tracker is not None:
+            raw_mask = getattr(tracker, "occult_types", None)
+        if raw_mask is None and tracker is not None and hasattr(tracker, "get_current_occult_types"):
             try:
-                raw_types = tracker.get_current_occult_types()
+                raw_mask = tracker.get_current_occult_types()
             except Exception:
-                raw_types = None
-        if not raw_types:
-            raw_types = getattr(tracker, "occult_types", None)
-        if not raw_types:
+                raw_mask = None
+        if raw_mask is None:
             return ""
-        if isinstance(raw_types, (set, list, tuple)):
-            iterable = list(raw_types)
+        try:
+            from sims.occult.occult_enums import OccultType
+            has_fn = getattr(tracker, "has_occult_type", None) if tracker is not None else None
+            for ot_name in ("VAMPIRE", "WITCH", "WEREWOLF", "MERMAID", "ALIEN", "FAIRY"):
+                ot = getattr(OccultType, ot_name, None)
+                if ot is None:
+                    continue
+                if callable(has_fn):
+                    try:
+                        if has_fn(ot):
+                            return _humanize_tuning_name(ot_name, strip_prefixes=("occulttype.", "occult_"))
+                    except Exception:
+                        pass
+                try:
+                    if int(raw_mask) & int(ot):
+                        return _humanize_tuning_name(ot_name, strip_prefixes=("occulttype.", "occult_"))
+                except (TypeError, ValueError):
+                    pass
+        except Exception:
+            pass
+        if isinstance(raw_mask, (set, list, tuple)):
+            iterable = list(raw_mask)
         else:
-            iterable = [raw_types]
+            iterable = [raw_mask]
         for ot in iterable:
             if ot is None:
                 continue

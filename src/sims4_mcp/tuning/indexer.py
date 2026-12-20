@@ -29,8 +29,8 @@ SIMS_NS = "http://www.nra3d.com/Sims"
 
 _HEX_RE = re.compile(r"^0x([0-9a-fA-F]{1,16})$")
 
-#: Tuning value/reference nodes — never indexed as tunings themselves.
-_VALUE_TAGS = frozenset({"T", "L", "V", "A", "U", "S"})
+#: Tuning value/reference/enum nodes — never indexed as tunings themselves.
+_VALUE_TAGS = frozenset({"T", "L", "V", "A", "U", "S", "E"})
 
 
 def _to_i64(val: int) -> int:
@@ -46,8 +46,14 @@ def _db_path() -> Path:
     return config.cache_dir() / "tuning_index.db"
 
 
-def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(_db_path())
+def _connect(readonly: bool = False) -> sqlite3.Connection:
+    db_file = _db_path()
+    if readonly:
+        conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True, timeout=10.0)
+        conn.execute("PRAGMA busy_timeout=5000")
+        return conn
+    conn = sqlite3.connect(db_file, timeout=10.0)
+    conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA temp_store=MEMORY")
@@ -137,18 +143,22 @@ def index_file(conn: sqlite3.Connection, path: Path) -> int:
         name = el.get("n") or ""
         skey = el.get("s") or ""
         type_id = fnv32(cls, high_bit=False)
+        existed = conn.execute(
+            "SELECT 1 FROM tuning WHERE instance = ?", (db_instance,)
+        ).fetchone() is not None
         conn.execute(
             "INSERT OR REPLACE INTO tuning"
             "(instance, name, string_key, class, type_id, path, mtime)"
             " VALUES (?,?,?,?,?,?,?)",
             (db_instance, name, skey, cls, type_id, str(path), mtime))
-        conn.execute("DELETE FROM tuning_fts WHERE instance = ?",
-                     (str(db_instance),))
+        if existed:
+            conn.execute("DELETE FROM tuning_fts WHERE instance = ?",
+                         (str(db_instance),))
+            conn.execute("DELETE FROM tuning_refs WHERE source=?", (db_instance,))
         conn.execute(
             "INSERT INTO tuning_fts(instance, name, class, path)"
             " VALUES (?,?,?,?)",
             (str(db_instance), name, cls, str(path)))
-        conn.execute("DELETE FROM tuning_refs WHERE source=?", (db_instance,))
         refs = _extract_refs(el, instance)
         conn.executemany(
             "INSERT INTO tuning_refs(source, target, field) VALUES (?,?,?)",
@@ -163,7 +173,7 @@ def build_index(force: bool = False) -> dict:
     if not root:
         return {"status": "unconfigured",
                 "hint": f"Set {_ENV_HINT} to extracted Maxis XML tuning dir"}
-    conn = _connect()
+    conn = _connect(readonly=False)
     conn.execute(
         "CREATE TABLE IF NOT EXISTS manifest (path TEXT PRIMARY KEY,"
         " mtime REAL)")
@@ -206,7 +216,7 @@ def index_status() -> dict:
     if not _db_path().exists():
         return {"indexed": False, "tunings": 0,
                 "source": str(root) if root else None}
-    conn = _connect()
+    conn = _connect(readonly=True)
     try:
         count = conn.execute("SELECT COUNT(*) FROM tuning").fetchone()[0]
     finally:
@@ -224,12 +234,14 @@ def _fts_query(query: str) -> str:
     tokens = [t for t in re.findall(r"[A-Za-z0-9_]+", query) if t]
     if not tokens:
         return query
-    return " ".join(tokens)
+    return " ".join(f'"{t}"' for t in tokens)
 
 
 def search(query: str, class_filter: str | None = None,
            limit: int = 20) -> list[dict]:
-    conn = _connect()
+    if not _db_path().exists():
+        return []
+    conn = _connect(readonly=True)
     try:
         q = _fts_query(query)
         sql = ("SELECT t.instance, t.name, t.class, t.path FROM tuning t "
@@ -265,8 +277,10 @@ def search(query: str, class_filter: str | None = None,
 
 
 def read_tuning(instance: int) -> dict | None:
+    if not _db_path().exists():
+        return None
     db_instance = _to_i64(instance)
-    conn = _connect()
+    conn = _connect(readonly=True)
     try:
         row = conn.execute(
             "SELECT path, name, class FROM tuning WHERE instance = ?",
@@ -287,8 +301,16 @@ def read_tuning(instance: int) -> dict | None:
 def dependency_graph(instance: int, direction: str = "both",
                      depth: int = 2) -> dict:
     """BFS over tuning_refs in the requested direction."""
+    if not _db_path().exists():
+        res: dict = {"root": {"instance": f"0x{_to_u64(instance):016X}",
+                              "name": None, "class": "Unknown"}}
+        if direction in ("outgoing", "both"):
+            res["depends_on"] = []
+        if direction in ("incoming", "both"):
+            res["depended_by"] = []
+        return res
     root_db = _to_i64(instance)
-    conn = _connect()
+    conn = _connect(readonly=True)
     try:
         def _label(i: int) -> dict:
             row = conn.execute(
@@ -305,15 +327,19 @@ def dependency_graph(instance: int, direction: str = "both",
             for _ in range(depth):
                 if not frontier:
                     break
-                ph = ",".join("?" * len(frontier))
-                if out:
-                    rows = conn.execute(
-                        f"SELECT source, target, field FROM tuning_refs "
-                        f"WHERE source IN ({ph})", tuple(frontier)).fetchall()
-                else:
-                    rows = conn.execute(
-                        f"SELECT source, target, field FROM tuning_refs "
-                        f"WHERE target IN ({ph})", tuple(frontier)).fetchall()
+                rows = []
+                frontier_list = list(frontier)
+                for start in range(0, len(frontier_list), 500):
+                    chunk = frontier_list[start:start + 500]
+                    ph = ",".join("?" * len(chunk))
+                    if out:
+                        rows.extend(conn.execute(
+                            f"SELECT source, target, field FROM tuning_refs "
+                            f"WHERE source IN ({ph})", tuple(chunk)).fetchall())
+                    else:
+                        rows.extend(conn.execute(
+                            f"SELECT source, target, field FROM tuning_refs "
+                            f"WHERE target IN ({ph})", tuple(chunk)).fetchall())
                 nxt = set()
                 for s, t, field in rows:
                     edges.append({"from": f"0x{_to_u64(s):016X}",

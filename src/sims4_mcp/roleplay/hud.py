@@ -1087,6 +1087,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             self._closed = False
             self._syncing_ui = False
             self._suppress_search = False
+            self._suppress_search_text: str | None = None
             self._active_sim_id: int | None = None
             self._preferred_target_sim_id: int | None = None
             self._user_picked_target: bool = False
@@ -1913,7 +1914,14 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             GLib.idle_add(_wrapper)
 
         def _spawn_worker(self, fn: Callable[[], None]) -> None:
-            threading.Thread(target=fn, daemon=True).start()
+            def _guarded() -> None:
+                try:
+                    fn()
+                except Exception as exc:  # noqa: BLE001
+                    err_msg = f"Background task failed: {type(exc).__name__}: {exc}"
+                    self._post_ui(lambda: self._append_system(err_msg))
+
+            threading.Thread(target=_guarded, daemon=True).start()
 
         def _on_react_btn_toggled(self, btn: Gtk.ToggleButton) -> None:
             if self._syncing_ui:
@@ -1954,9 +1962,14 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             def _work() -> None:
                 try:
                     res = self.client.poll_updates(after_seq=after_seq)
-                finally:
+                except Exception as exc:  # noqa: BLE001
+                    res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+                def _done() -> None:
                     self._events_polling = False
-                self._post_ui(lambda: self._on_events_polled(res))
+                    self._on_events_polled(res)
+
+                self._post_ui(_done)
 
             self._spawn_worker(_work)
 
@@ -1969,6 +1982,8 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
                 if latest_seq > self._last_event_seq:
                     self._last_event_seq = latest_seq
                 return
+            if latest_seq < self._last_event_seq:
+                self._last_event_seq = 0
             events = list(data.get("events") or [])
             for ev in events:
                 seq = int(ev.get("seq") or 0)
@@ -1985,13 +2000,15 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
                     self._show_thinking()
                     self._set_tracker_status_pill("Reacting…", "accent")
                 elif etype == "reaction_turn":
-                    self._clear_thinking()
+                    if not self._chat_in_flight:
+                        self._clear_thinking()
                     turn_payload = edata.get("turn") if isinstance(edata.get("turn"), dict) else None
                     if turn_payload is not None:
                         self._render_assistant_turn(turn_payload, str(edata.get("action_text") or ""))
                     self.refresh_scene()
                 elif etype == "reaction_error":
-                    self._clear_thinking()
+                    if not self._chat_in_flight:
+                        self._clear_thinking()
                     self._set_tracker_status_pill("Error", "error")
                     self._append_system(f"In-game reaction error: {edata.get('error', 'unknown')}")
             if latest_seq > self._last_event_seq:
@@ -2274,16 +2291,29 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
                     else:
                         row.set_label(f"{_TIER_LABELS.get(tk, tk)}: {sub}")
 
-        def _load_history(self) -> None:
+        def _clear_messages(self) -> None:
+            while True:
+                child = self.messages_box.get_first_child()
+                if child is None:
+                    break
+                self.messages_box.remove(child)
+            self._thinking_row = None
+
+        def _load_history(self, *, replace: bool = False) -> None:
             def _work() -> None:
                 res = self.client.history(limit=12)
-                self._post_ui(lambda: self._on_history(res))
+                self._post_ui(lambda: self._on_history(res, replace=replace))
 
             self._spawn_worker(_work)
 
-        def _on_history(self, data: dict[str, Any]) -> None:
+        def _on_history(self, data: dict[str, Any], *, replace: bool = False) -> None:
             if not data.get("ok"):
                 return
+            if replace:
+                self._clear_messages()
+                self._action_traces.clear()
+                self._turn_counter = 0
+                self._render_action_traces()
             hist_seq = data.get("latest_event_seq")
             if hist_seq is not None:
                 self._last_event_seq = max(self._last_event_seq, int(hist_seq))
@@ -2338,9 +2368,14 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             def _work() -> None:
                 try:
                     res = self.client.scene(radius=16.0)
-                finally:
+                except Exception as exc:  # noqa: BLE001
+                    res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+                def _done() -> None:
                     self._polling = False
-                self._post_ui(lambda: self._on_scene(res))
+                    self._on_scene(res)
+
+                self._post_ui(_done)
 
             self._spawn_worker(_work)
 
@@ -2477,8 +2512,19 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
                         if sid == desired:
                             sel_idx = i
                             break
-                self._target_items = new_items
-                self._set_dropdown_items(self.target_combo, [lbl for _sid, lbl in new_items], sel_idx)
+                if new_items != self._target_items:
+                    self._target_items = new_items
+                    self._set_dropdown_items(self.target_combo, [lbl for _sid, lbl in new_items], sel_idx)
+                elif int(self.target_combo.get_selected()) != sel_idx:
+                    prev_sync = self._syncing_ui
+                    self._syncing_ui = True
+                    try:
+                        self.target_combo.set_selected(sel_idx)
+                    finally:
+                        self._syncing_ui = prev_sync
+            elif self._target_items:
+                self._target_items = []
+                self._set_dropdown_items(self.target_combo, [], -1)
             self._last_scene_sims = sims
             self._refresh_tracker_live()
 
@@ -2500,12 +2546,15 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             actor_sim_id = self._active_sim_id
 
             def _work() -> None:
-                res = self.client.chat(
-                    text,
-                    actor_sim_id=actor_sim_id,
-                    target_sim_id=target_sim_id,
-                    card_id=card_id,
-                )
+                try:
+                    res = self.client.chat(
+                        text,
+                        actor_sim_id=actor_sim_id,
+                        target_sim_id=target_sim_id,
+                        card_id=card_id,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
                 self._post_ui(lambda: self._on_chat(res, text))
 
             self._spawn_worker(_work)
@@ -2580,7 +2629,17 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             if cid:
                 def _work() -> None:
                     res = self.client.assign_card(str(cid))
-                    self._post_ui(lambda: self._on_action(res, f"Card -> {cid}"))
+
+                    def _done() -> None:
+                        if res.get("ok"):
+                            self._preferred_target_sim_id = None
+                            self._user_picked_target = False
+                            self._on_action(res, f"Card -> {cid}")
+                            self._load_history(replace=True)
+                        else:
+                            self._on_action(res, f"Card -> {cid}")
+
+                    self._post_ui(_done)
 
                 self._spawn_worker(_work)
 
@@ -2664,15 +2723,16 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             elif cid and cid not in self._card_items:
                 self._card_items = list(self._card_items) + [cid]
                 self._set_dropdown_items(self.card_combo, self._card_items, len(self._card_items) - 1)
+            self._preferred_target_sim_id = None
             self._user_picked_target = False
             msg = f"Added character: {name} ({cid})"
             self._show_toast(msg)
             self._append_system(msg)
             self.refresh_scene()
-            self._load_history()
+            self._load_history(replace=True)
 
         def _on_spawn_done(self, res: dict[str, Any], ok_msg: str) -> None:
-            if res.get("sim_id"):
+            if res.get("sim_id") and res.get("ok") is not False:
                 self._preferred_target_sim_id = int(res["sim_id"])
                 self._user_picked_target = True
                 label = ok_msg
@@ -3017,7 +3077,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             self._spawn_worker(_work)
 
         def _on_action(self, res: dict[str, Any], ok_msg: str) -> None:
-            if res.get("ok") or res.get("spawned") or res.get("sim_id"):
+            if res.get("ok") or (res.get("spawned") and res.get("ok") is not False):
                 self._show_toast(ok_msg)
                 self._append_system(ok_msg)
                 self.refresh_scene()
@@ -3035,8 +3095,14 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
                 self._render_model_list()
 
         def _on_search_changed(self, _entry: Gtk.SearchEntry) -> None:
-            if not self._suppress_search:
-                self._render_model_list()
+            if self._suppress_search:
+                return
+            if self._suppress_search_text is not None:
+                if _entry.get_text() == self._suppress_search_text:
+                    self._suppress_search_text = None
+                    return
+                self._suppress_search_text = None
+            self._render_model_list()
 
         def _on_profile_dropdown_changed(self, _dd: Any, _pspec: Any) -> None:
             if self._syncing_ui:
@@ -3084,9 +3150,14 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             def _work() -> None:
                 try:
                     res = self.client.list_models(provider=prov, refresh=refresh)
-                finally:
+                except Exception as exc:  # noqa: BLE001
+                    res = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "models": []}
+
+                def _done() -> None:
                     self._loading_providers.discard(prov)
-                self._post_ui(lambda: self._on_models_loaded(prov, res))
+                    self._on_models_loaded(prov, res)
+
+                self._post_ui(_done)
 
             self._spawn_worker(_work)
 
@@ -3188,6 +3259,7 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
                 mid = str(self._filtered_models[idx].get("id") or "")
                 if mid:
                     self._suppress_search = True
+                    self._suppress_search_text = mid
                     try:
                         self.model_search_entry.set_text(mid)
                     finally:
@@ -3421,9 +3493,11 @@ def run_daemon_and_hud(
 
     t = threading.Thread(target=_thread_main, daemon=True)
     t.start()
-    ready_evt.wait(timeout=10.0)
+    started = ready_evt.wait(timeout=10.0)
     if err_holder:
         raise RuntimeError(f"Failed to start RoleplayDaemon: {err_holder[0]}") from err_holder[0]
+    if not started or "daemon" not in daemon_holder:
+        raise RuntimeError("Timed out waiting for RoleplayDaemon to start")
 
     daemon = daemon_holder["daemon"]
     client = HUDClient(

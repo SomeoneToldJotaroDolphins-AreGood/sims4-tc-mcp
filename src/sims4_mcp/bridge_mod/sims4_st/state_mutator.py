@@ -251,7 +251,9 @@ def _apply_buff_to_sim(sim_info, buff, duration_min=None):
     handle = None
     if hasattr(sim_info, "add_buff_from_op"):
         try:
-            handle = sim_info.add_buff_from_op(buff)
+            res = sim_info.add_buff_from_op(buff)
+            if isinstance(res, int) and not isinstance(res, bool):
+                handle = res
         except Exception:
             handle = None
     has_buff_fn = getattr(sim_info, "has_buff", None)
@@ -268,18 +270,17 @@ def _apply_buff_to_sim(sim_info, buff, duration_min=None):
             if callable(add_fn):
                 try:
                     res_handle = add_fn(buff)
-                    if res_handle is not None and not handle:
+                    if isinstance(res_handle, int) and not isinstance(res_handle, bool):
                         handle = res_handle
                 except Exception:
                     pass
-    if duration_min and handle:
-        _schedule_buff_removal(sim_info, handle, duration_min)
-    if callable(has_buff_fn):
-        return bool(has_buff_fn(buff))
-    return True
+    added_ok = bool(has_buff_fn(buff)) if callable(has_buff_fn) else True
+    if duration_min and added_ok:
+        _schedule_buff_removal(sim_info, handle, duration_min, buff=buff)
+    return added_ok
 
 
-def _schedule_buff_removal(owner_or_sim_id, buff_handle, minutes):
+def _schedule_buff_removal(owner_or_sim_id, buff_handle, minutes, buff=None):
     try:
         import weakref
         import alarms
@@ -295,10 +296,22 @@ def _schedule_buff_removal(owner_or_sim_id, buff_handle, minutes):
         if alarm_owner is None:
             return
 
+        valid_handle = (
+            buff_handle
+            if isinstance(buff_handle, int) and not isinstance(buff_handle, bool) and buff_handle > 0
+            else None
+        )
+        if valid_handle is None and buff is None:
+            return
+
         def _remove_cb(_handle):
             sinfo = services.sim_info_manager().get(sim_id)
-            if sinfo is not None:
-                sinfo.remove_buff(buff_handle)
+            if sinfo is None:
+                return
+            if valid_handle is not None and hasattr(sinfo, "remove_buff"):
+                sinfo.remove_buff(valid_handle)
+            elif buff is not None and hasattr(sinfo, "remove_buff_by_type"):
+                sinfo.remove_buff_by_type(buff)
 
         alarms.add_alarm(
             alarm_owner,
@@ -338,41 +351,60 @@ def mutate_game_state(params, autonomy_lock=None):
 
     # 1. Relationship tracks + has_met + bits + sentiments
     rel_deltas = params.get("relationship_deltas") or {}
-    if target_sim_id and (rel_deltas or params.get("add_rel_bits") or params.get("add_sentiments")):
+    adding_rel = bool(rel_deltas or params.get("add_rel_bits") or params.get("add_sentiments"))
+    removing_rel = bool(params.get("remove_rel_bits"))
+    if target_sim_id and (adding_rel or removing_rel):
         tid = int(target_sim_id)
         tracker = sim_info.relationship_tracker
         stat_mgr = services.get_instance_manager(Types.STATISTIC)
         bit_mgr = services.get_instance_manager(Types.RELATIONSHIP_BIT)
 
-        has_met_bit = bit_mgr.get(BIT_HAS_MET)
-        if has_met_bit is not None and not tracker.has_bit(tid, has_met_bit):
-            tracker.add_relationship_bit(tid, has_met_bit)
+        if adding_rel:
+            has_met_bit = bit_mgr.get(BIT_HAS_MET)
+            if has_met_bit is not None and not tracker.has_bit(tid, has_met_bit):
+                tracker.add_relationship_bit(tid, has_met_bit)
 
         for key, delta in rel_deltas.items():
-            if str(key).lower() == "friendship":
-                track_id = TRACK_FRIENDSHIP
-            elif str(key).lower() == "romance":
-                track_id = TRACK_ROMANCE
-            else:
-                track_id = int(key)
+            try:
+                if str(key).lower() == "friendship":
+                    track_id = TRACK_FRIENDSHIP
+                elif str(key).lower() == "romance":
+                    track_id = TRACK_ROMANCE
+                else:
+                    track_id = int(key)
+                delta_f = float(delta)
+            except (TypeError, ValueError):
+                continue
             track = stat_mgr.get(track_id)
             if track is not None:
-                tracker.add_relationship_score(tid, float(delta), track)
+                tracker.add_relationship_score(tid, delta_f, track)
                 applied["relationships"][str(key)] = round(float(tracker.get_relationship_score(tid, track) or 0.0), 1)
-                applied["relationship_deltas"][str(key)] = round(float(delta), 1)
+                applied["relationship_deltas"][str(key)] = round(delta_f, 1)
 
         for bid in params.get("add_rel_bits") or []:
-            bit = bit_mgr.get(int(bid))
+            try:
+                bit = bit_mgr.get(int(bid))
+            except (TypeError, ValueError):
+                continue
             if bit is not None:
                 tracker.add_relationship_bit(tid, bit)
         for bid in params.get("remove_rel_bits") or []:
-            bit = bit_mgr.get(int(bid))
+            try:
+                bit = bit_mgr.get(int(bid))
+            except (TypeError, ValueError):
+                continue
             if bit is not None:
                 tracker.remove_relationship_bit(tid, bit)
 
         for sent in params.get("add_sentiments") or []:
-            track = stat_mgr.get(int(sent.get("track_id") or 0))
-            val = float(sent.get("value") or 10.0)
+            if not isinstance(sent, dict):
+                continue
+            try:
+                track_id = int(sent.get("track_id") or 0)
+                val = float(sent.get("value") or 10.0)
+            except (TypeError, ValueError, AttributeError):
+                continue
+            track = stat_mgr.get(track_id)
             if track is not None:
                 tracker.add_relationship_score(tid, val, track)
                 if sent.get("bidirectional") and target_info is not None:
@@ -476,11 +508,13 @@ def mutate_game_state(params, autonomy_lock=None):
     # 5. Outfit switch
     if params.get("outfit_category"):
         try:
-            from sims.outfits.outfit_enums import OutfitCategory
-            cat = OutfitCategory[str(params["outfit_category"]).upper()]
+            cat, cat_name = _resolve_outfit_category_enum(params["outfit_category"])
+            if cat is None:
+                raise ValueError("unknown outfit category {}".format(params["outfit_category"]))
+            _ensure_categories_exist(sim_info, [cat])
             sim_info.set_current_outfit((cat, 0))
             sim_info.resend_current_outfit()
-            applied["outfit_category"] = cat.name
+            applied["outfit_category"] = getattr(cat, "name", cat_name)
         except Exception as exc:
             applied["outfit_error"] = str(exc)
 
@@ -1008,7 +1042,12 @@ def _apply_sim_appearance(sim_info, appearance):
             raw_gen = _decode_bytes_b64(appearance["genetic_data_b64"])
             if raw_gen:
                 gen = getattr(sim_info, "genetic_data", None)
-                if gen is not None and hasattr(gen, "MergeFromString"):
+                if gen is not None and hasattr(gen, "ParseFromString"):
+                    gen.ParseFromString(raw_gen)
+                    applied.append("genetic_data")
+                elif gen is not None and hasattr(gen, "MergeFromString"):
+                    if hasattr(gen, "Clear"):
+                        gen.Clear()
                     gen.MergeFromString(raw_gen)
                     applied.append("genetic_data")
                 else:
@@ -1439,6 +1478,7 @@ def _apply_slots_to_outfit_msg(target_outfit, cas_parts_by_slot, slot_map, clear
     full_bt = int(getattr(BodyType, "FULL_BODY", 5))
     if has_full_body:
         pairs = [item for item in pairs if item[1] not in (upper_bt, lower_bt)]
+        normalized = [item for item in normalized if item[1] not in (upper_bt, lower_bt)]
     elif has_top_or_bottom:
         pairs = [item for item in pairs if item[1] != full_bt]
 
@@ -1835,8 +1875,12 @@ def generate_sim_from_card(blueprint, autonomy_lock=None):
         return c_first == target_first.lower() and c_last == target_last.lower()
 
     sim_info = None
-    if mode == "edit_existing" and blueprint.get("target_sim_id"):
-        sim_info = sim_mgr.get(int(blueprint["target_sim_id"]))
+    if mode == "edit_existing":
+        tid = blueprint.get("target_sim_id")
+        if tid:
+            sim_info = sim_mgr.get(int(tid))
+        if sim_info is None:
+            return {"ok": False, "error": "unknown target_sim_id {}".format(tid)}
     elif mode == "spawn" and reuse_existing:
         if blueprint.get("target_sim_id"):
             cand = sim_mgr.get(int(blueprint["target_sim_id"]))

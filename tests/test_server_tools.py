@@ -197,3 +197,97 @@ def test_analyze_exception_tool(tmp_path):
 def test_config_resource():
     data = json.loads(server.config_resource())
     assert "cache_dir" in data
+
+
+def test_server_retail_stbl_filters_and_single_flight_jobs(tmp_path):
+    import threading
+    import zipfile
+    from sims4_mcp.dbpf.retail import (
+        COMPRESSION_DELETED,
+        RetailIndexEntry,
+        RetailResource,
+        build_retail_package,
+        build_retail_stbl_v5,
+    )
+    from sims4_mcp.models import TGI
+
+    # 1. extract_package_resource decodes retail STBL v5 inside retail DBPF
+    stbl_blob = build_retail_stbl_v5({0xCAFEBABE: "Retail String"})
+    retail_pkg = tmp_path / "retail_stbl.package"
+    retail_pkg.write_bytes(build_retail_package([
+        RetailResource(type=0x220557DA, group=0x80000000, instance=0x1, data=stbl_blob),
+    ]))
+    ext = server.extract_package_resource(
+        str(retail_pkg),
+        "0x220557DA-0x80000000-0x0000000000000001",
+    )
+    assert ext["found"] is True
+    assert ext["decoded"]["format"] == "STBL"
+    assert ext["decoded"]["version"] == 5
+    assert ext["decoded"]["strings"]["0xCAFEBABE"] == "Retail String"
+
+    # 2. inspect_package leading-zero hex type filter
+    proj = tmp_path / "proj"
+    (proj / "tuning").mkdir(parents=True)
+    (proj / "tuning" / "b.xml").write_text(
+        '<Buff xmlns="http://www.maxis.com/schema/xmlTuning" n="b_ok" s="b_ok"/>'
+    )
+    out_pkg = tmp_path / "out.package"
+    server.build_package(str(out_pkg), str(proj))
+    insp = server.inspect_package(str(out_pkg), resource_type="0x6017e896")
+    assert insp["matched_count"] >= 1
+    insp_leading = server.inspect_package(str(out_pkg), resource_type="0x03b33ddf")
+    assert insp_leading["matched_count"] == 0
+    # Verify leading-zero hex type filter matches a resource with 0x0... type ID
+    tuning_pkg = tmp_path / "leading_zero.package"
+    from sims4_mcp.dbpf.package import PackageEntry, build_package
+    tuning_pkg.write_bytes(build_package([
+        PackageEntry(TGI(type=0x03B33DDF, group=0, instance=1), b"<I n='x'/>"),
+    ]))
+    assert server.inspect_package(str(tuning_pkg), resource_type="0x03b33ddf")["matched_count"] == 1
+
+    # 3. inspect_retail_package rejects invalid filter cleanly & skips deleted entries
+    bad_filt = server.inspect_retail_package(str(retail_pkg), type_filter="not_a_number")
+    assert bad_filt["ok"] is False
+
+    from unittest.mock import patch
+    deleted_entry = RetailIndexEntry(
+        tgi=TGI(type=0x220557DA, group=0x80000000, instance=0x99),
+        position=96,
+        size=0,
+        size_decompressed=0,
+        compression=COMPRESSION_DELETED,
+        committed=1,
+    )
+    with patch.object(server, "_read_retail_index", return_value=[deleted_entry]):
+        r_insp = server.inspect_retail_package(str(retail_pkg))
+        assert r_insp["entries"] == []
+
+    # 4. _start_index_job single-flight guard
+    gate = threading.Event()
+    started = threading.Event()
+
+    def _slow_job():
+        started.set()
+        gate.wait(timeout=2.0)
+        return {"ok": True}
+
+    try:
+        j1 = server._start_index_job("test_single_flight", _slow_job)
+        assert j1["status"] == "started"
+        started.wait(timeout=1.0)
+        j2 = server._start_index_job("test_single_flight", _slow_job)
+        assert j2["status"] == "already_running"
+        assert j2["job_id"] == j1["job_id"]
+    finally:
+        gate.set()
+
+    # 5. validate_and_build_ts4script emits loader .pyc by default
+    src = tmp_path / "mod_src"
+    src.mkdir()
+    (src / "entry.py").write_text("X = 1\n", encoding="utf-8")
+    out_ts4 = tmp_path / "entry.ts4script"
+    built = server.validate_and_build_ts4script(str(src), str(out_ts4), module_name="entry")
+    assert built["compatible"] is True
+    with zipfile.ZipFile(out_ts4) as zf:
+        assert "entry_loader.pyc" in zf.namelist()

@@ -101,11 +101,21 @@ _RETRY_ACTION_RE = re.compile(
 )
 
 
+_OBJECT_HINT_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(w) for w in _OBJECT_HINT_WORDS) + r")s?\b",
+    re.IGNORECASE,
+)
+
+
 def _infer_object_hint(text: str) -> str | None:
     low = text.lower()
-    for obj in _OBJECT_HINT_WORDS:
-        if obj in low:
-            return obj
+    m_obj = _OBJECT_HINT_RE.search(low)
+    if m_obj:
+        matched = m_obj.group(0).lower()
+        for obj in _OBJECT_HINT_WORDS:
+            if matched == obj or matched == f"{obj}s":
+                return obj
+        return matched
     m = _WALK_TO_NOUN_RE.search(low)
     if m:
         noun = m.group(1).lower()

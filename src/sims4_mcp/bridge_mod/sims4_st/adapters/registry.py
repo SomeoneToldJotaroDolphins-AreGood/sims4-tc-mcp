@@ -13,13 +13,14 @@ class AdapterRegistry(object):
         self.refresh()
 
     def refresh(self):
-        self._active = {}
+        new_active = {}
         for adapter in self._candidates:
             try:
                 if adapter.is_available():
-                    self._active[adapter.name] = adapter
+                    new_active[adapter.name] = adapter
             except Exception:
                 continue
+        self._active = new_active
 
     def available_names(self):
         return sorted(self._active.keys())

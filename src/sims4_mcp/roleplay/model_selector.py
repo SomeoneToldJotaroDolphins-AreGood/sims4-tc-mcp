@@ -490,13 +490,25 @@ def apply_model_to_tier(
         tier_cfg.max_tokens = 1
         tier_cfg.timeout_s = min(max(tier_cfg.timeout_s, 10.0), 20.0)
         return
-    if (reasoning or is_reasoning_model_id(model)) and tier_key != "router":
+    if tier_cfg.max_tokens < 64:
+        from .config import _SENSIBLE_TIER_PARAMS
+
+        defaults = _SENSIBLE_TIER_PARAMS.get(tier_key, {})
+        tier_cfg.max_tokens = int(defaults.get("max_tokens") or 512)
+        if tier_cfg.temperature == 0.0 and defaults.get("temperature") is not None:
+            tier_cfg.temperature = float(defaults["temperature"])  # type: ignore[arg-type]
+        if defaults.get("timeout_s") is not None:
+            tier_cfg.timeout_s = float(defaults["timeout_s"])  # type: ignore[arg-type]
+    is_reasoning = bool(reasoning or is_reasoning_model_id(model))
+    if is_reasoning and tier_key != "router":
         min_tokens = {"standard": 2400, "premium": 3072}.get(tier_key, REASONING_MIN_MAX_TOKENS)
         min_timeout = {"standard": 75.0, "premium": 90.0}.get(tier_key, REASONING_MIN_TIMEOUT_S)
         tier_cfg.max_tokens = max(tier_cfg.max_tokens, min_tokens)
         tier_cfg.timeout_s = max(tier_cfg.timeout_s, min_timeout)
         if not tier_cfg.reasoning_effort:
             tier_cfg.reasoning_effort = "medium" if tier_key == "premium" else "low"
+    elif not is_reasoning:
+        tier_cfg.reasoning_effort = ""
 
 
 def _apply_chosen_model(tier_cfg: TierModelConfig, chosen: ModelOption, tier_key: str) -> None:

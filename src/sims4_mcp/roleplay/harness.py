@@ -284,9 +284,9 @@ _OUTFIT_CHANGE_VERB_RE = re.compile(
     r"\b(?:"
     r"change(?:d|s|ing)?\s+(?:into|to|(?:her|him|their|your|my)\s+(?:outfit|clothes)|out\s+of)"
     r"|put(?:s|ting)?\s+on"
-    r"|wear(?:s|ing)?"
+    r"|(?<!are\s)(?<!are\syou\s)(?<!you're\s)(?<!you\sare\s)(?<!is\s)(?<!is\sshe\s)(?<!is\she\s)(?<!was\s)(?<!while\s)(?<!look\s)(?<!looks\s)(?<!gorgeous\s)wear\b"
     r"|switch(?:es|ed|ing)?\s+(?:into|to)"
-    r"|dress(?:ed|es|ing)?\s+(?:in|up)"
+    r"|dress(?:ed|es|ing)?\s+up"
     r"|try(?:s|ied|ing)?\s+on"
     r"|restyle(?:d|s|ing)?"
     r"|makeover"
@@ -295,7 +295,7 @@ _OUTFIT_CHANGE_VERB_RE = re.compile(
     re.IGNORECASE,
 )
 _OUTFIT_PERSONA_ACTOR_RE = re.compile(
-    r"\b(?:i|i'm|i\s+will|i'll)\s+(?:change|put|wear|switch|dress|try)\b|\bmy\s+outfit\b|\bfor\s+me\b",
+    r"\b(?:i|i'm|i\s+am|i\s+will|i'll)\s+(?:change|changing|put|putting|wear|wearing|switch|switching|dress|dressing|try|trying)\b|\bmy\s+outfit\b|\bfor\s+me\b",
     re.IGNORECASE,
 )
 _OUTFIT_CATEGORY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -327,6 +327,15 @@ _OUTFIT_RESTYLE_RE = re.compile(
 )
 
 
+def _safe_int(val: Any, default: int | None = None) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
 def _detect_outfit_request(player_text: str) -> dict[str, Any] | None:
     """Detect explicit in-chat outfit switch or restyle requests.
 
@@ -335,6 +344,8 @@ def _detect_outfit_request(player_text: str) -> dict[str, Any] | None:
     """
     text = (player_text or "").strip()
     if not text:
+        return None
+    if re.search(r"\b(?:are\s+you|why\s+are\s+you|what\s+are\s+you|you\s+look\s+\w+)\s+(?:wearing|dressed\s+in)\b", text, re.IGNORECASE):
         return None
     if not _OUTFIT_CHANGE_VERB_RE.search(text):
         return None
@@ -1155,6 +1166,7 @@ class RoleplayHarness:
                 mode=str(args.get("mode") or "spawn"),
                 target_sim_id=args.get("target_sim_id"),
                 spawn_on_lot=bool(args.get("spawn_on_lot", True)),
+                home=self.home,
             )
             return await self.bridge.call_async("generate_sim_from_card", blueprint)
         return {"ok": False, "error": f"unknown tool {name!r}"}
@@ -1321,43 +1333,46 @@ class RoleplayHarness:
             entry = dict(raw_res) if isinstance(raw_res, dict) else {"status": str(raw_res)}
             req = requested_actions[idx] if idx < len(requested_actions) and isinstance(requested_actions[idx], dict) else {}
 
-            sid = entry.get("sim_id")
+            sid = _safe_int(entry.get("sim_id"))
             if sid is None and req.get("sim_id") is not None:
-                sid = req.get("sim_id")
-                entry["sim_id"] = int(sid)
+                sid = _safe_int(req.get("sim_id"))
+                if sid is not None:
+                    entry["sim_id"] = sid
             if sid is not None and not entry.get("sim_name"):
-                sname = names.get(int(sid))
+                sname = names.get(sid)
                 if sname:
                     entry["sim_name"] = sname
 
-            tsid = entry.get("target_sim_id")
+            tsid = _safe_int(entry.get("target_sim_id"))
             if tsid is None and req.get("target_sim_id") is not None:
-                tsid = req.get("target_sim_id")
-                entry["target_sim_id"] = int(tsid)
+                tsid = _safe_int(req.get("target_sim_id"))
+                if tsid is not None:
+                    entry["target_sim_id"] = tsid
             if tsid is not None and not entry.get("target_sim_name"):
-                tname = names.get(int(tsid))
+                tname = names.get(tsid)
                 if tname:
                     entry["target_sim_name"] = tname
 
             if not entry.get("intent") and req.get("intent"):
                 entry["intent"] = str(req["intent"])
 
-            req_aid = entry.get("requested_affordance_id")
+            req_aid = _safe_int(entry.get("requested_affordance_id"))
             if req_aid is None and req.get("affordance_id") is not None:
-                req_aid = req.get("affordance_id")
-                if entry.get("affordance_id") is None or int(entry.get("affordance_id") or 0) != int(req_aid):
-                    entry["requested_affordance_id"] = int(req_aid)
+                req_aid = _safe_int(req.get("affordance_id"))
+                eff_tmp = _safe_int(entry.get("affordance_id"))
+                if req_aid is not None and (eff_tmp is None or eff_tmp != req_aid):
+                    entry["requested_affordance_id"] = req_aid
             if req_aid is not None:
-                req_hit = lookup.get(int(req_aid))
+                req_hit = lookup.get(req_aid)
                 if req_hit:
                     if not entry.get("requested_affordance") and req_hit.get("name"):
                         entry["requested_affordance"] = str(req_hit["name"])
                     if not entry.get("requested_display_name") and req_hit.get("display_name"):
                         entry["requested_display_name"] = str(req_hit["display_name"])
 
-            eff_aid = entry.get("affordance_id")
+            eff_aid = _safe_int(entry.get("affordance_id"))
             if eff_aid is not None and not entry.get("affordance_display_name"):
-                eff_hit = lookup.get(int(eff_aid))
+                eff_hit = lookup.get(eff_aid)
                 if eff_hit and eff_hit.get("display_name"):
                     entry["affordance_display_name"] = str(eff_hit["display_name"])
                 elif entry.get("affordance"):
@@ -1388,21 +1403,23 @@ class RoleplayHarness:
         if buff_lookup:
             blookup.update({int(k): v for k, v in buff_lookup.items()})
 
-        sid = entry.get("sim_id")
+        sid = _safe_int(entry.get("sim_id"))
         if sid is None and req.get("sim_id") is not None:
-            sid = req.get("sim_id")
-            entry["sim_id"] = int(sid)
+            sid = _safe_int(req.get("sim_id"))
+            if sid is not None:
+                entry["sim_id"] = sid
         if sid is not None and not entry.get("sim_name"):
-            sname = names.get(int(sid))
+            sname = names.get(sid)
             if sname:
                 entry["sim_name"] = sname
 
-        tsid = entry.get("target_sim_id")
+        tsid = _safe_int(entry.get("target_sim_id"))
         if tsid is None and req.get("target_sim_id") is not None:
-            tsid = req.get("target_sim_id")
-            entry["target_sim_id"] = int(tsid)
+            tsid = _safe_int(req.get("target_sim_id"))
+            if tsid is not None:
+                entry["target_sim_id"] = tsid
         if tsid is not None and not entry.get("target_sim_name"):
-            tname = names.get(int(tsid))
+            tname = names.get(tsid)
             if tname:
                 entry["target_sim_name"] = tname
 
@@ -1495,7 +1512,7 @@ class RoleplayHarness:
                         filtered_acts = [
                             a
                             for a in (call_args.get("actions") or [])
-                            if int(a.get("sim_id") or 0) != int(exclude_actor_sim_id)
+                            if isinstance(a, dict) and (_safe_int(a.get("sim_id"), 0) or 0) != int(exclude_actor_sim_id)
                         ]
                         if not filtered_acts:
                             tool_out = {"ok": True, "results": [], "skipped": "excluded_actor"}
@@ -2090,7 +2107,9 @@ class RoleplayHarness:
                         **buff_options,
                     },
                 },
-                "character_buff": {
+            }
+            if has_partner:
+                questions["character_buff"] = {
                     "type": "choice",
                     "instructions": (
                         f"Pick a mood buff for {card.name} matching how they feel from this turn "
@@ -2100,8 +2119,7 @@ class RoleplayHarness:
                         "none": "No mood buff change",
                         **buff_options,
                     },
-                },
-            }
+                }
             if not character_only:
                 questions["persona_action"] = {
                     "type": "choice",
@@ -2216,6 +2234,7 @@ class RoleplayHarness:
             c_followup_intent = c_cue_intents[1] if len(c_cue_intents) >= 2 else ""
 
             chosen_actions: list[dict[str, Any]] = []
+            chosen_hits: list[dict[str, Any]] = []
             p_choice = answers.get("persona_action").choice if "persona_action" in answers else None
             if p_choice and p_choice in inter_by_key:
                 p_hit = inter_by_key[p_choice]
@@ -2232,6 +2251,7 @@ class RoleplayHarness:
                             intent=p_cue_intent or str(p_hit.get("display_name") or p_hit.get("name") or ""),
                         )
                     )
+                    chosen_hits.append(p_hit)
             c_choice = answers.get("character_action").choice if (has_partner and "character_action" in answers) else None
             if c_choice and c_choice in inter_by_key:
                 c_hit = inter_by_key[c_choice]
@@ -2244,6 +2264,7 @@ class RoleplayHarness:
                         intent=c_cue_intent or str(c_hit.get("display_name") or c_hit.get("name") or ""),
                     )
                 )
+                chosen_hits.append(c_hit)
 
             # De-conflict mutual simultaneous primary socials targeting each other in the same tick
             # (allow both Sims to walk toward/away from each other, and keep chained followups intact)
@@ -2263,8 +2284,10 @@ class RoleplayHarness:
                     and int(chosen_actions[1].get("affordance_id") or 0) != 13998
                 ):
                     chosen_actions = [chosen_actions[1]]
+                    chosen_hits = [chosen_hits[1]]
                 else:
                     chosen_actions = [chosen_actions[0]]
+                    chosen_hits = [chosen_hits[0]]
 
             # Append chained followup actions (insert_strategy="last", chained=True)
             pf_choice = answers.get("persona_followup_action").choice if "persona_followup_action" in answers else None
@@ -2284,6 +2307,7 @@ class RoleplayHarness:
                     pf_payload["insert_strategy"] = "last"
                     pf_payload["chained"] = True
                     chosen_actions.append(pf_payload)
+                    chosen_hits.append(pf_hit)
 
             cf_choice = answers.get("character_followup_action").choice if (has_partner and "character_followup_action" in answers) else None
             if cf_choice and cf_choice in inter_by_key and cf_choice != c_choice:
@@ -2298,28 +2322,36 @@ class RoleplayHarness:
                 cf_payload["insert_strategy"] = "last"
                 cf_payload["chained"] = True
                 chosen_actions.append(cf_payload)
+                chosen_hits.append(cf_hit)
 
-            chosen_actions = [
-                a for a in chosen_actions
+            filtered_pairs = [
+                (a, h) for a, h in zip(chosen_actions, chosen_hits)
                 if not (a.get("target_sim_id") is not None and int(a["target_sim_id"]) == int(a["sim_id"]))
                 and not (character_only and int(a.get("sim_id") or 0) == int(p_sim_id))
             ]
+            chosen_actions = [a for a, _ in filtered_pairs]
+            chosen_hits = [h for _, h in filtered_pairs]
 
             sim_names = self._build_scene_sim_names(scene, p_sim_id, c_sim_id, persona, card)
-            aff_lookup = {int(h["id"]): h for h in interactions if h.get("id") is not None}
+            aff_lookup = {int(h["id"]): h for h in chosen_hits if h.get("id") is not None}
             buff_lookup = {int(b["id"]): b for b in buffs if b.get("id") is not None}
 
             if chosen_actions:
                 act_out = await self._run_tool("execute_sim_actions", {"actions": chosen_actions})
                 raw_acts = act_out.get("results") or chosen_actions
-                actions_dispatched.extend(
-                    self._enrich_action_results(
-                        raw_acts,
-                        chosen_actions,
-                        sim_names=sim_names,
-                        aff_lookup=aff_lookup,
-                    )
+                enriched_acts = self._enrich_action_results(
+                    raw_acts,
+                    chosen_actions,
+                    sim_names=sim_names,
+                    aff_lookup=aff_lookup,
                 )
+                # Preserve exact chosen hit display name when multiple choices share an affordance ID (e.g. 14410)
+                for idx_a, (ea, hit_a) in enumerate(zip(enriched_acts, chosen_hits)):
+                    if hit_a.get("display_name") and int(ea.get("affordance_id") or 0) == int(hit_a.get("id") or -1):
+                        ea["affordance_display_name"] = str(hit_a["display_name"])
+                    if hit_a.get("name") and int(ea.get("affordance_id") or 0) == int(hit_a.get("id") or -1):
+                        ea.setdefault("requested_affordance", str(hit_a["name"]))
+                actions_dispatched.extend(enriched_acts)
 
             f_map = {"down": -4, "none": 0, "up_small": 3, "up_large": 7}
             r_map = {"down": -4, "none": 0, "up_small": 4, "up_large": 9}
@@ -2334,12 +2366,12 @@ class RoleplayHarness:
             if has_partner and r_val:
                 rel_deltas["romance"] = r_val
 
-            b_choice = answers.get("character_buff").choice if "character_buff" in answers else None
+            b_choice = answers.get("character_buff").choice if (has_partner and "character_buff" in answers) else None
             c_buff_hit = buff_by_key.get(b_choice) if b_choice else None
             add_buffs = [int(c_buff_hit["id"])] if c_buff_hit is not None else []
             c_mood = _infer_mood_from_buff_hit(c_buff_hit) if c_buff_hit is not None else ""
 
-            if rel_deltas or add_buffs or c_mood:
+            if has_partner and (rel_deltas or add_buffs or c_mood):
                 mut_args: dict[str, Any] = {
                     "sim_id": c_sim_id,
                     "target_sim_id": p_sim_id,
@@ -2657,7 +2689,11 @@ class RoleplayHarness:
         if not history and c_first.strip():
             system_parts.append(f"[Opening Beat]\n{c_first.strip()}")
         if wb_entries:
-            wb_text = "\n".join(f"- {e.comment or 'Lore'}: {e.content}" for e in wb_entries)
+            wb_text = "\n".join(
+                f"- {_expand_macros(e.comment or 'Lore', card.name, persona.name, extra_macros=extra_macros)}: "
+                f"{_expand_macros(e.content, card.name, persona.name, extra_macros=extra_macros)}"
+                for e in wb_entries
+            )
             system_parts.append(f"[Active Worldbook Lore]\n{wb_text}")
         if mem.rolling_summary:
             system_parts.append(f"[Memory Summary]\n{mem.rolling_summary}")
@@ -2808,8 +2844,10 @@ class RoleplayHarness:
                                 "EVERYDAY",
                                 new_parts,
                                 style_note=str(outfit_req["style_prompt"]),
+                                physique=str((gen_res.get("summary") or {}).get("physique") or saved_look.get("physique") or ""),
                             )
-                            mem.appearance_cache[new_fp] = {
+                            cache_key = f"{card.name.strip().lower()}:{new_fp}" if card.name.strip() else new_fp
+                            mem.appearance_cache[cache_key] = {
                                 "appearance": new_app,
                                 "outfit": new_outfit,
                                 "outfit_category": "EVERYDAY",

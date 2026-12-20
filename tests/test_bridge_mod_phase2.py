@@ -4981,6 +4981,156 @@ def test_context_outfit_bathing_no_everyday_fallback_and_part_names(monkeypatch)
     }
 
 
+def test_bridge_regression_fixes(monkeypatch):
+    import enum
+    import sys
+    import types
+
+    from sims4_mcp.bridge_mod.sims4_st import context as ctx_mod
+    from sims4_mcp.bridge_mod.sims4_st import executor as exec_mod
+    from sims4_mcp.bridge_mod.sims4_st import state_mutator as mut_mod
+    from sims4_mcp.bridge_mod.sims4_st.ui.native_dialogs import escape_scaleform_text
+
+    # 1. escape_scaleform_text is idempotent
+    once = escape_scaleform_text("a < b & c > d")
+    assert once == "a &lt; b &amp; c &gt; d"
+    assert escape_scaleform_text(once) == once
+
+    # 2. PendingMixerQueue keeps multiple mixers per Sim in FIFO order
+    dispatched = []
+    aff_map = {5001: types.SimpleNamespace(guid64=5001), 5002: types.SimpleNamespace(guid64=5002)}
+    sim_obj_101 = object()
+    sim_obj_202 = object()
+    sim_info_map = {
+        101: types.SimpleNamespace(get_sim_instance=lambda: sim_obj_101),
+        202: types.SimpleNamespace(get_sim_instance=lambda: sim_obj_202),
+    }
+    fake_types = types.SimpleNamespace(INTERACTION=1)
+    fake_res_mod = types.ModuleType("sims4.resources")
+    fake_res_mod.Types = fake_types
+    fake_sims4_mod = types.ModuleType("sims4")
+    fake_sims4_mod.resources = fake_res_mod
+    fake_pmq_services = types.SimpleNamespace(
+        sim_info_manager=lambda: sim_info_map,
+        get_instance_manager=lambda _t: aff_map,
+    )
+    monkeypatch.setitem(sys.modules, "sims4", fake_sims4_mod)
+    monkeypatch.setitem(sys.modules, "sims4.resources", fake_res_mod)
+    monkeypatch.setitem(sys.modules, "services", fake_pmq_services)
+    monkeypatch.setattr(exec_mod, "_find_host_social_si", lambda _s, _t, require_running=True: object())
+    monkeypatch.setattr(exec_mod, "_make_context", lambda *_a, **_kw: object())
+    monkeypatch.setattr(
+        exec_mod,
+        "_push_mixer_on_host",
+        lambda _host, aff, _target, _ctx, allow_force_execute=False: (dispatched.append(aff.guid64) or True, ""),
+    )
+    import time
+    pmq = exec_mod.PendingMixerQueue(poll_interval_s=0.0)
+    pmq.enqueue(101, 202, 5001)
+    pmq.enqueue(101, 202, 5002)
+    assert pmq.pending_count() == 2
+    t_ready = time.monotonic() + 1.0
+    pmq.tick(now=t_ready)
+    pmq.tick(now=t_ready)
+    assert dispatched == [5001, 5002]
+    assert pmq.pending_count() == 0
+
+    # 3. _ensure_visit_situation does not adopt pre-existing game situations
+    destroyed = []
+    pre_sit = type("PartySituation", (), {"id": 777})()
+    fake_sit_mgr = types.SimpleNamespace(
+        _leave_situation_id=999,
+        get_situations_sim_is_in=lambda _sim: [pre_sit],
+        remove_sim_from_situation=lambda _sim, _sid: None,
+        destroy_situation_by_id=lambda sid: destroyed.append(sid),
+        create_situation=lambda *_a, **_kw: 888,
+    )
+    fake_services = types.SimpleNamespace(get_zone_situation_manager=lambda: fake_sit_mgr)
+    monkeypatch.setitem(sys.modules, "services", fake_services)
+    monkeypatch.setattr(exec_mod, "_is_npc_sim_info", lambda _si: True)
+    monkeypatch.setattr(exec_mod, "_cancel_leave_interactions", lambda _sim: None)
+    fake_sim_info = types.SimpleNamespace(get_sim_instance=lambda: object())
+    assert exec_mod._ensure_visit_situation(fake_sim_info, tracked_situation_id=None) is None
+    assert destroyed == []
+
+    # 4. mutate_game_state supports remove_rel_bits & edit_existing rejects missing Sim
+    class _FakeRelTracker:
+        def __init__(self):
+            self.removed = []
+
+        def remove_relationship_bit(self, target_id, bit_obj):
+            self.removed.append((target_id, bit_obj))
+
+    rel_tracker = _FakeRelTracker()
+    sim_info = types.SimpleNamespace(
+        sim_id=101,
+        full_name="Test Sim",
+        relationship_tracker=rel_tracker,
+    )
+    bit_obj = object()
+    mut_types = types.SimpleNamespace(STATISTIC=1, RELATIONSHIP_BIT=2, BUFF=3, TRAIT=4, MOOD=5)
+    mut_res_mod = types.ModuleType("sims4.resources")
+    mut_res_mod.Types = mut_types
+    mut_sims4_mod = types.ModuleType("sims4")
+    mut_sims4_mod.resources = mut_res_mod
+    mut_services = types.SimpleNamespace(
+        sim_info_manager=lambda: {101: sim_info},
+        get_instance_manager=lambda t: {4567: bit_obj} if t == mut_types.RELATIONSHIP_BIT else {},
+        active_sim_info=lambda: sim_info,
+    )
+    monkeypatch.setitem(sys.modules, "sims4", mut_sims4_mod)
+    monkeypatch.setitem(sys.modules, "sims4.resources", mut_res_mod)
+    monkeypatch.setitem(sys.modules, "services", mut_services)
+    res_mut = mut_mod.mutate_game_state({
+        "sim_id": 101,
+        "target_sim_id": 202,
+        "remove_rel_bits": [4567],
+    })
+    assert res_mut["applied"] is True
+    assert rel_tracker.removed == [(202, bit_obj)]
+
+    class _Age(enum.IntEnum):
+        TODDLER = 2
+        CHILD = 4
+        TEEN = 8
+        YOUNGADULT = 16
+        ADULT = 32
+        ELDER = 64
+
+    class _Gender(enum.IntEnum):
+        MALE = 4096
+        FEMALE = 8192
+
+    fake_sims_pkg = types.ModuleType("sims")
+    fake_sit_mod = types.ModuleType("sims.sim_info_types")
+    fake_sit_mod.Age = _Age
+    fake_sit_mod.Gender = _Gender
+    fake_spawner_mod = types.ModuleType("sims.sim_spawner")
+    fake_spawner_mod.SimCreator = object
+    fake_spawner_mod.SimSpawner = object
+    monkeypatch.setitem(sys.modules, "sims", fake_sims_pkg)
+    monkeypatch.setitem(sys.modules, "sims.sim_info_types", fake_sit_mod)
+    monkeypatch.setitem(sys.modules, "sims.sim_spawner", fake_spawner_mod)
+    edit_res = mut_mod.generate_sim_from_card({"mode": "edit_existing", "sim_id": 999999})
+    assert edit_res["ok"] is False
+
+    # 5. _sim_occult_name checks occult_types bitmask / tracker
+    class _OccultType(enum.IntEnum):
+        HUMAN = 1
+        VAMPIRE = 2
+
+    fake_occult_mod = types.ModuleType("sims.occult.occult_enums")
+    fake_occult_mod.OccultType = _OccultType
+    monkeypatch.setitem(sys.modules, "sims.occult.occult_enums", fake_occult_mod)
+    vamp_info = types.SimpleNamespace(occult_types=int(_OccultType.VAMPIRE), occult_tracker=None)
+    assert ctx_mod._sim_occult_name(vamp_info) == "Vampire"
+    tracker_info = types.SimpleNamespace(
+        occult_types=0,
+        occult_tracker=types.SimpleNamespace(has_occult_type=lambda ot: ot == _OccultType.VAMPIRE),
+    )
+    assert ctx_mod._sim_occult_name(tracker_info) == "Vampire"
+
+
 
 
 

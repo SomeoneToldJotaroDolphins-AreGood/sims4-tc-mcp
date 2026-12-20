@@ -172,18 +172,19 @@ def build_persona_from_scene_sim(
         try:
             from ..tuning import catalog
 
+            raw_tids = [tid for tid in (sim_entry.get("traits") or []) if isinstance(tid, (int, str))]
+            lookup = catalog.lookup_items_by_ids(raw_tids, kind="trait")
             resolved_names: list[str] = []
-            for tid in sim_entry.get("traits") or []:
-                if not isinstance(tid, (int, str)):
+            for tid in raw_tids:
+                try:
+                    tid_int = int(tid)
+                except (TypeError, ValueError):
                     continue
-                res = catalog.search_catalog(str(tid), kind="trait", limit=1)
-                hits = res.get("results") or []
-                if hits:
-                    hit = hits[0]
-                    if str(hit.get("id")) == str(tid):
-                        dname = str(hit.get("display_name") or hit.get("name") or "").strip()
-                        if dname and dname not in resolved_names:
-                            resolved_names.append(dname)
+                hit = lookup.get(tid_int)
+                if isinstance(hit, dict):
+                    dname = str(hit.get("display_name") or hit.get("name") or "").strip()
+                    if dname and dname not in resolved_names:
+                        resolved_names.append(dname)
             traits = resolved_names
         except Exception:  # noqa: BLE001
             traits = []
@@ -293,7 +294,7 @@ def load_character_card(path: Path) -> CharacterCard:
     else:
         raw = json.loads(path.read_text(encoding="utf-8"))
 
-    data = raw.get("data", raw) if isinstance(raw, dict) else {}
+    data = raw.get("data") if isinstance(raw, dict) and isinstance(raw.get("data"), dict) else (raw if isinstance(raw, dict) else {})
     sidecar = _load_sidecar(path)
     return CharacterCard(
         card_id=path.stem,
@@ -326,7 +327,10 @@ def find_character_card(card_id: str, home: Path | str | None = None) -> Charact
             return load_character_card(candidate)
     # Match by card name case-insensitively
     for p in list_character_paths(home):
-        card = load_character_card(p)
+        try:
+            card = load_character_card(p)
+        except (ValueError, KeyError, OSError, json.JSONDecodeError, tomllib.TOMLDecodeError):
+            continue
         if card.card_id.lower() == card_id.lower() or card.name.lower() == card_id.lower():
             return card
     raise FileNotFoundError(f"Character card {card_id!r} not found under {root}")
@@ -346,7 +350,13 @@ def list_character_paths(home: Path | str | None = None) -> list[Path]:
 
 
 def list_characters(home: Path | str | None = None) -> list[CharacterCard]:
-    return [load_character_card(p) for p in list_character_paths(home)]
+    out: list[CharacterCard] = []
+    for p in list_character_paths(home):
+        try:
+            out.append(load_character_card(p))
+        except (ValueError, KeyError, OSError, json.JSONDecodeError, tomllib.TOMLDecodeError):
+            continue
+    return out
 
 
 def _sanitize_card_id(raw: str) -> str:
@@ -698,12 +708,33 @@ def update_character_look(
     outfit_summary: str | None = None,
     style_note: str | None = None,
     replace: bool = False,
+    preserve_identity: bool = False,
     home: Path | str | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     """Merge (or replace) human-editable CAS look fields into ``<card_id>.sims4.look.json``."""
     from . import facial
 
-    current = {} if replace else dict(load_character_look(card, home) or {})
+    _identity_keys = (
+        "facial_attributes_b64",
+        "facial_sliders",
+        "genetic_data_b64",
+        "voice_pitch",
+        "voice_actor",
+        "voice_effect",
+        "tray_preset_id",
+        "source_sim_id",
+        "source_name",
+        "outfit_count",
+    )
+    loaded = load_character_look(card, home) or {}
+    if replace:
+        current = (
+            {k: loaded[k] for k in _identity_keys if k in loaded}
+            if preserve_identity
+            else {}
+        )
+    else:
+        current = dict(loaded)
 
     if appearance:
         for key, val in appearance.items():
@@ -718,7 +749,7 @@ def update_character_look(
     if cas_parts_by_slot is not None:
         patch_slots = _normalize_slot_map(cas_parts_by_slot)
         if replace:
-            existing_everyday = dict(patch_slots)
+            existing_everyday = {k: v for k, v in patch_slots.items() if v is not None}
         else:
             for slot, pid in patch_slots.items():
                 if pid is None:
@@ -733,6 +764,8 @@ def update_character_look(
         # Keep EVERYDAY in outfits_by_category synchronized
         if existing_everyday:
             existing_by_cat["EVERYDAY"] = dict(existing_everyday)
+        else:
+            existing_by_cat.pop("EVERYDAY", None)
 
     if outfits_by_category is not None:
         patch_outfits = _normalize_outfits_map(outfits_by_category)
@@ -759,13 +792,13 @@ def update_character_look(
 
     if existing_everyday:
         current["cas_parts_by_slot"] = existing_everyday
-    elif replace and cas_parts_by_slot is not None:
+    elif cas_parts_by_slot is not None or (outfits_by_category is not None and "EVERYDAY" in _normalize_outfits_map(outfits_by_category)):
         current.pop("cas_parts_by_slot", None)
 
     if existing_by_cat:
         current["outfits_by_category"] = existing_by_cat
         current["outfit_count"] = max(int(current.get("outfit_count") or 0), len(existing_by_cat))
-    elif replace and outfits_by_category is not None:
+    elif outfits_by_category is not None or cas_parts_by_slot is not None:
         current.pop("outfits_by_category", None)
 
     if facial_sliders is not None:
@@ -844,11 +877,15 @@ def list_personas(home: Path | str | None = None) -> list[PersonaProfile]:
     root = resolve_home(home) / "personas"
     if not root.is_dir():
         return []
-    return [
-        load_persona(p)
-        for p in sorted(root.iterdir())
-        if p.is_file() and p.suffix.lower() in (".toml", ".json")
-    ]
+    out: list[PersonaProfile] = []
+    for p in sorted(root.iterdir()):
+        if not (p.is_file() and p.suffix.lower() in (".toml", ".json")):
+            continue
+        try:
+            out.append(load_persona(p))
+        except (ValueError, KeyError, OSError, json.JSONDecodeError, tomllib.TOMLDecodeError):
+            continue
+    return out
 
 
 def _age_gender_mask(age: str, gender: str) -> int:

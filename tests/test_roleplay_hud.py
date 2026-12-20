@@ -1765,5 +1765,67 @@ def test_daemon_game_action_reaction_poll_toggle_and_coalesce(tmp_path):
     asyncio.run(_run())
 
 
+def test_hud_error_handling_restart_seq_and_empty_scene(gtk_offscreen):
+    pump = gtk_offscreen
+
+    class _RegClient:
+        def history(self, *, limit: int = 12) -> dict:
+            return {"ok": True, "turns": []}
+
+        def scene(self, *, radius: float = 16.0) -> dict:
+            return {"ok": True, "connected": True, "scene": {"sims": [], "lot": {}}}
+
+    _app, win = _build_hud_app_and_window(_RegClient())  # type: ignore[arg-type]
+    try:
+        pump()
+
+        # 1. _on_action / _on_spawn_done treat ok=False with sim_id as failure
+        before_pref = win._preferred_target_sim_id
+        win._on_spawn_done({"ok": False, "sim_id": 2001, "error": "boom"}, "Spawned")
+        assert win._preferred_target_sim_id == before_pref
+        win._on_action({"ok": False, "sim_id": 2001, "error": "boom"}, "Should fail")
+
+        # 2. _on_events_polled recovers after daemon restart and preserves active chat thinking row
+        win._event_seq_initialized = True
+        win._last_event_seq = 50
+        win._chat_in_flight = True
+        win._show_thinking()
+        assert win._thinking_row is not None
+        win._on_events_polled({
+            "ok": True,
+            "latest_seq": 2,
+            "events": [{
+                "seq": 2,
+                "type": "reaction_error",
+                "data": {"error": "temp"},
+            }],
+        })
+        assert win._last_event_seq == 2
+        assert win._thinking_row is not None  # preserved while _chat_in_flight=True
+        win._chat_in_flight = False
+        win._clear_thinking()
+
+        # 3. _on_scene clears target_combo when sims becomes empty
+        win._on_scene({
+            "ok": True,
+            "connected": True,
+            "scene": {
+                "lot": {"name": "Home"},
+                "sims": [{"sim_id": 101, "name": "Alice", "is_active": True}],
+            },
+        })
+        assert win.target_combo.get_model().get_n_items() == 1
+        win._on_scene({
+            "ok": True,
+            "connected": True,
+            "scene": {"lot": {"name": "Home"}, "sims": []},
+        })
+        assert win._target_items == []
+        assert win.target_combo.get_model().get_n_items() == 0
+    finally:
+        win.close()
+        pump()
+
+
 
 

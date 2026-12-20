@@ -388,10 +388,12 @@ def _ensure_visit_situation(sim_info, tracked_situation_id=None):
                         if tracked_situation_id is not None and sid == tracked_situation_id:
                             existing_keep_id = sid
                         elif existing_keep_id is None:
-                            existing_keep_id = sid
+                            # Do NOT adopt pre-existing game situations (Date, Wedding, Party, staff)
+                            # into tracked_situation_id, or unlock_sim() would destroy them.
+                            existing_keep_id = -1
 
         if existing_keep_id is not None:
-            return existing_keep_id
+            return tracked_situation_id if existing_keep_id == -1 else existing_keep_id
 
         if tracked_situation_id is not None and hasattr(sit_mgr, "get"):
             try:
@@ -989,7 +991,9 @@ class SceneAutonomyLock(object):
         _install_autonomy_component_hooks()
         if sid in self._locks:
             _, prev_state, frozen = self._locks[sid]
-            self._suppress_sim_autonomy_runtime(sid, capture_prev=False)
+            captured = self._suppress_sim_autonomy_runtime(sid, capture_prev=(prev_state is None))
+            if prev_state is None and captured is not None:
+                prev_state = captured
             updated_frozen = self._apply_need_protection(sid, frozen)
             self._locks[sid] = (expire, prev_state, updated_frozen)
             self._ensure_npc_stay(sid)
@@ -1057,7 +1061,13 @@ class SceneAutonomyLock(object):
             self._last_autonomy_sweep_ts = now_ts
             locked_ids = set(self._locks.keys())
             for sid in list(locked_ids):
-                self._suppress_sim_autonomy_runtime(sid, capture_prev=False)
+                entry = self._locks.get(sid)
+                if entry is not None and entry[1] is None:
+                    captured = self._suppress_sim_autonomy_runtime(sid, capture_prev=True)
+                    if captured is not None:
+                        self._locks[sid] = (entry[0], captured, entry[2])
+                else:
+                    self._suppress_sim_autonomy_runtime(sid, capture_prev=False)
                 try:
                     sim = self._sim_instance(sid)
                     if sim is not None:
@@ -2163,7 +2173,7 @@ class PendingMixerQueue(object):
     """Defers social mixers until sim_Chat is actively running on the Sim."""
 
     def __init__(self, poll_interval_s=0.25, on_dispatched=None):
-        self._pending = {}  # sim_id -> entry dict
+        self._pending = {}  # sim_id -> list of entry dicts (FIFO)
         self._poll_interval_s = float(poll_interval_s)
         self._on_dispatched = on_dispatched
 
@@ -2180,7 +2190,7 @@ class PendingMixerQueue(object):
     ):
         now_ts = time.monotonic()
         sid = int(sim_id)
-        self._pending[sid] = {
+        entry = {
             "sim_id": sid,
             "target_sim_id": int(target_sim_id),
             "affordance_id": int(affordance_id or 0),
@@ -2192,12 +2202,20 @@ class PendingMixerQueue(object):
             "next_try_ts": now_ts + 0.15,
             "attempts": 0,
         }
+        queue_list = self._pending.get(sid)
+        if not isinstance(queue_list, list):
+            queue_list = []
+            self._pending[sid] = queue_list
+        queue_list.append(entry)
 
     def clear(self):
         self._pending.clear()
 
     def pending_count(self):
-        return len(self._pending)
+        total = 0
+        for q in self._pending.values():
+            total += len(q) if isinstance(q, list) else 1
+        return total
 
     def tick(self, now=None):
         if not self._pending:
@@ -2214,9 +2232,15 @@ class PendingMixerQueue(object):
             return 0
 
         dispatched = 0
-        for sid, entry in list(self._pending.items()):
-            if now_ts >= entry["expire_ts"]:
+        for sid, queue_list in list(self._pending.items()):
+            if not isinstance(queue_list, list) or not queue_list:
                 self._pending.pop(sid, None)
+                continue
+            entry = queue_list[0]
+            if now_ts >= entry["expire_ts"]:
+                queue_list.pop(0)
+                if not queue_list:
+                    self._pending.pop(sid, None)
                 log_warn(
                     "pending_mixer_expired sim={} target={} aff={} intent={}".format(
                         entry["sim_id"],
@@ -2353,7 +2377,9 @@ class PendingMixerQueue(object):
                         break
 
             if pushed:
-                self._pending.pop(sid, None)
+                queue_list.pop(0)
+                if not queue_list:
+                    self._pending.pop(sid, None)
                 dispatched += 1
                 disp_gid = int(getattr(actual_aff, "guid64", 0) or entry["affordance_id"])
                 disp_name = str(getattr(actual_aff, "__name__", "") or "")
@@ -2375,7 +2401,9 @@ class PendingMixerQueue(object):
             else:
                 entry["attempts"] += 1
                 if entry["attempts"] >= 12:
-                    self._pending.pop(sid, None)
+                    queue_list.pop(0)
+                    if not queue_list:
+                        self._pending.pop(sid, None)
                     log_warn(
                         "pending_mixer_exhausted sim={} target={} aff={} intent={}".format(
                             entry["sim_id"],
@@ -2497,12 +2525,12 @@ def _candidate_targets(target, affordance, claimed_parts=None, sim=None):
     adj_preferred = []
     preferred = []
     nap_or_other_free = []
-    enabled_count = 0
+    enabled_parts = []
     for p in parts:
         is_dis = getattr(p, "is_disabled", None)
         if callable(is_dis) and is_dis():
             continue
-        enabled_count += 1
+        enabled_parts.append(p)
         pid = id(p)
         if pid in busy_ids:
             continue
@@ -2530,8 +2558,10 @@ def _candidate_targets(target, affordance, claimed_parts=None, sim=None):
 
     if not busy_ids:
         return [target]
-    if enabled_count == 1 and not (claimed_parts and id(parts[0]) in claimed_parts):
-        return [target]
+    if len(enabled_parts) == 1:
+        only_id = id(enabled_parts[0])
+        if only_id not in busy_ids and not (claimed_parts and only_id in claimed_parts):
+            return [target]
     return []
 
 
@@ -2900,6 +2930,15 @@ def _ensure_has_met(sim_info, target_sim_info):
         pass
 
 
+def _safe_int(val, default=0):
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
 def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers=None):
     """Dispatch resolved Tuning IDs to Persona and/or Character Sim(s) on the main thread."""
     import services
@@ -2916,7 +2955,7 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
     sims_with_followup = set()
     seen_sim_ids = set()
     for act in actions or []:
-        sid_f = int(act.get("sim_id") or 0)
+        sid_f = _safe_int(act.get("sim_id")) if isinstance(act, dict) else 0
         if not sid_f:
             continue
         is_fu = bool(act.get("chained")) or str(act.get("insert_strategy") or "").lower() == "last"
@@ -2935,8 +2974,8 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
     mutual_walk_targets = {}
     walk_pairs = {}
     for act in actions or []:
-        sid_p = int(act.get("sim_id") or 0)
-        tsid_p = int(act.get("target_sim_id") or 0)
+        sid_p = _safe_int(act.get("sim_id")) if isinstance(act, dict) else 0
+        tsid_p = _safe_int(act.get("target_sim_id")) if isinstance(act, dict) else 0
         if not sid_p or not tsid_p or sid_p == tsid_p:
             continue
         act_type_p = str(act.get("action_type") or "").lower()
@@ -2964,7 +3003,9 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
                     mutual_walk_targets[sid_b] = (pos_b, shared_surf)
 
     for act in actions or []:
-        sim_id = int(act.get("sim_id") or 0)
+        if not isinstance(act, dict):
+            continue
+        sim_id = _safe_int(act.get("sim_id"))
         sim_info = sim_mgr.get(sim_id)
         sim = sim_info.get_sim_instance() if sim_info is not None else None
         sim_name = _safe_name(sim_info, "Sim {}".format(sim_id)) if sim_info is not None else ""
@@ -2975,8 +3016,8 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
             results.append(fail_entry)
             continue
 
-        aff_id = act.get("affordance_id")
-        target_sim_id = act.get("target_sim_id")
+        aff_id = _safe_int(act.get("affordance_id")) or None
+        target_sim_id = _safe_int(act.get("target_sim_id")) or None
         if target_sim_id and int(target_sim_id) == sim_id:
             fail_entry = {
                 "sim_id": sim_id,
@@ -3029,7 +3070,7 @@ def execute_sim_actions(actions, config=None, autonomy_lock=None, pending_mixers
         if target_sim_obj is not None:
             _cancel_leave_interactions(target_sim_obj)
 
-        affordance = inter_mgr.get(int(aff_id)) if aff_id else None
+        affordance = inter_mgr.get(_safe_int(aff_id)) if _safe_int(aff_id) else None
 
         if not target_sim_id:
             if target_obj_id or target_obj_tag:

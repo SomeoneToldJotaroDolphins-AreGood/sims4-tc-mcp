@@ -133,6 +133,7 @@ class OpenAICompatClient:
         self._transport = transport or _default_http_transport
         self._reasoning_models: set[tuple[str, str]] = set()
         self._minimal_param_models: set[tuple[str, str]] = set()
+        self._no_response_format_models: set[tuple[str, str]] = set()
 
     def _parse_response(self, raw: dict[str, Any], tier: TierModelConfig) -> LLMResponse:
         choices = raw.get("choices") or []
@@ -161,7 +162,9 @@ class OpenAICompatClient:
             raw_args = fn.get("arguments") or "{}"
             try:
                 args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, TypeError, ValueError):
+                args = {}
+            if not isinstance(args, dict):
                 args = {}
             parsed_calls.append(
                 ToolCall(
@@ -239,7 +242,7 @@ class OpenAICompatClient:
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
-        if response_format:
+        if response_format and model_key not in self._no_response_format_models:
             payload["response_format"] = response_format
 
         optional_keys = [
@@ -251,6 +254,8 @@ class OpenAICompatClient:
         except RuntimeError as exc:
             if "HTTP 400" in str(exc) and optional_keys:
                 self._minimal_param_models.add(model_key)
+                if "response_format" in optional_keys:
+                    self._no_response_format_models.add(model_key)
                 for key in optional_keys:
                     payload.pop(key, None)
                 raw = await asyncio.to_thread(self._transport, url, headers, payload, effective_timeout)

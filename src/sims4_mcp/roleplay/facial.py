@@ -160,8 +160,11 @@ def _decode_modifier(blob: bytes) -> dict[str, Any] | None:
     }
 
 
-def _encode_modifier(entry: dict[str, Any]) -> bytes:
-    key = _parse_int_key(entry.get("key") if entry.get("key") is not None else entry.get("hex_key"))
+def _encode_modifier(entry: dict[str, Any]) -> bytes | None:
+    raw_k = entry.get("key") if entry.get("key") is not None else entry.get("hex_key")
+    if raw_k is None:
+        return None
+    key = _parse_int_key(raw_k)
     amount = float(entry.get("amount") or 0.0)
     return encode_varint_field(1, key) + encode_float_field(2, amount)
 
@@ -225,13 +228,17 @@ def encode_facial_attributes(sliders: dict[str, Any]) -> bytes:
             continue
         if mod.get("amount") is None:
             continue
-        out.extend(encode_bytes_field(_FIELD_FACE_MODIFIERS, _encode_modifier(mod)))
+        enc = _encode_modifier(mod)
+        if enc is not None:
+            out.extend(encode_bytes_field(_FIELD_FACE_MODIFIERS, enc))
     for mod in sliders.get("body_modifiers") or []:
         if not isinstance(mod, dict):
             continue
         if mod.get("amount") is None:
             continue
-        out.extend(encode_bytes_field(_FIELD_BODY_MODIFIERS, _encode_modifier(mod)))
+        enc = _encode_modifier(mod)
+        if enc is not None:
+            out.extend(encode_bytes_field(_FIELD_BODY_MODIFIERS, enc))
     unknown_b64 = sliders.get("unknown_fields_b64")
     if unknown_b64:
         out.extend(_coerce_bytes(unknown_b64))
@@ -247,7 +254,10 @@ def _merge_modifier_list(
     for item in existing:
         if not isinstance(item, dict):
             continue
-        k = _parse_int_key(item.get("key") if item.get("key") is not None else item.get("hex_key"))
+        raw_k = item.get("key") if item.get("key") is not None else item.get("hex_key")
+        if raw_k is None:
+            continue
+        k = _parse_int_key(raw_k)
         if k not in by_key:
             order.append(k)
         by_key[k] = {

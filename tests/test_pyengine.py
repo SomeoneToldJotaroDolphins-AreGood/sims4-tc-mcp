@@ -159,3 +159,42 @@ def test_build_py37_import_stub_pyc_structure(tmp_path):
         names = set(zf.namelist())
         assert "sims4_st_loader.pyc" in names
         assert parse_pyc_header(zf.read("sims4_st_loader.pyc"))["magic"] == MAGIC_3394
+
+
+def test_gatekeeper_post_37_edge_cases():
+    # Compatible format spec containing '=>' must not false-positive
+    assert check_source('x = 1\nprint(f"{x:=>10}")\n').compatible
+    assert check_source('x = 1\nprint(f"{x == 1}")\n').compatible
+
+    cases = [
+        ("list[...] annotation", "def f(*args: list[int]) -> None:\n    pass\n"),
+        ("X | Y annotation", "import typing\ndef f(x: typing.Optional[int] | None) -> None:\n    pass\n"),
+        ("X | Y annotation", "def f(x: foo.Bar | None) -> None:\n    pass\n"),
+        ("typing.Literal", "import typing\nX = typing.Literal['a']\n"),
+        ("functools.cached_property", "import functools\nD = functools.cached_property\n"),
+        ("continue in finally", "for i in range(2):\n    try:\n        pass\n    finally:\n        continue\n"),
+        ("f'{x=}'", 'x = 1\nprint(fr"{x=}")\n'),
+        ("f'{x=}'", 'x = 1\nprint(f"{x = }")\n'),
+        ("f'{x=}'", 'x = 1\nprint(f"""\n{x=\n}""")\n'),
+    ]
+    for expected_construct, src in cases:
+        res = check_source(src)
+        assert not res.compatible, f"expected failure for {src!r}"
+        assert any(i.construct == expected_construct for i in res.issues), (
+            f"expected {expected_construct!r} in {res.as_dict()['issues']}"
+        )
+
+
+def test_packager_build_parent_dir_and_existing_mod_version(tmp_path):
+    src = tmp_path / "build" / "src"
+    src.mkdir(parents=True)
+    (src / "mod.py").write_text("X = 1\n", encoding="utf-8")
+    (src / "mod_version.py").write_text("minimum_script_version = 57\n", encoding="utf-8")
+    out = tmp_path / "pkg.ts4script"
+
+    res = packager.build_ts4script(str(src), str(out), module_name="custom")
+    assert res.compatible
+    with zipfile.ZipFile(out) as zf:
+        names = zf.namelist()
+        assert sorted(names) == ["mod.py", "mod_version.py"]
+        assert names.count("mod_version.py") == 1

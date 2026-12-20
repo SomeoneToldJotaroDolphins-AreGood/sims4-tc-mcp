@@ -106,6 +106,29 @@ def _read_u32_list(fields: list[tuple[int, int, bytes | int, bytes]], target_fie
     return vals
 
 
+def _read_fixed64_list(fields: list[tuple[int, int, bytes | int, bytes]], target_field: int) -> list[int]:
+    """Decode ``EA.Sims4.IdList.ids`` (packed or unpacked ``fixed64``; varint fallback)."""
+    vals: list[int] = []
+    for fno, wtype, val, _raw in fields:
+        if fno != target_field:
+            continue
+        if wtype == facial.WIRE_FIXED64 and isinstance(val, int):
+            vals.append(int(val))
+        elif wtype == facial.WIRE_VARINT and isinstance(val, int):
+            vals.append(int(val))
+        elif wtype == facial.WIRE_BYTES and isinstance(val, bytes):
+            if val and len(val) % 8 == 0:
+                import struct as _struct
+
+                vals.extend(int(x) for (x,) in _struct.iter_unpack("<Q", val))
+            else:
+                pos = 0
+                while pos < len(val):
+                    item, pos = facial.read_varint(val, pos)
+                    vals.append(int(item))
+    return vals
+
+
 def _decode_outfit_list_bytes(raw_outfits: bytes) -> tuple[int, dict[str, dict[str, int]]]:
     """Best-effort pure-Python decode of ``Outfits_pb2.OutfitList`` bytes."""
     if not raw_outfits:
@@ -133,10 +156,10 @@ def _decode_outfit_list_bytes(raw_outfits: bytes) -> tuple[int, dict[str, dict[s
             if ofno == 2 and owtype == facial.WIRE_VARINT and isinstance(oval, int):
                 cat_int = int(oval)
             elif ofno == 5 and owtype == facial.WIRE_BYTES and isinstance(oval, bytes):
-                # parts (IdList: field 1 repeated uint64)
+                # parts (EA.Sims4.IdList: field 1 repeated fixed64)
                 try:
                     pfields = facial.iter_wire_fields(oval)
-                    part_ids = _read_u32_list(pfields, 1)
+                    part_ids = _read_fixed64_list(pfields, 1)
                 except ValueError:
                     pass
             elif ofno == 7 and owtype == facial.WIRE_BYTES and isinstance(oval, bytes):
@@ -157,11 +180,16 @@ def _decode_outfit_list_bytes(raw_outfits: bytes) -> tuple[int, dict[str, dict[s
         cat_name = _OUTFIT_CAT_INT_TO_NAME.get(cat_int)
         if cat_name is None or cat_name not in cards.OUTFIT_CATEGORIES:
             continue
-        slots = outfits_by_category.setdefault(cat_name, {})
+        # Keep the first outfit (index 0) per category; never merge Outfit #0 and #1 slots
+        if cat_name in outfits_by_category:
+            continue
+        slots: dict[str, int] = {}
         for pid, bt in zip(part_ids, body_types):
             sname = _BODY_TYPE_TO_SLOT.get(int(bt))
             if sname and int(pid):
                 slots[sname] = int(pid)
+        if slots:
+            outfits_by_category[cat_name] = slots
     return outfit_count, outfits_by_category
 
 

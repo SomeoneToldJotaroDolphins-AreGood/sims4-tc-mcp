@@ -38,6 +38,7 @@ from .catalog.patcher import inspect_catalog_resource
 from .crypto.fnv import format_hash
 from .dbpf.package import PackageError, parse_package, read_package
 from .dbpf.retail import (
+    COMPRESSION_DELETED as _COMPRESSION_DELETED,
     decompress_payload as _retail_decompress,
     parse_retail_stbl_v5 as _parse_retail_stbl,
     read_retail_index as _read_retail_index,
@@ -94,11 +95,18 @@ def _entry_summary(entry, decode: bool = True) -> dict:
         return info
     try:
         if tgi.type == TYPE_STBL:
-            stbl = parse_stbl(entry.data)
-            info["stbl_language"] = stbl.language
-            info["stbl_strings"] = len(stbl.entries)
-            sample = stbl.entries[0].text if stbl.entries else ""
-            info["stbl_sample"] = sample[:80]
+            try:
+                stbl = parse_stbl(entry.data)
+                info["stbl_language"] = stbl.language
+                info["stbl_strings"] = len(stbl.entries)
+                sample = stbl.entries[0].text if stbl.entries else ""
+                info["stbl_sample"] = sample[:80]
+            except Exception:  # noqa: BLE001 - fall back to retail STBL v5
+                stbl_v5 = _parse_retail_stbl(entry.data)
+                info["stbl_version"] = 5
+                info["stbl_strings"] = len(stbl_v5)
+                sample = next(iter(stbl_v5.values()), "")
+                info["stbl_sample"] = sample[:80]
         elif tgi.is_tuning:
             from lxml import etree
             root = etree.fromstring(entry.data)
@@ -115,9 +123,14 @@ def _entry_summary(entry, decode: bool = True) -> dict:
 def _decode_resource(tgi: TGI, data: bytes) -> dict:
     """Return a JSON-safe, human-readable payload for one resource."""
     if tgi.type == TYPE_STBL:
-        stbl = parse_stbl(data)
-        return {"format": "STBL", "language": stbl.language,
-                "strings": stbl.as_dict()}
+        try:
+            stbl = parse_stbl(data)
+            return {"format": "STBL", "language": stbl.language,
+                    "strings": stbl.as_dict()}
+        except Exception:  # noqa: BLE001 - fall back to retail STBL v5
+            stbl_v5 = _parse_retail_stbl(data)
+            return {"format": "STBL", "version": 5,
+                    "strings": {f"0x{k:08X}": v for k, v in stbl_v5.items()}}
     if tgi.type == TYPE_SIMDATA:
         sim = parse_simdata(data)
         return {"format": "SimData",
@@ -183,7 +196,8 @@ def inspect_package(package_path: str,
         if rt_filter:
             tname = e.tgi.type_name.lower()
             thex = f"0x{e.tgi.type:08x}"
-            if rt_filter not in tname and rt_filter != thex and rt_filter.lstrip("0x") != thex[2:]:
+            norm_rt = rt_filter.removeprefix("0x").zfill(8)
+            if rt_filter not in tname and rt_filter != thex and norm_rt != thex[2:]:
                 continue
         matched += 1
         if limit <= 0 or len(entries) < limit:
@@ -475,11 +489,13 @@ def generate_runtime_tuning_hook(hook_type: str,
 @mcp.tool()
 def validate_and_build_ts4script(source_dir: str, output_path: str,
                                  module_name: str = "mod",
-                                 strict: bool = True) -> dict:
+                                 strict: bool = True,
+                                 emit_py37_loader: bool = True) -> dict:
     """Run the Python 3.7 AST gatekeeper then bundle a .ts4script zip."""
     result = packager.build_ts4script(source_dir, output_path,
                                       module_name=module_name,
-                                      strict=strict)
+                                      strict=strict,
+                                      emit_py37_loader=emit_py37_loader)
     return result.as_dict()
 
 
@@ -573,8 +589,15 @@ def _run_index_job(job_id: str, fn, *, pass_progress: bool = False) -> None:
 
 
 def _start_index_job(kind: str, fn, *, pass_progress: bool = False) -> dict:
-    job_id = uuid.uuid4().hex[:10]
     with _INDEX_LOCK:
+        for existing_id, existing in _INDEX_JOBS.items():
+            if existing.get("kind") == kind and existing.get("status") in ("queued", "running"):
+                return {
+                    "status": "already_running",
+                    "job_id": existing_id,
+                    "kind": kind,
+                }
+        job_id = uuid.uuid4().hex[:10]
         _INDEX_JOBS[job_id] = {
             "job_id": job_id,
             "kind": kind,
@@ -758,6 +781,20 @@ def list_installed_mods(
     }
 
 
+def _parse_int_filter(value: Optional[str]) -> tuple[Optional[int], Optional[str]]:
+    if not value:
+        return None, None
+    s = value.strip().lower()
+    try:
+        if s.startswith("0x"):
+            return int(s, 16), None
+        if any(ch in "abcdef" for ch in s):
+            return int(s, 16), None
+        return int(s, 10), None
+    except ValueError:
+        return None, f"invalid integer/hex filter {value!r}"
+
+
 @mcp.tool()
 def inspect_retail_package(
     package_path: str,
@@ -769,16 +806,18 @@ def inspect_retail_package(
     p = Path(package_path)
     if not p.is_file():
         return {"ok": False, "error": f"file not found: {package_path}"}
+    tf, tf_err = _parse_int_filter(type_filter)
+    if tf_err:
+        return {"ok": False, "error": tf_err}
+    gf, gf_err = _parse_int_filter(group_filter)
+    if gf_err:
+        return {"ok": False, "error": gf_err}
     entries = _read_retail_index(p)
-    tf = int(type_filter, 16) if type_filter and type_filter.lower().startswith("0x") else (
-        int(type_filter) if type_filter else None
-    )
-    gf = int(group_filter, 16) if group_filter and group_filter.lower().startswith("0x") else (
-        int(group_filter) if group_filter else None
-    )
     items: list[dict] = []
     with p.open("rb") as fh:
         for e in entries:
+            if e.compression == _COMPRESSION_DELETED:
+                continue
             if tf is not None and e.tgi.type != tf:
                 continue
             if gf is not None and e.tgi.group != gf:
@@ -1178,15 +1217,29 @@ def invoke_mod_adapter(
     )
 
 
+def _control_target() -> tuple[str, int, str]:
+    from .live_bridge.session_client import (
+        DEFAULT_BRIDGE_HOST,
+        DEFAULT_CONTROL_PORT,
+    )
+    from .roleplay.config import load_config, resolve_home
+
+    try:
+        bridge = load_config(resolve_home()).bridge
+        return (
+            str(bridge.host or DEFAULT_BRIDGE_HOST),
+            int(bridge.control_port or DEFAULT_CONTROL_PORT),
+            str(bridge.token or ""),
+        )
+    except Exception:  # noqa: BLE001
+        return DEFAULT_BRIDGE_HOST, DEFAULT_CONTROL_PORT, ""
+
+
 @mcp.tool()
 def diagnose_bridge() -> dict:
     """Inspect Mods/Sims4ST files, bridge log, Options.ini ScriptMods flag, and live daemon status."""
     import zipfile
-    from .live_bridge.session_client import (
-        DEFAULT_BRIDGE_HOST,
-        DEFAULT_CONTROL_PORT,
-        send_control_request,
-    )
+    from .live_bridge.session_client import send_control_request
 
     user_dir = config.sims4_user_dir()
     mods = config.mods_dir()
@@ -1235,11 +1288,13 @@ def diagnose_bridge() -> dict:
                     k, _, v = line.partition("=")
                     options_info[k.strip().lower()] = v.strip()
 
+    ctrl_host, ctrl_port, ctrl_token = _control_target()
     daemon_status = send_control_request(
         "daemon.status",
         {},
-        host=DEFAULT_BRIDGE_HOST,
-        port=DEFAULT_CONTROL_PORT,
+        host=ctrl_host,
+        port=ctrl_port,
+        token=ctrl_token,
         timeout=2.0,
     )
 
@@ -1274,11 +1329,7 @@ def get_roleplay_history(
     limit: int = 20,
 ) -> dict:
     """Return recent roleplay chat turns and rolling memory summary (live daemon or disk fallback)."""
-    from .live_bridge.session_client import (
-        DEFAULT_BRIDGE_HOST,
-        DEFAULT_CONTROL_PORT,
-        send_control_request,
-    )
+    from .live_bridge.session_client import send_control_request
     from .roleplay.config import load_config, resolve_home
     from .roleplay.memory import SessionStore
 
@@ -1289,11 +1340,13 @@ def get_roleplay_history(
     if persona_id:
         req_params["persona_id"] = persona_id
 
+    ctrl_host, ctrl_port, ctrl_token = _control_target()
     daemon_res = send_control_request(
         "daemon.history",
         req_params,
-        host=DEFAULT_BRIDGE_HOST,
-        port=DEFAULT_CONTROL_PORT,
+        host=ctrl_host,
+        port=ctrl_port,
+        token=ctrl_token,
         timeout=2.0,
     )
     if isinstance(daemon_res, dict) and daemon_res.get("ok"):
@@ -1366,7 +1419,7 @@ def total_conversion_workflow(mod_name: str, creator: str = "creator") -> str:
         "4. create_stbl_dictionary for UI strings; reference the returned "
         "0x keys in the XML.\n"
         "5. Put binary resources under <project>/bin/ with .tgi sidecars.\n"
-        "6. build_package(<project>, <out.package>) and verify with "
+        "6. build_package(<out.package>, <project>) and verify with "
         "inspect_package.\n"
         "7. For scripts: generate_runtime_tuning_hook, write modules into "
         "<src>/, then validate_and_build_ts4script.\n"
@@ -1412,6 +1465,23 @@ def _bearer_middleware(app, token: str):
     return BearerAuth(app)
 
 
+def _build_transport_security(host: str):
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    if host in ("127.0.0.1", "localhost", "::1"):
+        # Loopback: keep DNS-rebinding protection with a local allow-list.
+        return TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=[f"{host}:*", "127.0.0.1:*", "localhost:*",
+                           "[::1]:*"],
+            allowed_origins=[f"http://{host}:*", "http://127.0.0.1:*",
+                             "http://localhost:*", "http://[::1]:*"],
+        )
+    # LAN bind: Host headers vary (IP, mDNS name); the bearer token is
+    # the real gate, and requires_auth() refuses token-less LAN binds.
+    return TransportSecuritySettings(enable_dns_rebinding_protection=False)
+
+
 def run_http() -> None:
     """Serve MCP over streamable-http for remote clients (e.g. OpenCode on
     another machine)."""
@@ -1422,26 +1492,31 @@ def run_http() -> None:
     if require and not token:
         raise RuntimeError("auth required but SIMS4_MCP_AUTH_TOKEN is unset")
 
-    from mcp.server.transport_security import TransportSecuritySettings
-
-    if host in ("127.0.0.1", "localhost", "::1"):
-        # Loopback: keep DNS-rebinding protection with a local allow-list.
-        security = TransportSecuritySettings(
-            enable_dns_rebinding_protection=True,
-            allowed_hosts=[f"{host}:*", "127.0.0.1:*", "localhost:*",
-                           "[::1]:*"],
-            allowed_origins=[f"http://{host}:*", "http://127.0.0.1:*",
-                             "http://localhost:*", "http://[::1]:*"],
-        )
-    else:
-        # LAN bind: Host headers vary (IP, mDNS name); the bearer token is
-        # the real gate, and requires_auth() refuses token-less LAN binds.
-        security = TransportSecuritySettings(
-            enable_dns_rebinding_protection=False)
+    security = _build_transport_security(host)
     app = mcp.streamable_http_app(host=host, transport_security=security)
     if require:
         app = _bearer_middleware(app, token)
     print(f"sims4-tc-mcp: streamable-http on {host}:{port}/mcp "
+          f"(auth={'bearer' if require else 'none'})", flush=True)
+    import uvicorn
+    uvicorn.run(app, host=host, port=port,
+                log_level=mcp.settings.log_level.lower())
+
+
+def run_sse() -> None:
+    """Serve MCP over SSE with bearer-token enforcement matching streamable-http."""
+    host = config.http_host()
+    port = config.http_port()
+    token = config.auth_token()
+    require = config.requires_auth(host)
+    if require and not token:
+        raise RuntimeError("auth required but SIMS4_MCP_AUTH_TOKEN is unset")
+
+    security = _build_transport_security(host)
+    app = mcp.sse_app(host=host, transport_security=security)
+    if require:
+        app = _bearer_middleware(app, token)
+    print(f"sims4-tc-mcp: sse on {host}:{port} "
           f"(auth={'bearer' if require else 'none'})", flush=True)
     import uvicorn
     uvicorn.run(app, host=host, port=port,
@@ -1453,8 +1528,7 @@ def main() -> None:
     if transport == "streamable-http":
         run_http()
     elif transport == "sse":
-        mcp.run(transport="sse", host=config.http_host(),
-                port=config.http_port())
+        run_sse()
     else:
         mcp.run(transport="stdio")
 

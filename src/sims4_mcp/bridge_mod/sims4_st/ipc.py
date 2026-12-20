@@ -31,7 +31,7 @@ class BridgeIPCClient(object):
         self._on_tick = on_tick
 
         self._inbound_queue = queue.Queue()
-        self._outbound_queue = queue.Queue()
+        self._outbound_queue = queue.Queue(256)
         self._running = False
         self._connected = False
         self._thread = None
@@ -56,15 +56,46 @@ class BridgeIPCClient(object):
         self._thread.start()
         log_info("IPC client background thread started")
 
+    def _drain_stale_queues(self):
+        """Discard stale RPCs/results from a disconnected session."""
+        while True:
+            try:
+                self._inbound_queue.get_nowait()
+            except queue.Empty:
+                break
+        while True:
+            try:
+                self._outbound_queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def _uninstall_zone_pump(self):
+        if not self._zone_hooked:
+            return
+        try:
+            import zone
+            orig = getattr(zone.Zone, "_sims4st_orig_update", None)
+            if orig is not None:
+                zone.Zone.update = orig
+                try:
+                    delattr(zone.Zone, "_sims4st_orig_update")
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        self._zone_hooked = False
+
     def stop(self):
         self._running = False
         self._connected = False
+        self._uninstall_zone_pump()
         if self._sock is not None:
             try:
                 self._sock.close()
             except Exception:
                 pass
             self._sock = None
+        self._drain_stale_queues()
 
     def reconnect(self):
         if self._sock is not None:
@@ -77,11 +108,15 @@ class BridgeIPCClient(object):
 
     def send_event(self, event_name, data=None):
         """Queue an event envelope for the daemon (safe from any thread)."""
-        self._outbound_queue.put({
+        payload = {
             "type": "event",
             "event": str(event_name),
             "data": data if isinstance(data, dict) else {},
-        })
+        }
+        try:
+            self._outbound_queue.put_nowait(payload)
+        except queue.Full:
+            pass
 
     def _get_adapters(self):
         if self._adapters_provider is not None:
@@ -165,6 +200,7 @@ class BridgeIPCClient(object):
                 log_warn("IPC disconnected ({}); retrying in {}s".format(exc, backoff))
             finally:
                 self._connected = False
+                self._drain_stale_queues()
                 if sock is not None:
                     try:
                         sock.close()
@@ -251,6 +287,8 @@ class BridgeIPCClient(object):
 
         def _wrapped_update(zone_self, *args, **kwargs):
             result = original_update(zone_self, *args, **kwargs)
+            if not client._running:
+                return result
             now = time.monotonic()
             if now - client._last_pump_ts >= 0.05:
                 client._last_pump_ts = now

@@ -31,7 +31,7 @@ _ZLIB_THRESHOLD = 128
 
 _STBL_MAGIC = b"STBL"
 _STBL_VERSION = 5
-_STBL_HEADER = struct.Struct("<4sBHQ2sI")
+_STBL_HEADER = struct.Struct("<4sHBQ2sI")
 _STBL_ENTRY = struct.Struct("<IBH")
 
 
@@ -182,57 +182,57 @@ def read_retail_index(path: str | Path) -> list[RetailIndexEntry]:
 
     if len(chunk) < 4:
         raise RetailPackageError(f"{p}: truncated index")
-    flags = chunk[0]
+    flags = struct.unpack_from("<I", chunk, 0)[0]
     pos = 4
     c_type = c_group = c_inst = None
-    if flags & 0b1:
-        c_type = struct.unpack_from("<I", chunk, pos)[0]
-        pos += 4
-    if flags & 0b10:
-        c_group = struct.unpack_from("<I", chunk, pos)[0]
-        pos += 4
-    if flags & 0b100:
-        c_inst = struct.unpack_from("<I", chunk, pos)[0]
-        pos += 4
+    try:
+        if flags & 0b1:
+            c_type = struct.unpack_from("<I", chunk, pos)[0]
+            pos += 4
+        if flags & 0b10:
+            c_group = struct.unpack_from("<I", chunk, pos)[0]
+            pos += 4
+        if flags & 0b100:
+            c_inst = struct.unpack_from("<I", chunk, pos)[0]
+            pos += 4
 
-    entries: list[RetailIndexEntry] = []
-    for _ in range(entry_count):
-        if pos + 16 > len(chunk):
-            raise RetailPackageError(f"{p}: index record truncated")
-        rtype = c_type
-        if rtype is None:
-            rtype = struct.unpack_from("<I", chunk, pos)[0]
+        entries: list[RetailIndexEntry] = []
+        for _ in range(entry_count):
+            rtype = c_type
+            if rtype is None:
+                rtype = struct.unpack_from("<I", chunk, pos)[0]
+                pos += 4
+            group = c_group
+            if group is None:
+                group = struct.unpack_from("<I", chunk, pos)[0]
+                pos += 4
+            inst_hi = c_inst
+            if inst_hi is None:
+                inst_hi = struct.unpack_from("<I", chunk, pos)[0]
+                pos += 4
+            inst_lo, data_pos, size_flags = struct.unpack_from("<III", chunk, pos)
+            pos += 12
+            size = size_flags & 0x7FFFFFFF
+            compressed = bool(size_flags >> 31)
+            size_decompressed = struct.unpack_from("<I", chunk, pos)[0]
             pos += 4
-        group = c_group
-        if group is None:
-            group = struct.unpack_from("<I", chunk, pos)[0]
-            pos += 4
-        inst_hi = c_inst
-        if inst_hi is None:
-            inst_hi = struct.unpack_from("<I", chunk, pos)[0]
-            pos += 4
-        inst_lo, data_pos, size_flags = struct.unpack_from("<III", chunk, pos)
-        pos += 12
-        size = size_flags & 0x7FFFFFFF
-        compressed = bool(size_flags >> 31)
-        size_decompressed = struct.unpack_from("<I", chunk, pos)[0]
-        pos += 4
-        compression = COMPRESSION_UNCOMPRESSED
-        if compressed:
-            compression = struct.unpack_from("<H", chunk, pos)[0]
-            pos += 2
-        committed = struct.unpack_from("<H", chunk, pos)[0]
-        pos += 2
-        entries.append(
-            RetailIndexEntry(
-                tgi=TGI(type=rtype, group=group, instance=(inst_hi << 32) | inst_lo),
-                position=data_pos,
-                size=size,
-                size_decompressed=size_decompressed or size,
-                compression=compression,
-                committed=committed,
+            compression = COMPRESSION_UNCOMPRESSED
+            committed = 1
+            if compressed:
+                compression, committed = struct.unpack_from("<HH", chunk, pos)
+                pos += 4
+            entries.append(
+                RetailIndexEntry(
+                    tgi=TGI(type=rtype, group=group, instance=(inst_hi << 32) | inst_lo),
+                    position=data_pos,
+                    size=size,
+                    size_decompressed=size_decompressed or size,
+                    compression=compression,
+                    committed=committed,
+                )
             )
-        )
+    except struct.error as exc:
+        raise RetailPackageError(f"{p}: index record truncated") from exc
     return entries
 
 
@@ -280,10 +280,8 @@ def build_retail_package(resources: list[RetailResource]) -> bytes:
     index = bytearray(4)  # flags = 0 (no constant TGI fields; matches standard TS4 v7.3 layout)
     for rtype, group, instance, pos, stored_sz, raw_sz, comp in records:
         index += struct.pack("<IIIII", rtype, group, (instance >> 32) & 0xFFFFFFFF, instance & 0xFFFFFFFF, pos)
-        if comp != COMPRESSION_UNCOMPRESSED:
-            index += struct.pack("<IIHH", stored_sz | 0x80000000, raw_sz, comp, 1)
-        else:
-            index += struct.pack("<IIH", stored_sz, raw_sz, 1)
+        # DBPF 2.1 v7.3 always emits the 32-byte extended record when bit 31 is set
+        index += struct.pack("<IIHH", stored_sz | 0x80000000, raw_sz, comp, 1)
 
     header = bytearray(HEADER_SIZE)
     header[0:4] = MAGIC_DBPF
