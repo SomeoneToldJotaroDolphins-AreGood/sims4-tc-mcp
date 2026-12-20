@@ -248,15 +248,65 @@ class HUDClient:
         card_id: str | None = None,
         activate: bool = True,
         overwrite: bool = False,
+        auto_adapt: bool = False,
+        format_style: str = "plist_alichat",
+        target_world: str = "auto",
+        story_mode: str = "preserve_reground",
+        generate_look: bool = False,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {
             "path": path,
             "activate": bool(activate),
             "overwrite": bool(overwrite),
+            "auto_adapt": bool(auto_adapt),
+            "format_style": format_style,
+            "target_world": target_world,
+            "story_mode": story_mode,
+            "generate_look": bool(generate_look),
         }
         if card_id:
             params["card_id"] = card_id
-        return self._call("daemon.import_card", params, timeout=15.0)
+        return self._call("daemon.import_card", params, timeout=90.0 if auto_adapt else 15.0)
+
+    def world_map(self) -> dict[str, Any]:
+        return self._call("daemon.world_map", {}, timeout=10.0)
+
+    def adapt_card(
+        self,
+        card_id: str | None = None,
+        *,
+        format_style: str = "plist_alichat",
+        target_world: str = "auto",
+        story_mode: str = "preserve_reground",
+        custom_instructions: str = "",
+        generate_look: bool = False,
+        save: bool = True,
+        backup: bool = True,
+        dry_run: bool = False,
+        apply_to_sim_id: int | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "format_style": format_style,
+            "target_world": target_world,
+            "story_mode": story_mode,
+            "custom_instructions": custom_instructions,
+            "generate_look": bool(generate_look),
+            "save": bool(save),
+            "backup": bool(backup),
+            "dry_run": bool(dry_run),
+        }
+        if card_id:
+            params["card_id"] = card_id
+        if apply_to_sim_id is not None:
+            params["apply_to_sim_id"] = int(apply_to_sim_id)
+        return self._call("daemon.adapt_card", params, timeout=90.0)
+
+    def restore_card(self, card_id: str | None = None) -> dict[str, Any]:
+        return self._call(
+            "daemon.restore_card",
+            {"card_id": card_id} if card_id else {},
+            timeout=10.0,
+        )
 
     def switch_profile(self, profile: str, *, persist: bool = False) -> dict[str, Any]:
         params: dict[str, Any] = {"profile": profile}
@@ -393,6 +443,48 @@ def format_auto_look_report(res: dict[str, Any]) -> list[str]:
             f"Note: {len(other_rejected)} unavailable pack part(s) skipped in other outfit categories."
         )
 
+    return lines
+
+
+def format_adapt_card_report(res: dict[str, Any]) -> list[str]:
+    """Format a concise summary of a V2 Character Card adaptation for the HUD."""
+    lines: list[str] = []
+    if not isinstance(res, dict) or not res.get("ok"):
+        return lines
+
+    style = str(res.get("format_style") or "plist_alichat")
+    world = str(res.get("target_world") or "")
+    nh = str(res.get("home_neighborhood") or "")
+    lot = str(res.get("home_lot") or "")
+    loc_bits = [b for b in (lot, nh, world) if b]
+    loc_str = " / ".join(loc_bits) if loc_bits else "Unassigned"
+    lines.append(f"Format: {style} · World: {loc_str}")
+
+    tb = int(res.get("tokens_before") or 0)
+    ta = int(res.get("tokens_after") or 0)
+    dyn = "ON" if res.get("dynamic_appearance_enabled") else "OFF"
+    model = str(res.get("model_used") or "deterministic")
+    lines.append(f"Tokens: {tb} → {ta} · Dynamic Look: {dyn} · Engine: {model}")
+
+    fixes = [str(f).strip() for f in (res.get("fixes_applied") or []) if str(f).strip()]
+    if fixes:
+        shown = ", ".join(fixes[:4])
+        if len(fixes) > 4:
+            shown += f" (+{len(fixes) - 4} more)"
+        lines.append(f"Fixes: {shown}")
+
+    tags = [str(t).strip() for t in (res.get("extracted_appearance_tags") or []) if str(t).strip()]
+    traits = [str(t).strip() for t in (res.get("extracted_trait_hints") or []) if str(t).strip()]
+    if tags or traits:
+        bits = []
+        if tags:
+            bits.append(f"Look tags: {', '.join(tags[:5])}")
+        if traits:
+            bits.append(f"Traits: {', '.join(traits[:4])}")
+        lines.append(" · ".join(bits))
+
+    if res.get("backup_path"):
+        lines.append("Backup saved (use Revert Card to Original to undo).")
     return lines
 
 
@@ -1667,6 +1759,21 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
             )
             self.import_tray_btn.connect("clicked", lambda _b: self._on_import_tray_clicked())
             box.append(self.import_tray_btn)
+
+            self.adapt_card_btn = Gtk.Button(label="Adapt Card to Sims 4 (AI)")
+            self.adapt_card_btn.set_tooltip_text(
+                "Repair description, switch to dynamic {{char_appearance}}, format as PList+Ali:Chat, and fit into your Sims 4 world map"
+            )
+            self.adapt_card_btn.connect("clicked", lambda _b: self._on_adapt_card())
+            box.append(self.adapt_card_btn)
+
+            self.restore_card_btn = Gtk.Button(label="Revert Card to Original")
+            self.restore_card_btn.add_css_class("flat")
+            self.restore_card_btn.set_tooltip_text(
+                "Restore the untouched original character card backup from .originals/"
+            )
+            self.restore_card_btn.connect("clicked", lambda _b: self._on_restore_card())
+            box.append(self.restore_card_btn)
 
             box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
 
@@ -2955,6 +3062,69 @@ def _build_hud_app_and_window(client: HUDClient, *, on_close: Callable[[], None]
                 if len(warnings) > 3:
                     summary_warn += f" (+{len(warnings) - 3} more)"
                 self._append_system(f"Look warnings: {summary_warn}")
+            self.refresh_scene()
+
+        def _on_adapt_card(self) -> None:
+            if hasattr(self, "look_popover"):
+                self.look_popover.popdown()
+            cid = self._selected_card_id()
+            note = self.look_prompt_entry.get_text().strip() if hasattr(self, "look_prompt_entry") else ""
+            if hasattr(self, "adapt_card_btn"):
+                self.adapt_card_btn.set_sensitive(False)
+            start_msg = f"Adapting {cid or 'card'} to Sims 4 (PList+Ali:Chat)…"
+            self._show_toast(start_msg)
+            self._append_system(start_msg)
+
+            def _work() -> None:
+                res = self.client.adapt_card(
+                    str(cid) if cid else None,
+                    format_style="plist_alichat",
+                    custom_instructions=note,
+                )
+                self._post_ui(lambda: self._on_adapt_card_done(res, cid))
+
+            self._spawn_worker(_work)
+
+        def _on_adapt_card_done(self, res: dict[str, Any], cid: str | None) -> None:
+            if hasattr(self, "adapt_card_btn"):
+                self.adapt_card_btn.set_sensitive(True)
+            if not res.get("ok"):
+                err_msg = f"Card adaptation failed: {res.get('error', 'unknown')}"
+                self._show_toast(err_msg)
+                self._append_system(err_msg)
+                return
+            if hasattr(self, "look_prompt_entry"):
+                self.look_prompt_entry.set_text("")
+            msg = f"Adapted {res.get('name') or cid or 'card'} → {res.get('target_world') or 'Sims 4'}"
+            self._show_toast(msg)
+            self._append_system(msg)
+            for line in format_adapt_card_report(res):
+                self._append_system(line)
+            fit_summary = str(res.get("world_fit_summary") or "").strip()
+            if fit_summary:
+                self._append_system(fit_summary)
+            self.refresh_scene()
+
+        def _on_restore_card(self) -> None:
+            if hasattr(self, "look_popover"):
+                self.look_popover.popdown()
+            cid = self._selected_card_id()
+
+            def _work() -> None:
+                res = self.client.restore_card(str(cid) if cid else None)
+                self._post_ui(lambda: self._on_restore_card_done(res, cid))
+
+            self._spawn_worker(_work)
+
+        def _on_restore_card_done(self, res: dict[str, Any], cid: str | None) -> None:
+            if not res.get("ok"):
+                err_msg = f"Revert failed: {res.get('error', 'unknown')}"
+                self._show_toast(err_msg)
+                self._append_system(err_msg)
+                return
+            msg = f"Reverted {res.get('name') or cid or 'card'} to original backup"
+            self._show_toast(msg)
+            self._append_system(msg)
             self.refresh_scene()
 
         def _on_import_tray_clicked(self) -> None:

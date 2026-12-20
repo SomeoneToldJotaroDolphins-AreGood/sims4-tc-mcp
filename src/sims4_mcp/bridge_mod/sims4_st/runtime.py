@@ -3,7 +3,7 @@
 
 from .adapters import AdapterRegistry
 from .config import load_bridge_config, log_info
-from .context import get_scene_context
+from .context import get_scene_context, get_world_map
 from .executor import (
     PendingMixerQueue,
     SceneAutonomyLock,
@@ -183,6 +183,9 @@ class BridgeRuntime(object):
                 autonomy_lock=self.autonomy_lock,
                 ui_mode=self.ui.ui_mode,
             )
+
+        if method == "get_world_map":
+            return get_world_map(params)
 
         if method == "execute_sim_actions":
             raw_actions = params.get("actions") or []

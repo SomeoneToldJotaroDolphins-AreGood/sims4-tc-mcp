@@ -56,6 +56,8 @@ class MockWorldState:
         self.lot: dict[str, Any] = {
             "name": "Willow Creek — Cozy Home",
             "venue": "Residential",
+            "world": "Willow Creek",
+            "region": "region_Residential_WillowCreek",
             "time_of_day": "Afternoon",
             "weather": "Sunny",
         }
@@ -131,6 +133,53 @@ class MockWorldState:
                 "nearby_objects": list(self.nearby_objects),
                 "adapters": list(self.adapters),
                 "ui_mode": self.ui_mode,
+            }
+
+        if method == "get_world_map":
+            return {
+                "ok": True,
+                "current_lot": dict(self.lot),
+                "worlds": [
+                    {
+                        "neighborhood_id": 1,
+                        "name": "Willow Creek",
+                        "description": "Leafy riverside town with porch swings, cafes, and quiet oak-lined streets.",
+                        "region_id": 100,
+                        "region_tuning": "region_Residential_WillowCreek",
+                        "lots": [
+                            {"zone_id": 101, "name": "Cozy Home", "description": "Warm residential cottage."},
+                            {"zone_id": 102, "name": "Magnolia Blossom Park", "description": "Central town park."},
+                            {"zone_id": 103, "name": "The Blue Velvet", "description": "Neighborhood nightclub."},
+                            {"zone_id": 104, "name": "Willow Creek Archive", "description": "Quiet town library."},
+                            {"zone_id": 105, "name": "Crawdad Quarter Cafe", "description": "Cozy riverside cafe."},
+                        ],
+                    },
+                    {
+                        "neighborhood_id": 2,
+                        "name": "Oasis Springs",
+                        "description": "Sun-baked desert town with mid-century homes and neon lounges.",
+                        "region_id": 101,
+                        "region_tuning": "region_Residential_OasisSprings",
+                        "lots": [
+                            {"zone_id": 201, "name": "Desert Bloom Park", "description": "Palm-lined canyon park."},
+                            {"zone_id": 202, "name": "The Solar Flare", "description": "Retro desert lounge."},
+                            {"zone_id": 203, "name": "Rattlesnake Juice", "description": "Roadside bar."},
+                        ],
+                    },
+                    {
+                        "neighborhood_id": 3,
+                        "name": "San Myshuno",
+                        "description": "Bustling coastal metropolis of high-rise apartments, spice markets, and nightlife.",
+                        "region_id": 102,
+                        "region_tuning": "region_Residential_CityLife",
+                        "lots": [
+                            {"zone_id": 301, "name": "Waterside Warble", "description": "Spice Market karaoke bar."},
+                            {"zone_id": 302, "name": "Casbah Gallery", "description": "Arts Quarter modern gallery."},
+                            {"zone_id": 303, "name": "Planet Honey Pop!", "description": "Fashion District karaoke lounge."},
+                            {"zone_id": 304, "name": "Stargazer Lounge", "description": "Uptown rooftop lounge."},
+                        ],
+                    },
+                ],
             }
 
         if method == "execute_sim_actions":

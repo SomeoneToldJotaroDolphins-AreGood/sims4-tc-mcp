@@ -304,6 +304,8 @@ def _get_lot_info():
         "zone_id": 0,
         "name": "Active Lot",
         "venue": "Residential",
+        "world": "",
+        "region": "",
         "sim_time_hhmm": hhmm,
         "time_of_day": period,
         "weather": "Clear",
@@ -312,12 +314,33 @@ def _get_lot_info():
         import services
         zone = services.current_zone()
         if zone is not None:
-            info["zone_id"] = int(getattr(zone, "id", 0) or 0)
+            zid = int(getattr(zone, "id", 0) or 0)
+            info["zone_id"] = zid
             lot = getattr(zone, "lot", None)
             if lot is not None:
                 lname = getattr(lot, "get_lot_name", lambda: None)()
                 if lname:
                     info["name"] = str(lname)
+            if zid:
+                try:
+                    persistence = services.get_persistence_service()
+                    if persistence is not None and hasattr(persistence, "get_neighborhood_proto_buf_from_zone_id"):
+                        nh_proto = persistence.get_neighborhood_proto_buf_from_zone_id(zid)
+                        if nh_proto is not None:
+                            nh_name = str(getattr(nh_proto, "name", "") or "").strip()
+                            if nh_name:
+                                info["world"] = nh_name
+                except Exception:
+                    pass
+                try:
+                    from world.region import get_region_instance_from_zone_id
+                    region_inst = get_region_instance_from_zone_id(zid)
+                    if region_inst is not None:
+                        rname = _safe_name(region_inst, "")
+                        if rname:
+                            info["region"] = rname
+                except Exception:
+                    pass
         venue_srv = services.venue_service()
         if venue_srv is not None and getattr(venue_srv, "active_venue", None) is not None:
             info["venue"] = _safe_name(type(venue_srv.active_venue), "Residential")
@@ -343,6 +366,113 @@ def _get_lot_info():
     except Exception:
         pass
     return info
+
+
+def get_world_map(params=None):
+    """Serialize playable worlds/neighborhoods and named lots from the active save."""
+    del params
+    current_lot = _get_lot_info()
+    worlds_out = []
+    try:
+        import services
+        persistence = services.get_persistence_service()
+        if persistence is None or not hasattr(persistence, "get_save_game_data_proto"):
+            return {"ok": True, "current_lot": current_lot, "worlds": worlds_out}
+        save_proto = persistence.get_save_game_data_proto()
+        if save_proto is None:
+            return {"ok": True, "current_lot": current_lot, "worlds": worlds_out}
+
+        region_map = {}
+        try:
+            from world.region import Region
+            raw_map = getattr(Region, "REGION_DESCRIPTION_TUNING_MAP", None)
+            if isinstance(raw_map, dict):
+                region_map = raw_map
+        except Exception:
+            region_map = {}
+
+        get_region_from_zone = None
+        try:
+            from world.region import get_region_instance_from_zone_id
+            get_region_from_zone = get_region_instance_from_zone_id
+        except Exception:
+            get_region_from_zone = None
+
+        zones_by_nh = {}
+        for zproto in list(getattr(save_proto, "zones", None) or ()):
+            nid = int(getattr(zproto, "neighborhood_id", 0) or 0)
+            zid = int(getattr(zproto, "zone_id", 0) or 0)
+            zname = str(getattr(zproto, "name", "") or "").strip()
+            zdesc = str(getattr(zproto, "description", "") or "").strip()
+            lot_desc_id = int(getattr(zproto, "lot_description_id", 0) or 0)
+            if not nid or not zid:
+                continue
+            bucket = zones_by_nh.get(nid)
+            if bucket is None:
+                bucket = []
+                zones_by_nh[nid] = bucket
+            bucket.append({
+                "zone_id": zid,
+                "name": zname,
+                "description": zdesc,
+                "lot_description_id": lot_desc_id,
+            })
+
+        for nh in list(getattr(save_proto, "neighborhoods", None) or ()):
+            nid = int(getattr(nh, "neighborhood_id", 0) or 0)
+            nh_name = str(getattr(nh, "name", "") or "").strip()
+            nh_desc = str(getattr(nh, "description", "") or "").strip()
+            region_id = int(getattr(nh, "region_id", 0) or 0)
+            region_tuning = ""
+            if region_id and region_id in region_map:
+                region_tuning = _safe_name(region_map.get(region_id), "")
+            raw_lots = zones_by_nh.get(nid) or []
+            if not region_tuning and get_region_from_zone is not None:
+                for litem in raw_lots:
+                    try:
+                        rinst = get_region_from_zone(litem["zone_id"])
+                        if rinst is not None:
+                            region_tuning = _safe_name(rinst, "")
+                            if region_tuning:
+                                break
+                    except Exception:
+                        pass
+            lots_out = []
+            seen_lots = set()
+            for litem in raw_lots:
+                lname = litem["name"]
+                if not lname:
+                    continue
+                lkey = lname.lower()
+                if lkey in seen_lots:
+                    continue
+                seen_lots.add(lkey)
+                lots_out.append({
+                    "zone_id": litem["zone_id"],
+                    "name": lname,
+                    "description": litem["description"],
+                })
+                if len(lots_out) >= 20:
+                    break
+            if not nh_name and not region_tuning:
+                continue
+            worlds_out.append({
+                "neighborhood_id": nid,
+                "name": nh_name,
+                "description": nh_desc,
+                "region_id": region_id,
+                "region_tuning": region_tuning,
+                "lots": lots_out,
+            })
+            if len(worlds_out) >= 40:
+                break
+    except Exception:
+        pass
+    return {
+        "ok": True,
+        "current_lot": current_lot,
+        "worlds": worlds_out,
+    }
 
 
 def _sim_motives(sim_info):

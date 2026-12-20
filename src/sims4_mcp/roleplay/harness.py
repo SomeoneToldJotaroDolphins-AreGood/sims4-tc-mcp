@@ -980,7 +980,11 @@ class RoleplayHarness:
                 break
 
         lines = [
-            f"Location: {location} ({venue}), {time_str}, {weather}",
+            (
+                f"Location: {location}, {lot['world']} ({venue}), {time_str}, {weather}"
+                if lot.get("world") and str(lot["world"]).lower() not in location.lower()
+                else f"Location: {location} ({venue}), {time_str}, {weather}"
+            ),
             "People Present:",
             *(sim_lines if sim_lines else ["- Just you and the other person"]),
         ]
@@ -2616,14 +2620,18 @@ class RoleplayHarness:
         else:
             rel_label = f"friendship {c_friend:.0f}, romance {c_rom:.0f}"
 
+        fallback_tags = ", ".join(t for t in card.sidecar.appearance_tags if str(t).strip())
+        resolved_outfit_macro = c_outfit or c_appearance or fallback_tags
+        world_str = str(lot_info.get("world") or card.sidecar.home_world or "")
         extra_macros: dict[str, str] = {
-            "char_appearance": c_appearance,
-            "appearance": c_appearance,
-            "char_outfit": c_outfit,
-            "outfit": c_outfit,
+            "char_appearance": c_appearance or fallback_tags,
+            "appearance": c_appearance or fallback_tags,
+            "char_outfit": resolved_outfit_macro,
+            "outfit": resolved_outfit_macro,
             "user_appearance": p_appearance,
             "user_outfit": p_outfit,
             "location": location_str,
+            "world": world_str,
             "time": time_str,
             "weather": weather_str,
             "mood": c_mood_str,

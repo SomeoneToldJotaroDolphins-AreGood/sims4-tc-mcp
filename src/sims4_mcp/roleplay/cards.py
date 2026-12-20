@@ -8,6 +8,7 @@ import re
 import shutil
 import struct
 import tomllib
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,10 @@ class Sims4CardSidecar(BaseModel):
     outfits: dict[str, dict[str, int | None]] = Field(default_factory=dict)
     facial_sliders: dict[str, Any] = Field(default_factory=dict)
     tray_preset: str | None = None
+    home_world: str = ""
+    home_neighborhood: str = ""
+    home_lot: str = ""
+    adapted_format: str = ""
 
 
 class CharacterCard(BaseModel):
@@ -50,6 +55,11 @@ class CharacterCard(BaseModel):
     post_history_instructions: str = ""
     tags: list[str] = Field(default_factory=list)
     character_book: dict[str, Any] | None = None
+    alternate_greetings: list[str] = Field(default_factory=list)
+    creator_notes: str = ""
+    creator: str = ""
+    character_version: str = ""
+    extensions: dict[str, Any] = Field(default_factory=dict)
     sidecar: Sims4CardSidecar = Field(default_factory=Sims4CardSidecar)
 
 
@@ -286,16 +296,291 @@ def _load_sidecar(card_path: Path) -> Sims4CardSidecar:
     return Sims4CardSidecar()
 
 
-def load_character_card(path: Path) -> CharacterCard:
-    """Load a SillyTavern V1/V2 JSON or PNG Character Card (+ optional .sims4 sidecar)."""
+def read_raw_character_card(path: Path) -> dict[str, Any]:
+    """Read raw JSON payload from a V1/V2 ``.json`` or PNG ``tEXt/chara`` character card."""
     suffix = path.suffix.lower()
     if suffix == ".png":
         raw = _extract_png_chara(path.read_bytes())
     else:
         raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Character card payload must be a JSON object: {path}")
+    return raw
 
-    data = raw.get("data") if isinstance(raw, dict) and isinstance(raw.get("data"), dict) else (raw if isinstance(raw, dict) else {})
+
+def update_png_chara_chunk(png_bytes: bytes, card_payload: dict[str, Any]) -> bytes:
+    """Replace any ``chara``/``ccv3`` tEXt chunks in a PNG with a fresh V2 ``chara`` chunk."""
+    if not png_bytes.startswith(_PNG_SIG):
+        raise ValueError("Not a valid PNG file")
+
+    encoded_json = json.dumps(card_payload, ensure_ascii=False).encode("utf-8")
+    new_chunk_data = b"chara\x00" + base64.b64encode(encoded_json)
+    new_crc = zlib.crc32(b"tEXt" + new_chunk_data) & 0xFFFFFFFF
+    new_chunk = (
+        struct.pack(">I", len(new_chunk_data))
+        + b"tEXt"
+        + new_chunk_data
+        + struct.pack(">I", new_crc)
+    )
+
+    out = bytearray(_PNG_SIG)
+    pos = len(_PNG_SIG)
+    total = len(png_bytes)
+    inserted = False
+
+    while pos + 8 <= total:
+        length = struct.unpack_from(">I", png_bytes, pos)[0]
+        ctype = png_bytes[pos + 4:pos + 8]
+        data_start = pos + 8
+        data_end = data_start + length
+        chunk_end = data_end + 4
+        if chunk_end > total:
+            raise ValueError("Truncated PNG chunk while updating chara metadata")
+        chunk_data = png_bytes[data_start:data_end]
+        raw_chunk = png_bytes[pos:chunk_end]
+
+        if ctype == b"tEXt":
+            sep = chunk_data.find(b"\x00")
+            if sep > 0:
+                keyword = chunk_data[:sep].decode("latin-1").lower()
+                if keyword in ("chara", "ccv3"):
+                    pos = chunk_end
+                    continue
+        if ctype == b"IEND":
+            out.extend(new_chunk)
+            inserted = True
+            out.extend(raw_chunk)
+            break
+
+        out.extend(raw_chunk)
+        pos = chunk_end
+
+    if not inserted:
+        raise ValueError("PNG file is missing required IEND chunk")
+    return bytes(out)
+
+
+def character_card_to_v2_dict(
+    card: CharacterCard,
+    existing_raw: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Serialize a ``CharacterCard`` into spec-compliant ``chara_card_v2`` JSON dict."""
+    base_data: dict[str, Any] = {}
+    if isinstance(existing_raw, dict):
+        raw_inner = existing_raw.get("data")
+        if isinstance(raw_inner, dict):
+            base_data = dict(raw_inner)
+
+    merged_ext: dict[str, Any] = {}
+    if isinstance(base_data.get("extensions"), dict):
+        merged_ext.update(base_data["extensions"])
+    if card.extensions:
+        merged_ext.update(card.extensions)
+
+    data: dict[str, Any] = {
+        **base_data,
+        "name": card.name,
+        "description": card.description,
+        "personality": card.personality,
+        "scenario": card.scenario,
+        "first_mes": card.first_mes,
+        "mes_example": card.mes_example,
+        "creator_notes": card.creator_notes,
+        "system_prompt": card.system_prompt,
+        "post_history_instructions": card.post_history_instructions,
+        "alternate_greetings": list(card.alternate_greetings),
+        "tags": list(card.tags),
+        "creator": card.creator,
+        "character_version": card.character_version,
+        "extensions": merged_ext,
+    }
+    if card.character_book is not None:
+        data["character_book"] = card.character_book
+    else:
+        data.pop("character_book", None)
+
+    return {
+        "spec": "chara_card_v2",
+        "spec_version": "2.0",
+        "data": data,
+    }
+
+
+def write_character_card(
+    card: CharacterCard,
+    path: Path,
+    *,
+    existing_raw: dict[str, Any] | None = None,
+) -> Path:
+    """Write a ``CharacterCard`` back to a V2 ``.json`` or PNG ``tEXt/chara`` file atomically."""
+    payload = character_card_to_v2_dict(card, existing_raw=existing_raw)
+    suffix = path.suffix.lower()
+    tmp_path = path.with_name(f".{path.name}.tmp")
+    if suffix == ".png":
+        updated = update_png_chara_chunk(path.read_bytes(), payload)
+        tmp_path.write_bytes(updated)
+    else:
+        tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp_path.replace(path)
+    return path
+
+
+def _toml_fmt_key(key: str) -> str:
+    if key and all(ch.isalnum() or ch in ("_", "-") for ch in key):
+        return key
+    return json.dumps(key)
+
+
+def _toml_fmt_value(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (int, float)):
+        return str(val)
+    if isinstance(val, list):
+        return "[" + ", ".join(_toml_fmt_value(item) for item in val) + "]"
+    if isinstance(val, dict):
+        pairs = [f"{_toml_fmt_key(str(k))} = {_toml_fmt_value(v)}" for k, v in val.items() if v is not None]
+        return "{ " + ", ".join(pairs) + " }"
+    return json.dumps("" if val is None else str(val), ensure_ascii=False)
+
+
+def _dump_sidecar_toml(sidecar: Sims4CardSidecar) -> str:
+    raw = sidecar.model_dump(exclude_none=True)
+    scalar_lines: list[str] = []
+    table_sections: list[str] = []
+
+    for key, val in raw.items():
+        if isinstance(val, dict):
+            if not val:
+                continue
+            if all(not isinstance(v, dict) for v in val.values()):
+                section = [f"[{_toml_fmt_key(key)}]"]
+                for sub_k, sub_v in val.items():
+                    if sub_v is not None:
+                        section.append(f"{_toml_fmt_key(str(sub_k))} = {_toml_fmt_value(sub_v)}")
+                table_sections.append("\n".join(section))
+            else:
+                nested_parts: list[str] = []
+                for sub_k, sub_v in val.items():
+                    if isinstance(sub_v, dict):
+                        if not sub_v:
+                            continue
+                        sub_lines = [f"[{_toml_fmt_key(key)}.{_toml_fmt_key(str(sub_k))}]"]
+                        for leaf_k, leaf_v in sub_v.items():
+                            if leaf_v is not None:
+                                sub_lines.append(f"{_toml_fmt_key(str(leaf_k))} = {_toml_fmt_value(leaf_v)}")
+                        nested_parts.append("\n".join(sub_lines))
+                    elif sub_v is not None:
+                        nested_parts.append(f"{_toml_fmt_key(str(sub_k))} = {_toml_fmt_value(sub_v)}")
+                if nested_parts:
+                    table_sections.append("\n\n".join(nested_parts))
+        else:
+            scalar_lines.append(f"{_toml_fmt_key(key)} = {_toml_fmt_value(val)}")
+
+    blocks = ["\n".join(scalar_lines)] if scalar_lines else []
+    blocks.extend(table_sections)
+    content = "\n\n".join(b for b in blocks if b).rstrip() + "\n"
+    tomllib.loads(content)
+    return content
+
+
+def save_card_sidecar(
+    card_id: str,
+    sidecar: Sims4CardSidecar,
+    home: Path | str | None = None,
+) -> Path:
+    """Persist ``Sims4CardSidecar`` as ``.sims4.json`` (if it exists) or ``.sims4.toml``."""
+    root = resolve_home(home) / "characters"
+    root.mkdir(parents=True, exist_ok=True)
+    json_path = root / f"{card_id}.sims4.json"
+    toml_path = root / f"{card_id}.sims4.toml"
+    if json_path.is_file():
+        json_path.write_text(
+            json.dumps(sidecar.model_dump(exclude_none=True), indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        return json_path
+    content = _dump_sidecar_toml(sidecar)
+    toml_path.write_text(content, encoding="utf-8")
+    return toml_path
+
+
+def _originals_dir(home: Path | str | None = None) -> Path:
+    return resolve_home(home) / "characters" / ".originals"
+
+
+def backup_character_card(
+    card_path: Path,
+    home: Path | str | None = None,
+) -> Path:
+    """Preserve the untouched original card (and sidecar if present) once under ``.originals/``."""
+    orig_dir = _originals_dir(home)
+    orig_dir.mkdir(parents=True, exist_ok=True)
+    stem = card_path.stem
+    dest = orig_dir / card_path.name
+    if not dest.exists():
+        shutil.copy2(card_path, dest)
+    for ext in (".sims4.toml", ".sims4.json"):
+        sidecar_src = card_path.with_name(f"{stem}{ext}")
+        sidecar_dest = orig_dir / f"{stem}{ext}"
+        if sidecar_src.is_file() and not sidecar_dest.exists():
+            shutil.copy2(sidecar_src, sidecar_dest)
+    return dest
+
+
+def has_card_backup(card_id: str, home: Path | str | None = None) -> bool:
+    """Return True if an original backup exists for ``card_id``."""
+    orig_dir = _originals_dir(home)
+    if not orig_dir.is_dir():
+        return False
+    return any((orig_dir / f"{card_id}{ext}").is_file() for ext in (".json", ".png"))
+
+
+def restore_character_card(
+    card_id: str,
+    home: Path | str | None = None,
+) -> dict[str, Any]:
+    """Restore a Character Card (and sidecar if backed up) from ``characters/.originals/``."""
+    chars_dir = resolve_home(home) / "characters"
+    orig_dir = _originals_dir(home)
+    backup_card: Path | None = None
+    for ext in (".json", ".png"):
+        cand = orig_dir / f"{card_id}{ext}"
+        if cand.is_file():
+            backup_card = cand
+            break
+    if backup_card is None:
+        return {"ok": False, "error": f"No original backup found for card {card_id!r}"}
+
+    dest_card = chars_dir / backup_card.name
+    chars_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(backup_card, dest_card)
+    restored_sidecar = ""
+    for ext in (".sims4.toml", ".sims4.json"):
+        b_sidecar = orig_dir / f"{card_id}{ext}"
+        if b_sidecar.is_file():
+            d_sidecar = chars_dir / f"{card_id}{ext}"
+            shutil.copy2(b_sidecar, d_sidecar)
+            restored_sidecar = str(d_sidecar)
+    restored_card = load_character_card(dest_card)
+    return {
+        "ok": True,
+        "card_id": restored_card.card_id,
+        "name": restored_card.name,
+        "card_path": str(dest_card),
+        "sidecar_path": restored_sidecar,
+        "backup_path": str(backup_card),
+    }
+
+
+def load_character_card(path: Path) -> CharacterCard:
+    """Load a SillyTavern V1/V2 JSON or PNG Character Card (+ optional .sims4 sidecar)."""
+    raw = read_raw_character_card(path)
+    data = raw.get("data") if isinstance(raw.get("data"), dict) else raw
     sidecar = _load_sidecar(path)
+    alt_raw = data.get("alternate_greetings")
+    alt_greetings = [str(g) for g in alt_raw if g is not None] if isinstance(alt_raw, list) else []
+    ext_raw = data.get("extensions")
     return CharacterCard(
         card_id=path.stem,
         name=str(data.get("name") or path.stem),
@@ -308,6 +593,11 @@ def load_character_card(path: Path) -> CharacterCard:
         post_history_instructions=str(data.get("post_history_instructions") or ""),
         tags=[str(t) for t in (data.get("tags") or [])],
         character_book=data.get("character_book") if isinstance(data.get("character_book"), dict) else None,
+        alternate_greetings=alt_greetings,
+        creator_notes=str(data.get("creator_notes") or ""),
+        creator=str(data.get("creator") or ""),
+        character_version=str(data.get("character_version") or ""),
+        extensions=dict(ext_raw) if isinstance(ext_raw, dict) else {},
         sidecar=sidecar,
     )
 
@@ -317,23 +607,26 @@ def _is_sidecar_or_look_file(name: str) -> bool:
     return low.endswith((".sims4.json", ".sims4.toml", ".sims4.look.json"))
 
 
-def find_character_card(card_id: str, home: Path | str | None = None) -> CharacterCard:
+def find_character_card_path(card_id: str, home: Path | str | None = None) -> Path:
     if _is_sidecar_or_look_file(card_id) or _is_sidecar_or_look_file(f"{card_id}.json"):
         raise FileNotFoundError(f"Character card {card_id!r} cannot be a sidecar/look file")
     root = resolve_home(home) / "characters"
     for ext in (".json", ".png"):
         candidate = root / f"{card_id}{ext}"
         if candidate.is_file() and not _is_sidecar_or_look_file(candidate.name):
-            return load_character_card(candidate)
-    # Match by card name case-insensitively
+            return candidate
     for p in list_character_paths(home):
         try:
             card = load_character_card(p)
         except (ValueError, KeyError, OSError, json.JSONDecodeError, tomllib.TOMLDecodeError):
             continue
         if card.card_id.lower() == card_id.lower() or card.name.lower() == card_id.lower():
-            return card
+            return p
     raise FileNotFoundError(f"Character card {card_id!r} not found under {root}")
+
+
+def find_character_card(card_id: str, home: Path | str | None = None) -> CharacterCard:
+    return load_character_card(find_character_card_path(card_id, home))
 
 
 def list_character_paths(home: Path | str | None = None) -> list[Path]:

@@ -1151,6 +1151,86 @@ def auto_generate_card_look(
 
 
 @mcp.tool()
+def inspect_world_map() -> dict:
+    """Inspect playable Sims 4 worlds, neighborhoods, lots, and workspace worldbooks for story adaptation."""
+    from .roleplay.card_adapter import resolve_available_world_map
+
+    live_wm: dict | None = None
+    try:
+        raw_wm = get_bridge_client().call_sync("get_world_map", {}, timeout=4.0)
+        if isinstance(raw_wm, dict) and raw_wm.get("ok") is not False:
+            live_wm = raw_wm
+    except Exception:  # noqa: BLE001 - fall back to tuning index / base atlas
+        live_wm = None
+    return resolve_available_world_map(live_world_map=live_wm)
+
+
+@mcp.tool()
+def adapt_character_card(
+    card_id: Optional[str] = None,
+    source_path: Optional[str] = None,
+    format_style: Literal["plist_alichat", "jed_prose", "compact_plist"] = "plist_alichat",
+    target_world: str = "auto",
+    story_mode: Literal["preserve_reground", "slice_of_life", "current_lot"] = "preserve_reground",
+    custom_instructions: str = "",
+    generate_look: bool = False,
+    save: bool = True,
+    backup: bool = True,
+    dry_run: bool = False,
+) -> dict:
+    """Repair a V2 Character Card, switch it to dynamic appearance macros, optimize RP format (PList+Ali:Chat / JED / PList), and ground its story in the Sims 4 world map."""
+    import asyncio
+    from .roleplay.card_adapter import adapt_character_card as _adapt_card
+    from .roleplay.cards import import_character_card_file
+    from .roleplay.config import load_config as _load_rp_config
+    from .roleplay.config import load_env_file as _load_rp_env
+    from .roleplay.llm_client import DryRunLLMClient, OpenAICompatClient
+
+    _load_rp_env()
+    rp_cfg = _load_rp_config()
+
+    effective_card_id = card_id
+    if source_path:
+        try:
+            imported, _dest = import_character_card_file(source_path, card_id=card_id)
+            effective_card_id = imported.card_id
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    if not effective_card_id:
+        effective_card_id = rp_cfg.active_character
+
+    live_wm: dict | None = None
+    try:
+        raw_wm = get_bridge_client().call_sync("get_world_map", {}, timeout=4.0)
+        if isinstance(raw_wm, dict) and raw_wm.get("ok") is not False:
+            live_wm = raw_wm
+    except Exception:  # noqa: BLE001
+        live_wm = None
+
+    llm_client = DryRunLLMClient() if (dry_run or rp_cfg.active_profile == "dry_run") else OpenAICompatClient()
+    try:
+        return asyncio.run(
+            _adapt_card(
+                effective_card_id,
+                config=rp_cfg,
+                llm=llm_client,
+                format_style=format_style,
+                target_world=target_world,
+                story_mode=story_mode,
+                live_world_map=live_wm,
+                custom_instructions=custom_instructions,
+                save=save,
+                backup=backup,
+                generate_look=generate_look,
+                dry_run=dry_run,
+            )
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+@mcp.tool()
 def list_tray_presets(tray_dir: Optional[str] = None) -> dict:
     """List household & Sim presets available under ``The Sims 4/Tray/``."""
     from .roleplay.tray import list_tray_households

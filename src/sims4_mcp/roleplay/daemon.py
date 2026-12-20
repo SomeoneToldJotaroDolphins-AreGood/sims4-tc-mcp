@@ -28,11 +28,12 @@ from .cards import (
     import_character_card_file,
     list_characters,
     list_personas,
+    restore_character_card,
     save_character_look,
     summarize_character_look,
     update_character_look,
 )
-from . import cas_generator, facial, tray
+from . import card_adapter, cas_generator, facial, tray
 from .config import RoleplayConfig, init_workspace, load_config, load_env_file, resolve_home, save_config
 from .harness import RoleplayHarness
 from .llm_client import DryRunLLMClient, LLMClient, OpenAICompatClient
@@ -736,14 +737,142 @@ class RoleplayDaemon:
                 return {"ok": False, "error": str(exc)}
             if bool(params.get("activate", True)):
                 self.config.active_character = card.card_id
+            adaptation: dict[str, Any] | None = None
+            if bool(params.get("auto_adapt", False)):
+                live_wm: dict[str, Any] | None = None
+                live_sc: dict[str, Any] | None = None
+                if self.hub.is_connected:
+                    try:
+                        live_wm = await self.hub.rpc("get_world_map", {}, timeout=4.0)
+                    except Exception:  # noqa: BLE001
+                        live_wm = None
+                    try:
+                        live_sc = await self.hub.rpc("get_scene_context", {"radius": 16.0}, timeout=4.0)
+                    except Exception:  # noqa: BLE001
+                        live_sc = None
+                adaptation = await card_adapter.adapt_character_card(
+                    card.card_id,
+                    config=self.config,
+                    llm=self.harness.llm,
+                    home=self.home,
+                    format_style=str(params.get("format_style") or "plist_alichat"),
+                    target_world=str(params.get("target_world") or "auto"),
+                    story_mode=str(params.get("story_mode") or "preserve_reground"),
+                    live_world_map=live_wm if isinstance(live_wm, dict) else None,
+                    live_scene=live_sc if isinstance(live_sc, dict) else None,
+                    generate_look=bool(params.get("generate_look", False)),
+                )
             self._log(f"daemon.import_card ok card_id={card.card_id} name={card.name} path={dest_path}")
-            return {
+            payload: dict[str, Any] = {
                 **self._status_payload(),
                 "ok": True,
                 "card_id": card.card_id,
                 "name": card.name,
                 "path": str(dest_path),
             }
+            if adaptation is not None:
+                payload["adaptation"] = adaptation
+            return payload
+
+        if method == "daemon.world_map":
+            live_wm = None
+            if self.hub.is_connected:
+                try:
+                    raw_wm = await self.hub.rpc("get_world_map", {}, timeout=5.0)
+                    if isinstance(raw_wm, dict):
+                        live_wm = raw_wm
+                except Exception:  # noqa: BLE001
+                    live_wm = None
+            return await asyncio.to_thread(
+                card_adapter.resolve_available_world_map,
+                self.home,
+                live_world_map=live_wm,
+            )
+
+        if method == "daemon.adapt_card":
+            cid = str(params.get("card_id") or self.config.active_character)
+            live_wm = None
+            live_sc = None
+            if self.hub.is_connected:
+                try:
+                    raw_wm = await self.hub.rpc("get_world_map", {}, timeout=4.0)
+                    if isinstance(raw_wm, dict):
+                        live_wm = raw_wm
+                except Exception:  # noqa: BLE001
+                    live_wm = None
+                try:
+                    raw_sc = await self.hub.rpc("get_scene_context", {"radius": 16.0}, timeout=4.0)
+                    if isinstance(raw_sc, dict):
+                        live_sc = raw_sc
+                except Exception:  # noqa: BLE001
+                    live_sc = None
+
+            async def _live_validate_casp(part_ids: list[int]) -> dict[int, int] | None:
+                if not self.hub.is_connected or not part_ids:
+                    return None
+                v_res = await self.hub.rpc("filter_valid_casparts", {"part_ids": part_ids})
+                if not isinstance(v_res, dict) or not v_res.get("ok") or not v_res.get("available"):
+                    return None
+                return {
+                    int(k): int(v)
+                    for k, v in (v_res.get("valid_body_types") or {}).items()
+                }
+
+            try:
+                res = await card_adapter.adapt_character_card(
+                    cid,
+                    config=self.config,
+                    llm=self.harness.llm,
+                    home=self.home,
+                    format_style=str(params.get("format_style") or "plist_alichat"),
+                    target_world=str(params.get("target_world") or "auto"),
+                    story_mode=str(params.get("story_mode") or "preserve_reground"),
+                    live_world_map=live_wm,
+                    live_scene=live_sc,
+                    custom_instructions=str(params.get("custom_instructions") or ""),
+                    save=bool(params.get("save", True)),
+                    backup=bool(params.get("backup", True)),
+                    generate_look=bool(params.get("generate_look", False)),
+                    dry_run=bool(params.get("dry_run", False)),
+                    live_casp_validator=_live_validate_casp if self.hub.is_connected else None,
+                )
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+            if res.get("ok") and params.get("generate_look") and self.hub.is_connected:
+                raw_apply_sid = params.get("apply_to_sim_id")
+                apply_sid = (
+                    int(self.harness.get_bound_sim_id(res["card_id"]) or 0)
+                    if raw_apply_sid is None
+                    else int(raw_apply_sid or 0)
+                )
+                if apply_sid:
+                    card = find_character_card(res["card_id"], self.home)
+                    bp = build_cas_blueprint(card, mode="edit_existing", target_sim_id=apply_sid, home=self.home)
+                    res["applied_look"] = await self.hub.rpc(
+                        "apply_sim_appearance",
+                        {
+                            "sim_id": apply_sid,
+                            "appearance": bp.get("appearance") or {},
+                            "cas_parts_by_slot": bp.get("cas_parts_by_slot") or {},
+                            "outfits_by_category": bp.get("outfits_by_category") or {},
+                            "facial_sliders": bp.get("facial_sliders") or {},
+                            "clear_unlisted_accessories": True,
+                        },
+                    )
+            self._log(
+                f"daemon.adapt_card ok={res.get('ok')} card_id={res.get('card_id')} "
+                f"style={res.get('format_style')} world={res.get('target_world')} "
+                f"llm={res.get('used_llm')} model={res.get('model_used')} "
+                f"tokens={res.get('tokens_before')}->{res.get('tokens_after')}"
+            )
+            return res
+
+        if method == "daemon.restore_card":
+            cid = str(params.get("card_id") or self.config.active_character)
+            res = restore_character_card(cid, self.home)
+            self._log(f"daemon.restore_card ok={res.get('ok')} card_id={cid} error={res.get('error', '')}")
+            return res
 
         if method == "daemon.switch_profile":
             prof = str(params.get("profile") or "")
